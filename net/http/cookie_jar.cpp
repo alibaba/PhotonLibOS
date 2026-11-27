@@ -61,12 +61,34 @@ static bool date_delimiter(unsigned char c) {
            (c >= 0x20 && c <= 0x2F) || (c >= 0x3B && c <= 0x40) ||
            (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E) ;
 }
+// This branch predates #1058, so estring's to_uint64_check()/to_int64_check()
+// still return bool rather than the number of characters parsed. The date and
+// Max-Age grammars below are digit-count sensitive, so count the digits here
+// instead of changing the public estring API of a release branch.
+static size_t parse_uint_digits(estring_view t, uint64_t* v) {
+    size_t i = 0, val = 0;
+    for (; i < t.size(); i++) {
+        unsigned char c = t[i] - '0';
+        if (c > 9) break;
+        val = val * 10 + c;
+    }
+    *v = val;
+    return i;
+}
+static size_t parse_int_digits(estring_view t, int64_t* v) {
+    if (t.empty()) return 0;
+    if (t.front() != '-') return parse_uint_digits(t, (uint64_t*)v);
+    auto n = parse_uint_digits(t.substr(1), (uint64_t*)v);
+    if (!n) return 0;
+    *v = -*v;
+    return n + 1;
+}
 // Returns the number of characters consumed, or 0 when the token does not match.
-// to_uint64_check() eats the whole digit run, so the "( non-digit *OCTET )" tail
+// parse_uint_digits() eats the whole digit run, so the "( non-digit *OCTET )" tail
 // of the productions needs no separate check.
 static size_t match_digits(estring_view t, size_t least, size_t most, int16_t* v) {
     uint64_t val;
-    auto n = t.to_uint64_check(&val);
+    auto n = parse_uint_digits(t, &val);
     if (n < least || n > most) return 0;
     *v = (int16_t)val;
     return n;
@@ -174,7 +196,7 @@ public:
                 if (k2.icmp("Max-Age") == 0) {
                     int64_t age = 0;
                     // 5.2.2 steps 1 and 2: the value is exactly an optional '-' plus digits
-                    if (v2.empty() || v2.to_int64_check(&age) != v2.size()) {
+                    if (v2.empty() || parse_int_digits(v2, &age) != v2.size()) {
                         LOG_DEBUG("invalid integer format for 'Max-Age': ", v2);
                     } else {
                         // 5.2.2 step 4: not positive means the earliest representable date
