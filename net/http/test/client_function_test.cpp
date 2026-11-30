@@ -246,8 +246,12 @@ struct StalledListener {
 
 TEST(http_client, dial_timeout_caps_connection_attempt) {
     StalledListener l;
-    if (!l.stalled)
-        GTEST_SKIP() << "cannot stall connects (kernel may RST on accept-queue overflow)";
+    if (!l.stalled) {
+        // Notice-and-return rather than GTEST_SKIP: the gtest some CI hosts
+        // find (1.8) does not have it.
+        fprintf(stderr, "  [ SKIPPED ] cannot stall connects (kernel may RST on accept-queue overflow)\n");
+        return;
+    }
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(5'000'000);
     client->set_dial_timeout(300'000);
@@ -267,8 +271,12 @@ TEST(http_client, dial_timeout_caps_connection_attempt) {
 
 TEST(http_client, dial_timeout_bounded_by_overall_timeout) {
     StalledListener l;
-    if (!l.stalled)
-        GTEST_SKIP() << "cannot stall connects (kernel may RST on accept-queue overflow)";
+    if (!l.stalled) {
+        // Notice-and-return rather than GTEST_SKIP: the gtest some CI hosts
+        // find (1.8) does not have it.
+        fprintf(stderr, "  [ SKIPPED ] cannot stall connects (kernel may RST on accept-queue overflow)\n");
+        return;
+    }
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(300'000);
     client->set_dial_timeout(5'000'000);
@@ -287,8 +295,12 @@ TEST(http_client, dial_timeout_bounded_by_overall_timeout) {
 
 TEST(http_client, zero_dial_timeout_adds_no_cap) {
     StalledListener l;
-    if (!l.stalled)
-        GTEST_SKIP() << "cannot stall connects (kernel may RST on accept-queue overflow)";
+    if (!l.stalled) {
+        // Notice-and-return rather than GTEST_SKIP: the gtest some CI hosts
+        // find (1.8) does not have it.
+        fprintf(stderr, "  [ SKIPPED ] cannot stall connects (kernel may RST on accept-queue overflow)\n");
+        return;
+    }
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(300'000);
     client->set_dial_timeout(0); // treated as -1ULL, see client.h
