@@ -19,7 +19,15 @@ limitations under the License.
 #include <stdlib.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <linux/falloc.h>
+#endif
+#include <map>
+#include <memory>
+#include <string>
 #include <photon/common/iovector.h>
+#include <photon/common/range-lock.h>
+#include <photon/common/expirecontainer.h>
 #include "filesystem.h"
 #include "forwardfs.h"
 #include "range-split.h"
@@ -33,6 +41,22 @@ namespace fs
 {
     static constexpr size_t MAX_TMP_IOVEC_SIZE=32;
 
+    // Locks shared by the handles opened from one fs adaptor, keyed by path;
+    // hard links and other aliases of the same file get separate locks.
+    // A released lock stays cached until it expires, so a reopen reuses it.
+    struct AlignedFileLock
+    {
+        // a partially aligned write rewrites the whole aligned range, so all
+        // write-like ops are serialized by range.
+        ::RangeLock range_lock;
+        // serializes operations that may change the on-disk file size
+        photon::mutex resize_mutex;
+    };
+    using AlignedFileLockTable = ::ObjectCache<std::string, AlignedFileLock*>;
+    using AlignedFileLockBorrow = AlignedFileLockTable::Borrow;
+
+    static constexpr uint64_t ALIGNED_FILE_LOCK_LIFESPAN = 60ULL * 1000 * 1000;
+
     class AlignedFileAdaptor : public ForwardFile_Ownership
     {
     public:
@@ -40,10 +64,18 @@ namespace fs
         bool m_align_memory;
         IOAlloc m_allocator;
 
-        AlignedFileAdaptor(IFile *underlay_file, uint32_t alignment, bool align_memory,
-                           bool ownership, IOAlloc *allocator)
-            : ForwardFile_Ownership(underlay_file, ownership)
+        // A shared lock is owned by the table and released by m_borrow; a
+        // directly constructed adaptor owns its own lock instead.
+        std::unique_ptr<AlignedFileLockBorrow> m_borrow;     // null if self-owned
+        AlignedFileLock* m_lock = nullptr;
+
+        AlignedFileAdaptor(IFile* underlay_file, uint32_t alignment, bool align_memory,
+                           bool ownership, IOAlloc* allocator,
+                           std::unique_ptr<AlignedFileLockBorrow> borrow = nullptr)
+            : ForwardFile_Ownership(underlay_file, ownership),
+              m_borrow(std::move(borrow))
         {
+            m_lock = m_borrow ? &**m_borrow : new AlignedFileLock();
             // if no allocator specified, initialized by align_memory
             if (allocator == nullptr) {
                 // if align_memory, bind to aligned alloc, else use default
@@ -56,6 +88,42 @@ namespace fs
             m_alignment = alignment;
             m_align_memory = align_memory;
         }
+        ~AlignedFileAdaptor() override
+        {
+            if (!m_borrow)
+                delete m_lock;
+        }
+        // Locks a range of this file together with the resize mutex, then
+        // samples the size while both are held, so the sample cannot go stale
+        // before the range is locked:
+        //   - range end <= sampled size: the write cannot change the size, the
+        //     resize mutex is released and writes to other ranges go on;
+        //   - range end >  sampled size: the write may extend the file and then
+        //     shrink it back, and its outcome depends on the sampled size, so
+        //     the mutex is kept along with the range until destruction.
+        class ScopedAlignedFileLock
+        {
+        public:
+            photon::locker<photon::mutex> m_resize_lock;
+            ScopedRangeLock m_range_lock;
+            uint64_t m_size = 0;        // file size sampled under the resize lock
+            int m_error = 0;            // -1 if the size could not be sampled
+
+            ScopedAlignedFileLock(AlignedFileAdaptor* file, uint64_t offset, uint64_t length)
+                : m_resize_lock(file->m_lock->resize_mutex),
+                  m_range_lock(file->m_lock->range_lock, offset, length)
+            {
+                struct stat st;
+                if (file->m_file->fstat(&st) < 0) {
+                    m_error = -1;
+                    LOG_ERROR("failed to fstat [`]", file->m_file, ' ', ERRNO());
+                    return;
+                }
+                m_size = (uint64_t)st.st_size;
+                if (m_size >= offset + length)
+                    m_resize_lock.unlock();
+            }
+        };
         void* mem_alloc(uint64_t size)
         {
             void* ptr = nullptr;
@@ -64,75 +132,13 @@ namespace fs
         }
         virtual ssize_t pread(void *buf, size_t count, off_t offset) override
         {
-            if (count == 0) return 0;
-            range_split_power2 rs(offset, count, m_alignment);
-            if (rs.is_aligned() && (!m_align_memory || rs.is_aligned_ptr(buf)))
-                return m_file->pread(buf, count, offset);
-
-            auto ptr = mem_alloc(rs.aligned_length());
-            if (!ptr)
-                LOG_ERROR_RETURN(0, -1, "Failed to allocate memory");
-            DEFER(free(ptr));
-            ssize_t ret = m_file->pread(ptr, rs.aligned_length(), rs.aligned_begin_offset());
-            if (ret < (ssize_t)(rs.begin_remainder)) {
-                LOG_ERRNO_RETURN(0, -1, "failed to aligned [`]->pread(buf=`, count=`, offset=`), ret: ` ( < ` )",
-                                 m_file, ptr, rs.aligned_length(), rs.aligned_begin_offset(), ret, rs.begin_remainder + count);
-            }
-            auto actual_read = ret - rs.begin_remainder;
-            if (actual_read > count) actual_read = count;
-            memcpy(buf, (char*)ptr + rs.begin_remainder, actual_read);
-            return actual_read;
+            struct iovec iov{buf, count};
+            return this->preadv2_mutable(&iov, 1, offset, 0);
         }
         virtual ssize_t pwrite(const void *buf, size_t count, off_t offset) override
         {
-            if (count == 0) return 0;
-            range_split_power2 rs(offset, count, m_alignment);
-            if (rs.is_aligned() && (!m_align_memory || rs.is_aligned_ptr(buf)))
-                return m_file->pwrite(buf, count, offset);
-
-            struct stat stat;
-            m_file->fstat(&stat);
-            ssize_t filesize = stat.st_size;
-            auto suppose_filesize = (offset + (ssize_t)count) > filesize ? offset + count: filesize;
-            auto ptr = mem_alloc(rs.aligned_length());
-            if (!ptr)
-                LOG_ERROR_RETURN(0, -1, "Failed to allocate memory");
-            DEFER(free(ptr));
-
-            if (rs.begin_remainder > 0)
-            {
-                ssize_t off = rs.aligned_begin_offset();
-                ssize_t ret = m_file->pread(ptr, m_alignment, off);
-                if ((ret < 0) || ((off + ret < filesize) && (ret < (ssize_t)m_alignment)))
-                    LOG_ERRNO_RETURN(0, -1, "failed to aligned [`]->pread(ptr=`, count=`, offset=`) and patch the first alignment block", m_file, ptr, m_alignment, off);
-                if (ret < (ssize_t)m_alignment) {
-                    memset((char*)ptr + ret, 0, m_alignment - ret);
-                }
-            }
-
-            if (!rs.small_note && rs.end_remainder > 0)
-            {
-                ssize_t off = rs.aligned_end_offset() - m_alignment; // this should never be negative
-                if (filesize - off > (ssize_t)(rs.end_remainder)) {
-                    // that means there is still parts of data after the rear end of pwrite block
-                    auto ptr_ = (char*)ptr + off - rs.aligned_begin_offset();
-                    ssize_t ret = m_file->pread(ptr_, m_alignment, off);
-                    if ((ret < 0) ||
-                        ((ret + off < filesize) && (ret < (ssize_t)m_alignment))) // cannot fetch all data of file, and cannot fillup aligned block
-                        LOG_ERRNO_RETURN(0, -1, "failed to aligned [`]->pread(ptr=`, count=`, offset=`) and patch the last alignment block", m_file, ptr_, m_alignment, off);
-                }
-            }
-
-            memcpy((char*)ptr + rs.begin_remainder, buf, count);
-            auto actual_write = m_file->pwrite(ptr, rs.aligned_length(), rs.aligned_begin_offset());
-            auto current_tail = rs.aligned_begin_offset() + actual_write;
-            if ((ssize_t)current_tail < offset)
-                return -1; // failed to write
-            auto count_write = current_tail - offset >= count ? count : current_tail - offset;
-            if (suppose_filesize < current_tail) { // that means have written more than needs
-                m_file->ftruncate(suppose_filesize);
-            }
-            return count_write;
+            struct iovec iov{const_cast<void*>(buf), count};
+            return this->pwritev2_mutable(&iov, 1, offset, 0);
         }
         virtual ssize_t preadv(const struct iovec *iov, int iovcnt, off_t offset) override {
             IOVector iovec(iov, iovcnt);
@@ -162,11 +168,11 @@ namespace fs
                 return m_file->preadv2_mutable(iov, iovcnt, offset, flags);
 
             IOVector rbuf(m_allocator);
-            auto ret = rbuf.push_back(rs.aligned_length());
-            if (ret < rs.aligned_length())
+            ssize_t ret = rbuf.push_back(rs.aligned_length());
+            if (ret < (ssize_t)rs.aligned_length())
                 LOG_ERROR_RETURN(0, -1, "Failed to allocate");
             ret = m_file->preadv2(rbuf.iovec(), rbuf.iovcnt(), rs.aligned_begin_offset(), flags);
-            if (ret < rs.begin_remainder) {
+            if (ret < (ssize_t)rs.begin_remainder) {
                 LOG_ERRNO_RETURN(0, -1, "failed to aligned [`]->preadv2(iov=`, iovcnt=`, offset=`, flags=`), ret: ` ( < ` )",
                                  m_file, rbuf.iovec(), rbuf.iovcnt(), rs.aligned_begin_offset(), flags, ret, rs.begin_remainder + count);
             }
@@ -196,23 +202,28 @@ namespace fs
             auto count = buf.sum();
             if (count == 0) return 0;
             range_split_power2 rs(offset, count, m_alignment);
-            if (rs.is_aligned() && (!m_align_memory || iov_align_check(buf)))
+            if (rs.is_aligned() && (!m_align_memory || iov_align_check(buf))) {
+                ScopedAlignedFileLock guard(this, (uint64_t)offset, (uint64_t)count);
+                if (guard.m_error)
+                    return -1;
                 return m_file->pwritev2_mutable(iov, iovcnt, offset, flags);
+            }
 
-            struct stat stat;
-            m_file->fstat(&stat);
-            ssize_t filesize = stat.st_size;
+            ScopedAlignedFileLock guard(this, rs.aligned_begin_offset(), rs.aligned_length());
+            if (guard.m_error)
+                return -1;
+            ssize_t filesize = guard.m_size;
             auto suppose_filesize = (offset + (ssize_t)count) > filesize ? offset + count: filesize;
             IOVector wbuf(m_allocator);
-            auto ret = wbuf.push_back(rs.aligned_length());
-            if (ret < rs.aligned_length())
+            ssize_t ret = wbuf.push_back(rs.aligned_length());
+            if (ret < (ssize_t)rs.aligned_length())
                 LOG_ERROR_RETURN(0, -1, "Failed to allocate memory");
 
             if (rs.begin_remainder > 0)
             {
                 view.iovcnt = MAX_TMP_IOVEC_SIZE;
                 ssize_t ret = wbuf.slice(m_alignment, 0, &view);
-                assert(ret == m_alignment);
+                assert(ret == (ssize_t)m_alignment);
                 ssize_t off = rs.aligned_begin_offset();
                 ret = m_file->preadv2(view.iov, view.iovcnt, off, flags);
                 if ((ret < 0) || ((off + ret < filesize) && (ret < (ssize_t)m_alignment)))
@@ -232,7 +243,7 @@ namespace fs
                     // that means there is still parts of data after the rear end of pwrite block
                     view.iovcnt = MAX_TMP_IOVEC_SIZE;
                     ssize_t ret = wbuf.slice(m_alignment, wbuf.sum() - m_alignment, &view);
-                    assert(ret == m_alignment);
+                    assert(ret == (ssize_t)m_alignment);
                     ret = m_file->preadv2(view.iov, view.iovcnt, off, flags);
                     if (ret < 0)
                         LOG_ERRNO_RETURN(0, -1, "failed to aligned [`]->preadv2(ptr=`, count=`, offset=`, flags=`)",
@@ -244,15 +255,19 @@ namespace fs
             }
             view.iovcnt = MAX_TMP_IOVEC_SIZE;
             ret = wbuf.slice(count, rs.begin_remainder, &view);
-            assert(ret == count);
+            assert(ret == (ssize_t)count);
             ret = view.memcpy_from(&buf, count);
-            assert(ret == count);
+            assert(ret == (ssize_t)count);
             auto actual_write = m_file->pwritev2_mutable(wbuf.iovec(), wbuf.iovcnt(), rs.aligned_begin_offset(), flags);
+            if (actual_write < 0)
+                LOG_ERRNO_RETURN(0, -1, "failed to pwritev2 [`], count=`, offset=`)",
+                                 m_file, rs.aligned_length(), rs.aligned_begin_offset());
             auto current_tail = rs.aligned_begin_offset() + actual_write;
             if ((ssize_t)current_tail < offset)
-                LOG_ERRNO_RETURN(0, -1, "failed to pwritev2");
+                LOG_ERROR_RETURN(EIO, -1, "short vector write stops before the requested offset");
             if (suppose_filesize < current_tail) { // that means have written more than needs
-                m_file->ftruncate(suppose_filesize);
+                if (m_file->ftruncate(suppose_filesize) < 0)
+                    LOG_ERRNO_RETURN(0, -1, "failed to shrink [`] back to `", m_file, suppose_filesize);
                 current_tail = suppose_filesize;
             } else { // means pwrite will not extend file
 
@@ -261,7 +276,46 @@ namespace fs
             if (count_write > count)
                 count_write = count;
             return count_write;
-
+        }
+        virtual int ftruncate(off_t length) override
+        {
+            if (length < 0)
+                LOG_ERROR_RETURN(EINVAL, -1, "invalid length `", length);
+            SCOPED_LOCK(m_lock->resize_mutex);
+            struct stat st;
+            if (m_file->fstat(&st) < 0)
+                LOG_ERRNO_RETURN(0, -1, "failed to fstat [`]", m_file);
+            uint64_t size = (uint64_t)st.st_size;
+            uint64_t target = (uint64_t)length;
+            // a shrink drops [target, size), an expand creates [size, target)
+            if (target < size) {
+                ScopedRangeLock guard(m_lock->range_lock, target, size - target);
+                return m_file->ftruncate(length);
+            }
+            if (target > size) {
+                ScopedRangeLock guard(m_lock->range_lock, size, target - size);
+                return m_file->ftruncate(length);
+            }
+            return m_file->ftruncate(length);
+        }
+        virtual int fallocate(int mode, off_t offset, off_t len) override
+        {
+            if (offset < 0 || len <= 0)
+                LOG_ERROR_RETURN(EINVAL, -1, "invalid range, offset ` length `", offset, len);
+#if defined(__linux__)
+            bool keep_size = (mode & FALLOC_FL_KEEP_SIZE) != 0;
+            bool shifts = (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) != 0;
+#else
+            bool keep_size = false;
+            bool shifts = false;
+#endif
+            if (keep_size && !shifts) {
+                ScopedRangeLock guard(m_lock->range_lock, (uint64_t)offset, (uint64_t)len);
+                return m_file->fallocate(mode, offset, len);
+            }
+            SCOPED_LOCK(m_lock->resize_mutex);
+            ScopedRangeLock guard(m_lock->range_lock, (uint64_t)offset, shifts ? -1ULL : (uint64_t)len);
+            return m_file->fallocate(mode, offset, len);
         }
     };
 
@@ -273,6 +327,10 @@ namespace fs
         uint32_t m_alignment;
         bool m_align_memory;
         IOAlloc *m_allocator;
+        // one lock per path, shared by all handles opened from this fs adaptor
+        std::unique_ptr<AlignedFileLockTable> m_lock_table =
+            std::make_unique<AlignedFileLockTable>(ALIGNED_FILE_LOCK_LIFESPAN);
+
         AlignedFSAdaptor(IFileSystem* underlay_fs, uint32_t alignment, bool align_memory, bool ownership, IOAlloc* allocator):
             ForwardFS_Ownership(underlay_fs, ownership),
             m_alignment(alignment),
@@ -280,29 +338,57 @@ namespace fs
             m_allocator(allocator)
         {
         }
+        ~AlignedFSAdaptor() override
+        {
+            // a handle must not outlive the fs adaptor, its borrow keeps a raw
+            // pointer to this table
+            assert(m_lock_table->refs() == 0);
+        }
+        virtual int truncate(const char* path, off_t length) override
+        {
+            auto borrow = m_lock_table->borrow(path, [] { return new AlignedFileLock(); });
+            if (!borrow)
+                LOG_ERROR_RETURN(ENOMEM, -1, "failed to acquire the lock for `", path);
+            if (length < 0)
+                LOG_ERROR_RETURN(EINVAL, -1, "invalid length `", length);
+            SCOPED_LOCK(borrow->resize_mutex);
+            struct stat st;
+            if (m_fs->stat(path, &st) < 0)
+                LOG_ERRNO_RETURN(0, -1, "failed to stat `", path);
+            uint64_t size = (uint64_t)st.st_size;
+            uint64_t target = (uint64_t)length;
+            // a shrink drops [target, size), an expand creates [size, target)
+            if (target < size) {
+                ScopedRangeLock guard(borrow->range_lock, target, size - target);
+                return m_fs->truncate(path, length);
+            }
+            if (target > size) {
+                ScopedRangeLock guard(borrow->range_lock, size, target - size);
+                return m_fs->truncate(path, length);
+            }
+            return m_fs->truncate(path, length);
+        }
         virtual IFile* open(const char* path, int flags, mode_t mode) override {
             auto file = m_fs->open(path, flags, mode);
             if (file == nullptr)
                 return nullptr;
+            auto borrow = std::make_unique<AlignedFileLockBorrow>(
+                m_lock_table->borrow(path, [] { return new AlignedFileLock(); }));
+            if (!*borrow) {
+                delete file;
+                LOG_ERROR_RETURN(ENOMEM, nullptr, "failed to acquire the lock for `", path);
+            }
             return new AlignedFileAdaptor(
                 file,
                 m_alignment,
                 m_align_memory,
                 true,
-                m_allocator
+                m_allocator,
+                std::move(borrow)
             );
         }
         virtual IFile* open(const char* path, int flags) override {
-            auto file = m_fs->open(path, flags);
-            if (file == nullptr)
-                return nullptr;
-            return new AlignedFileAdaptor(
-                file,
-                m_alignment,
-                m_align_memory,
-                true,
-                m_allocator
-            );
+            return this->open(path, flags, 0);
         }
     };
 
