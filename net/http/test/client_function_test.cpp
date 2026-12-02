@@ -254,7 +254,7 @@ TEST(http_client, dial_timeout_caps_connection_attempt) {
     }
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(5'000'000);
-    client->set_dial_timeout(300'000);
+    client->dial_timeout(300'000);
     EXPECT_EQ(300'000, client->dial_timeout());
     auto target = std::string("http://127.0.0.1:") + std::to_string(l.port) + "/";
     Client::OperationOnStack<1024> op(client.get(), Verb::GET, target);
@@ -279,7 +279,7 @@ TEST(http_client, dial_timeout_bounded_by_overall_timeout) {
     }
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(300'000);
-    client->set_dial_timeout(5'000'000);
+    client->dial_timeout(5'000'000);
     auto target = std::string("http://127.0.0.1:") + std::to_string(l.port) + "/";
     Client::OperationOnStack<1024> op(client.get(), Verb::GET, target);
     ASSERT_EQ(0, op.req.headers.content_length(0));
@@ -303,7 +303,8 @@ TEST(http_client, zero_dial_timeout_adds_no_cap) {
     }
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(300'000);
-    client->set_dial_timeout(0); // treated as -1ULL, see client.h
+    client->dial_timeout(0); // normalized to -1ULL when set, see client.h
+    EXPECT_EQ(-1ULL, client->dial_timeout());
     auto target = std::string("http://127.0.0.1:") + std::to_string(l.port) + "/";
     Client::OperationOnStack<1024> op(client.get(), Verb::GET, target);
     ASSERT_EQ(0, op.req.headers.content_length(0));
@@ -335,7 +336,7 @@ TEST(http_client, dial_timeout_does_not_cap_response_transfer) {
     ASSERT_EQ(0, tcp->start_loop());
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(5'000'000);
-    client->set_dial_timeout(200'000);
+    client->dial_timeout(200'000);
     auto target = std::string("http://127.0.0.1:") +
         std::to_string(tcp->getsockname().port) + "/slow";
     Client::OperationOnStack<1024> op(client.get(), Verb::GET, target);
@@ -361,7 +362,7 @@ TEST(http_client, dial_timeout_does_not_cap_tls_handshake) {
     ASSERT_EQ(0, tcp->start_loop());
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(800'000);
-    client->set_dial_timeout(200'000);
+    client->dial_timeout(200'000);
     auto target = std::string("https://127.0.0.1:") +
         std::to_string(tcp->getsockname().port) + "/";
     Client::OperationOnStack<1024> op(client.get(), Verb::GET, target);

@@ -199,7 +199,9 @@ public:
     // capped by the remaining overall timeout. -1ULL (default) adds no cap;
     // 0 is treated as -1ULL. Does not cover DNS resolution or the origin TLS
     // handshake, which happens on first I/O under the overall timeout.
-    void set_dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us; }
+    void dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us ? timeout_us : -1ULL; }
+    void dial_timeout_ms(uint64_t tmo) { dial_timeout(tmo * 1000ULL); }
+    void dial_timeout_s(uint64_t tmo) { dial_timeout(tmo * 1000ULL * 1000ULL); }
     uint64_t dial_timeout() const { return m_dial_timeout; }
 
     // Max idle time in microseconds before a pooled connection is closed.
