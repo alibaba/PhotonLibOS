@@ -29,7 +29,9 @@ limitations under the License.
 #include <photon/common/alog-stdstring.h>
 #include <photon/common/enumerable.h>
 #include <photon/common/utility.h>
+#include <photon/photon.h>
 #include <photon/thread/thread11.h>
+#include <photon/thread/workerpool.h>
 #include <photon/fs/fiemap.h>
 #include <photon/fs/path.h>
 
@@ -459,13 +461,51 @@ bool FileCachePool::afterFtrucate(FileNameMap::iterator iter) {
 }
 
 int FileCachePool::traverseDir(const std::string& root) {
+  // Scan-time parallel stat: names are collected in batches of
+  // kScanBatchSize and stat()ed on kScanStatWorkers OS threads.
+  static constexpr size_t kScanBatchSize = 1024;
+  static constexpr size_t kScanStatWorkers = 8;
+
+  photon::WorkPool wp(kScanStatWorkers, photon::INIT_EVENT_NONE,
+                      photon::INIT_IO_NONE, -1);
+  struct ScanEntry {
+    std::string name;
+    uint64_t size;
+    bool ok;
+  };
+  std::vector<ScanEntry> batch;
+  batch.reserve(kScanBatchSize);
+  photon::semaphore sem(0);
   int count = 0;
+
+  auto processBatch = [&]() {
+    for (auto& e : batch) {
+      wp.async_call(new auto([this, &e, &sem] {
+        DEFER(sem.signal(1));
+        struct stat st = {};
+        if (mediaFs_->stat(e.name.c_str(), &st) < 0)
+            LOG_ERRNO_RETURN(0, void(), "stat failed, name : `", e.name);
+        e.size = st.st_blocks * kDiskBlockSize;
+        e.ok = true;
+      }));
+    }
+    sem.wait(batch.size());
+    for (auto& e : batch) {
+      if (e.ok) insertFile(e.name, e.size);
+    }
+    count += batch.size();
+    batch.clear();
+  };
+
   for (auto file : enumerable(Walker(mediaFs_, root))) {
     if (exit_) break;
-    insertFile(file);
-    ++count;
-    if (count % 1'000 == 0) photon::thread_yield();
+    batch.push_back({std::string(file), 0, false});
+    if (batch.size() >= kScanBatchSize) {
+      processBatch();
+      photon::thread_yield();
+    }
   }
+  if (!exit_ && !batch.empty()) processBatch();
   LOG_INFO("` files under path `", count, root);
   return 0;
 }
@@ -477,14 +517,7 @@ void FileCachePool::backgroundScan() {
   LOG_INFO("cache index scan finished, elapsed us: `", photon::now - start);
 }
 
-int FileCachePool::insertFile(std::string_view file) {
-  struct stat st = {};
-  auto ret = mediaFs_->stat(file.data(), &st);
-  if (ret) {
-    LOG_ERRNO_RETURN(0, -1, "stat failed, name : `", file.data());
-  }
-  auto fileSize = st.st_blocks * kDiskBlockSize;
-
+int FileCachePool::insertFile(std::string_view file, uint64_t fileSize) {
   SCOPED_LOCK(m_lock_);
   // Skip files already tracked.
   if (fileIndex_.find(file) != fileIndex_.end()) {

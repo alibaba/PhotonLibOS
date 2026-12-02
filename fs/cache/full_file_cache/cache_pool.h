@@ -178,7 +178,7 @@ protected:
     virtual bool afterFtrucate(FileNameMap::iterator iter);
 
     int traverseDir(const std::string &root);
-    virtual int insertFile(std::string_view file);
+    virtual int insertFile(std::string_view file, uint64_t fileSize);
 
     // Traversing dir in background thread so a large
     // cache reuse does not block startup.
