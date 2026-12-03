@@ -63,17 +63,19 @@ struct SseOptions {
 
 // Observed SSE attributes; policy verification belongs to the caller.
 struct SseResponse {
-  OptValue<std::string> algorithm;
-  OptValue<std::string> kms_key_id;
+  uint8_t flags = 0;
+
+  DEFINE_OPTIONAL_FIELD(std::string, algorithm, 1 << 0)
+  DEFINE_OPTIONAL_FIELD(std::string, kms_key_id, 1 << 1)
   // x-oss-server-side-data-encryption, distinct from the SSE mode.
-  OptValue<std::string> data_algorithm;
-  OptValue<std::string> request_id;
-  // A successful OSS business response was parsed, even without SSE fields.
-  bool received = false;
+  DEFINE_OPTIONAL_FIELD(std::string, data_algorithm, 1 << 2)
+  DEFINE_OPTIONAL_FIELD(std::string, request_id, 1 << 3)
+
+  void reset() { flags = 0; }
 };
 
-void parse_sse_response(const photon::net::http::Headers& headers,
-                        SseResponse* out);
+// A present observation records business success, even without SSE headers.
+void parse_sse_response(const photon::net::http::Headers& headers, OptValue<SseResponse>* out);
 
 std::string_view lookup_mime_type(std::string_view name);
 
@@ -150,15 +152,9 @@ struct ObjectMeta {
   DEFINE_OPTIONAL_FIELD(std::string, type, 1 << 3)  // Appendable/Normal/...
   DEFINE_OPTIONAL_FIELD(std::string, storage_class, 1 << 4)
   DEFINE_OPTIONAL_FIELD(uint64_t, crc64, 1 << 5)
+  DEFINE_OPTIONAL_FIELD(SseResponse, sse, 1 << 6)
 
 #undef DEFINE_OPTIONAL_FIELD
-
-  SseResponse sse;
-
-  void reset() {
-    ObjectMeta::reset();
-    sse = SseResponse{};
-  }
 };
 
 // Compatibility alias for ObjectMeta.
@@ -191,7 +187,7 @@ struct ObjectCopyOptions {
   std::string source_if_match;
 
   // outputs
-  SseResponse* sse_response = nullptr;
+  OptValue<SseResponse>* sse_response = nullptr;
 };
 
 struct ObjectPartCopyOptions {
@@ -271,13 +267,13 @@ struct ObjectUploadOptions {
   // SSE input is accepted only by PutObject.
   OptValue<SseOptions> sse;
 
-  SseResponse *sse_response = nullptr;
+  OptValue<SseResponse>* sse_response = nullptr;
 };
 
 // OSS fixes encryption at Init; callers retain their verification policy.
 struct MultipartUploadOptions {
   OptValue<SseOptions> sse;
-  SseResponse *sse_response = nullptr;
+  OptValue<SseResponse>* sse_response = nullptr;
 };
 
 // [WARNING] Retry-safety MUST be made sure. The framework re-calls from the 
