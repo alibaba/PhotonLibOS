@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cerrno>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -102,6 +103,7 @@ class BasicAuthOssTest : public ::testing::Test {
   void bucket_operations();
   void copy_and_rename();
   void append_and_get();
+  void get_with_if_match();
   void multipart();
   void symlink();
   void batch_get_objects();
@@ -426,6 +428,101 @@ void BasicAuthOssTest::append_and_get() {
   ret = client->get_object_range(path, &iov2, 1, 0);
   ASSERT_EQ(ret, 4);
   ASSERT_EQ(std::string(buf2, 4), "1212");
+}
+
+void BasicAuthOssTest::get_with_if_match() {
+  auto path = get_real_test_path("get_if_match/object");
+  const std::string data = "hello if-match";
+  const std::string stale_etag = "\"00000000000000000000000000000000\"";
+  iovec iov{(void*)data.data(), data.size()};
+  ASSERT_EQ(client->put_object(path, &iov, 1), (ssize_t)data.size());
+
+  ObjectHeaderMeta hmeta;
+  ASSERT_EQ(client->head_object(path, hmeta), 0);
+  ASSERT_TRUE(hmeta.has_etag());
+
+  // iov path: a matching meta->etag is sent as If-Match and the data returns.
+  char buf[6] = {};
+  iovec riov[] = {{buf, 2}, {buf + 2, sizeof(buf) - 2}};
+  ObjectHeaderMeta meta;
+  meta.set_etag(hmeta.etag);
+  RequestTrace trace;
+  auto ret = client->get_object_range(path, riov, 2, 2, &meta, &trace);
+  ASSERT_EQ(ret, (ssize_t)sizeof(buf));
+  EXPECT_EQ(std::string(buf, sizeof(buf)), data.substr(2, sizeof(buf)));
+  EXPECT_EQ(meta.etag, hmeta.etag);
+  EXPECT_EQ(trace.http_code, 206);
+  EXPECT_EQ(trace.attempts, 1u);
+
+  // Mismatching etag: ESTALE, no body transferred, buffer untouched.
+  std::memset(buf, '?', sizeof(buf));
+  meta.set_etag(stale_etag);
+  trace.reset();
+  ret = client->get_object_range(path, riov, 2, 2, &meta, &trace);
+  int saved_errno = errno;
+  EXPECT_EQ(ret, -1);
+  EXPECT_EQ(saved_errno, ESTALE);
+  EXPECT_EQ(std::string(buf, sizeof(buf)), std::string(sizeof(buf), '?'));
+  EXPECT_EQ(trace.http_code, 412);
+  EXPECT_EQ(trace.attempts, 1u);
+
+  // Custom BodyReader with a matching etag.
+  char reader_buf[4] = {};
+  ObjectHeaderMeta rmeta;
+  rmeta.set_etag(hmeta.etag);
+  bool reader_called = false;
+  trace.reset();
+  ret = client->get_object_range(path, 1, sizeof(reader_buf),
+      [&](IStream* input) -> ssize_t {
+        reader_called = true;
+        return input->read(reader_buf, sizeof(reader_buf));
+      }, &rmeta, &trace);
+  ASSERT_EQ(ret, (ssize_t)sizeof(reader_buf));
+  EXPECT_TRUE(reader_called);
+  EXPECT_EQ(std::string(reader_buf, sizeof(reader_buf)),
+            data.substr(1, sizeof(reader_buf)));
+  EXPECT_EQ(rmeta.etag, hmeta.etag);
+  EXPECT_EQ(trace.http_code, 206);
+  EXPECT_EQ(trace.attempts, 1u);
+
+  // Custom BodyReader with a mismatching etag: reader is never invoked.
+  std::memset(reader_buf, '?', sizeof(reader_buf));
+  rmeta.set_etag(stale_etag);
+  reader_called = false;
+  trace.reset();
+  ret = client->get_object_range(path, 1, sizeof(reader_buf),
+      [&](IStream* input) -> ssize_t {
+        reader_called = true;
+        return input->read(reader_buf, sizeof(reader_buf));
+      }, &rmeta, &trace);
+  saved_errno = errno;
+  EXPECT_EQ(ret, -1);
+  EXPECT_EQ(saved_errno, ESTALE);
+  EXPECT_FALSE(reader_called);
+  EXPECT_EQ(std::string(reader_buf, sizeof(reader_buf)),
+            std::string(sizeof(reader_buf), '?'));
+  EXPECT_EQ(trace.http_code, 412);
+  EXPECT_EQ(trace.attempts, 1u);
+
+  // No etag set: unconditional read returns the data.
+  char ubuf[6] = {};
+  iovec uiov{ubuf, sizeof(ubuf)};
+  ObjectHeaderMeta umeta;
+  ASSERT_EQ(client->get_object_range(path, &uiov, 1, 2, &umeta),
+            (ssize_t)sizeof(ubuf));
+  EXPECT_EQ(std::string(ubuf, sizeof(ubuf)), data.substr(2, sizeof(ubuf)));
+
+  // Zero-length read: no request is sent and the reader is not invoked.
+  reader_called = false;
+  trace.reset();
+  ret = client->get_object_range(path, 0, 0,
+      [&](IStream*) -> ssize_t {
+        reader_called = true;
+        return 0;
+      }, nullptr, &trace);
+  EXPECT_EQ(ret, 0);
+  EXPECT_FALSE(reader_called);
+  EXPECT_EQ(trace.attempts, 0u);
 }
 
 void BasicAuthOssTest::multipart() {
@@ -1097,6 +1194,7 @@ TEST_F(BasicAuthOssTest, list_objects) { list_objects(); }
 TEST_F(BasicAuthOssTest, bucket_operations) { bucket_operations(); }
 TEST_F(BasicAuthOssTest, multipart) { multipart(); }
 TEST_F(BasicAuthOssTest, append_and_get) { append_and_get(); }
+TEST_F(BasicAuthOssTest, get_with_if_match) { get_with_if_match(); }
 TEST_F(BasicAuthOssTest, put_and_get_meta) { put_and_get_meta(); }
 TEST_F(BasicAuthOssTest, copy_and_rename) { copy_and_rename(); }
 TEST_F(BasicAuthOssTest, symlink) { symlink(); }
