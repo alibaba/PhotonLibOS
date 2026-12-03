@@ -398,19 +398,21 @@ static int add_sse_headers(photon::net::http::Headers& headers, const SseOptions
   return 0;
 }
 
-void parse_sse_response(const photon::net::http::Headers& headers,
-                        SseResponse* out) {
-  if (!out) return;
-  *out = SseResponse{};
-  out->received = true;
-  auto parse_field = [&](std::string_view name, OptValue<std::string>& field) {
+static SseResponse parse_sse_fields(const photon::net::http::Headers& headers) {
+  SseResponse response;
+  auto parse_field = [&](std::string_view name, void (SseResponse::*setter)(const std::string&)) {
     auto it = headers.find(name);
-    if (it != headers.end()) field.set(std::string(it.second()));
+    if (it != headers.end()) (response.*setter)(std::string(it.second()));
   };
-  parse_field(kHeaderSSE, out->algorithm);
-  parse_field(kHeaderSSEKMSKeyId, out->kms_key_id);
-  parse_field(kHeaderSSEDataAlgorithm, out->data_algorithm);
-  parse_field(kHeaderRequestId, out->request_id);
+  parse_field(kHeaderSSE, &SseResponse::set_algorithm);
+  parse_field(kHeaderSSEKMSKeyId, &SseResponse::set_kms_key_id);
+  parse_field(kHeaderSSEDataAlgorithm, &SseResponse::set_data_algorithm);
+  parse_field(kHeaderRequestId, &SseResponse::set_request_id);
+  return response;
+}
+
+void parse_sse_response(const photon::net::http::Headers& headers, OptValue<SseResponse>* out) {
+  if (out) out->set(parse_sse_fields(headers));
 }
 
 static ssize_t body_writer_cb(void* iov_view, photon::net::http::Request* req) {
@@ -836,7 +838,7 @@ int OssClient::do_list_objects_v1(std::string_view bucket,
 
 int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
                               ObjectCopyOptions& opts) {
-  if (opts.sse_response) *opts.sse_response = SseResponse{};
+  if (opts.sse_response) opts.sse_response->reset();
   if (opts.sse.has_value()) {
     int r = validate_sse_options(opts.sse.value());
     if (r < 0) return r;
@@ -1086,6 +1088,7 @@ int OssClient::list_objects(std::string_view prefix, ListObjectsCallback cb,
 
 int OssClient::head_object(std::string_view object, ObjectHeaderMeta& meta,
                            RequestTrace* trace) {
+  meta.reset_sse();
   auto oss_url = make_oss_url(object);
   DEFINE_ONSTACK_OP(m_client, Verb::HEAD, oss_url.url());
   int r = sign_and_call(op, Verb::HEAD, oss_url, {}, false, trace);
@@ -1108,7 +1111,8 @@ int OssClient::fill_meta(HTTP_STACK_OP& op, ObjectHeaderMeta& meta) {
     meta.set_crc64(estring_view(it.second()).to_uint64());
   }
 
-  parse_sse_response(op.resp.headers, &meta.sse);
+  meta.sse = parse_sse_fields(op.resp.headers);
+  meta.set_sse();
   return 0;
 }
 
@@ -1154,6 +1158,7 @@ ssize_t OssClient::get_object_range(std::string_view obj_path, off_t offset,
                                     size_t cnt, BodyReader reader,
                                     ObjectHeaderMeta* meta,
                                     RequestTrace* trace) {
+  if (meta) meta->reset_sse();
   if (cnt == 0) return 0;
   int retry_times = m_oss_options.retry_times;
   auto retry_interval = m_oss_options.retry_base_interval_us;
@@ -1716,7 +1721,7 @@ ssize_t OssClient::put_object(std::string_view object, size_t cnt,
   auto oss_url = make_oss_url(object);
   auto content_type = lookup_mime_type(object);
 
-  if (opts.sse_response) *opts.sse_response = SseResponse{};
+  if (opts.sse_response) opts.sse_response->reset();
   if (opts.sse.has_value()) {
     int r = validate_sse_options(opts.sse.value());
     if (r < 0) return r;
@@ -1753,7 +1758,7 @@ ssize_t OssClient::append_object(std::string_view object,
                                  const struct iovec* iov, int iovcnt,
                                  off_t position, ObjectUploadOptions& opts,
                                  RequestTrace* trace) {
-  if (opts.sse_response) *opts.sse_response = SseResponse{};
+  if (opts.sse_response) opts.sse_response->reset();
   if (opts.sse.has_value())
     LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on AppendObject");
   iovector_view view((struct iovec*)iov, iovcnt);
@@ -1802,9 +1807,9 @@ struct oss_multipart_context {
 
 int OssClient::init_multipart_upload(std::string_view object, void** context,
                                      MultipartUploadOptions& opts) {
+  if (opts.sse_response) opts.sse_response->reset();
   if (!context) LOG_ERROR_RETURN(EINVAL, -1, "Init requires a context output");
   *context = nullptr;
-  if (opts.sse_response) *opts.sse_response = SseResponse{};
   if (opts.sse.has_value()) {
     int r = validate_sse_options(opts.sse.value());
     if (r < 0) return r;
@@ -1849,7 +1854,7 @@ int OssClient::init_multipart_upload(std::string_view object, void** context,
 ssize_t OssClient::upload_part(void* context, size_t cnt,
                                int part_number, BodyWriter writer,
                                ObjectUploadOptions& opts) {
-  if (opts.sse_response) *opts.sse_response = SseResponse{};
+  if (opts.sse_response) opts.sse_response->reset();
   assert(context);
 
   if (opts.sse.has_value())
@@ -1976,7 +1981,7 @@ int OssClient::complete_multipart_upload(void* context,
   // Consume context even when local validation fails.
   DEFER(delete ctx);
 
-  if (opts.sse_response) *opts.sse_response = SseResponse{};
+  if (opts.sse_response) opts.sse_response->reset();
   if (opts.sse.has_value()) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on CompleteMultipartUpload");
 
   // must appear in dictionary order!
@@ -2362,7 +2367,7 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
 int Client::init_multipart_upload(std::string_view object, void** context,
                                   MultipartUploadOptions& opts) {
   if (context) *context = nullptr;
-  if (opts.sse_response) *opts.sse_response = SseResponse{};
+  if (opts.sse_response) opts.sse_response->reset();
   if (opts.sse.has_value())
     LOG_ERROR_RETURN(
         EOPNOTSUPP, -1,
