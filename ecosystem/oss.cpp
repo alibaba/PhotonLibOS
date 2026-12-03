@@ -347,7 +347,6 @@ static bool get_resp_crc64(HTTP_STACK_OP& op, uint64_t* crc64) {
   return estring_view(it.second()).to_uint64_check(crc64);
 }
 
-// The C++14 string_view polyfill does not support constexpr string literals.
 static const std::string_view kHeaderSSE = "x-oss-server-side-encryption";
 static const std::string_view kHeaderSSEKMSKeyId =
     "x-oss-server-side-encryption-key-id";
@@ -892,8 +891,7 @@ int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
       LOG_ERROR_RETURN(EIO, -1, "Copy error: Code[`], Message[`], request-id[`]", err_node["Code"].to_string_view(),
                        err_node["Message"].to_string_view(), op.resp.headers[kHeaderRequestId]);
     }
-    LOG_ERROR_RETURN(EINVAL, -1, "unexpected copy response without "
-                                 "CopyObjectResult");
+    LOG_ERROR_RETURN(EINVAL, -1, "unexpected copy response without CopyObjectResult");
   }
 
   parse_sse_response(op.resp.headers, opts.sse_response);
@@ -1999,8 +1997,7 @@ int OssClient::complete_multipart_upload(void* context,
       LOG_ERROR_RETURN(EIO, -1, "Complete error: Code[`], Message[`], request-id[`]", err_node["Code"].to_string_view(),
                        err_node["Message"].to_string_view(), op.resp.headers[kHeaderRequestId]);
     }
-    LOG_ERROR_RETURN(EINVAL, -1, "unexpected complete response without "
-                                 "CompleteMultipartUploadResult");
+    LOG_ERROR_RETURN(EINVAL, -1, "unexpected complete response without CompleteMultipartUploadResult");
   }
 
   parse_sse_response(op.resp.headers, opts.sse_response);
