@@ -74,6 +74,11 @@ struct ClientOptions {
   IPVersion ip_version = IPVersion::kBoth;
 };
 
+// Object metadata filled by the read APIs. Fields are filled only on
+// success; always check has_xxx() before reading a field.
+//   head_object, get_object_range, batch_get_objects: all fields.
+//   get_object_meta: size, mtime, etag only -- the GetObjectMeta API does
+//     not return type/storage_class/crc64.
 struct ObjectMeta {
   uint8_t flags = 0;
 
@@ -100,14 +105,14 @@ struct ObjectMeta {
   DEFINE_OPTIONAL_FIELD(time_t, mtime, 1 << 1)
   DEFINE_OPTIONAL_FIELD(std::string, etag, 1 << 2)
   DEFINE_OPTIONAL_FIELD(std::string, type, 1 << 3)  // Appendable/Normal/...
-};
-
-struct ObjectHeaderMeta : public ObjectMeta {
   DEFINE_OPTIONAL_FIELD(std::string, storage_class, 1 << 4)
   DEFINE_OPTIONAL_FIELD(uint64_t, crc64, 1 << 5)
 
 #undef DEFINE_OPTIONAL_FIELD
 };
+
+// Compatibility alias for ObjectMeta.
+using ObjectHeaderMeta = ObjectMeta;
 
 struct RequestTrace {
   std::string request_id;       // x-oss-request-id, empty if server unreached
@@ -121,15 +126,7 @@ struct RequestTrace {
 
   int attempts = 0;             // requests sent, including retries
 
-  void reset() {
-    request_id.clear();
-    http_code = 0;
-    server_time_ms = 0;
-    qos_delay_ms = 0;
-    throttled = false;
-    retry_after_ms = 0;
-    attempts = 0;
-  }
+  void reset() { *this = RequestTrace{}; }
 };
 
 template <typename T>
@@ -211,7 +208,9 @@ struct GetObjectParameters {
   int iovcnt = 0;
   off_t offset = 0;
 
-  ObjectHeaderMeta* meta = nullptr;
+  ObjectMeta* meta = nullptr;
+  // batch_get_objects: filled size on success, or -errno (per-object status,
+  // since a batch cannot share the global errno).
   int result = -1;
 };
 
@@ -255,13 +254,13 @@ class Client : public Object {
                            std::string* marker = nullptr,
                            RequestTrace* trace = nullptr) = 0;
 
-  virtual int head_object(std::string_view object, ObjectHeaderMeta& meta,
+  virtual int head_object(std::string_view object, ObjectMeta& meta,
                           RequestTrace* trace = nullptr) = 0;
 
   // return value is the real size if the operation succeeds, otherwise
   // return -1
   ssize_t get_object_range(std::string_view object, char* buf, size_t size,
-                           off_t offset, ObjectHeaderMeta* meta = nullptr,
+                           off_t offset, ObjectMeta* meta = nullptr,
                            RequestTrace* trace = nullptr) {
     return get_object_range(object, offset, size,
         [buf, size](IStream* input) -> ssize_t {
@@ -270,7 +269,7 @@ class Client : public Object {
   }
   ssize_t get_object_range(std::string_view object, const struct iovec* iov,
                            int iovcnt, off_t offset,
-                           ObjectHeaderMeta* meta = nullptr,
+                           ObjectMeta* meta = nullptr,
                            RequestTrace* trace = nullptr) {
     iovector_view view((struct iovec*)iov, iovcnt);
     return get_object_range(object, offset, view.sum(),
@@ -281,7 +280,7 @@ class Client : public Object {
 
   virtual ssize_t get_object_range(std::string_view object, off_t offset,
                                    size_t cnt, BodyReader reader,
-                                   ObjectHeaderMeta* meta = nullptr,
+                                   ObjectMeta* meta = nullptr,
                                    RequestTrace* trace = nullptr) = 0;
 
   // Download several byte ranges of one object within a single GET request,
