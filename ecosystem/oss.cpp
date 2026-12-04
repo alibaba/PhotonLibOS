@@ -480,13 +480,13 @@ class OssClientImpl : public Client {
   int copy_object(std::string_view src_object, std::string_view dst_object,
                   ObjectCopyOptions& opts);
 
-  int init_multipart_upload(std::string_view object, void** context) override {
+  int init_multipart_upload(std::string_view object, void** context) {
     MultipartUploadOptions opts;
     return init_multipart_upload(object, context, opts);
   }
 
   int init_multipart_upload(std::string_view object, void** context,
-                            MultipartUploadOptions& opts) override;
+                            MultipartUploadOptions& opts);
 
   ssize_t upload_part(void* context, size_t cnt,
                       int part_number, BodyWriter writer,
