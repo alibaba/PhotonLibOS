@@ -347,6 +347,74 @@ static bool get_resp_crc64(HTTP_STACK_OP& op, uint64_t* crc64) {
   return estring_view(it.second()).to_uint64_check(crc64);
 }
 
+static const std::string_view kHeaderSSE = "x-oss-server-side-encryption";
+static const std::string_view kHeaderSSEKMSKeyId =
+    "x-oss-server-side-encryption-key-id";
+static const std::string_view kHeaderSSEDataAlgorithm =
+    "x-oss-server-side-data-encryption";
+static const std::string_view kHeaderRequestId = "x-oss-request-id";
+static const std::string_view kHeaderCopySourceIfMatch =
+    "x-oss-copy-source-if-match";
+static const std::string_view kSseAlgorithmAES256 = "AES256";
+static const std::string_view kSseAlgorithmKMS = "KMS";
+static const std::string_view kForbiddenHeaderChars("\r\n\0", 3);
+
+static int validate_sse_options(const SseOptions& sse) {
+  if (sse.algorithm.empty())
+    LOG_ERROR_RETURN(EINVAL, -1, "SSE algorithm must not be empty");
+  if (sse.algorithm != kSseAlgorithmAES256 &&
+      sse.algorithm != kSseAlgorithmKMS)
+    LOG_ERROR_RETURN(EINVAL, -1, "unsupported SSE algorithm `",
+                     sse.algorithm);
+  if (sse.algorithm != kSseAlgorithmKMS && !sse.kms_key_id.empty())
+    LOG_ERROR_RETURN(EINVAL, -1,
+                     "an SSE key id is only allowed with the KMS algorithm");
+  if (estring_view(sse.kms_key_id).find_first_of(kForbiddenHeaderChars) != std::string_view::npos)
+    LOG_ERROR_RETURN(EINVAL, -1,
+                     "SSE key id contains forbidden control characters");
+  return 0;
+}
+
+// Headers::insert returns -EEXIST without setting errno.
+static int insert_header_checked(photon::net::http::Headers& headers,
+                                 std::string_view key,
+                                 std::string_view value) {
+  int r = headers.insert(key, value);
+  if (r >= 0) return 0;
+  if (r == -EEXIST)
+    LOG_ERROR_RETURN(EEXIST, -1, "duplicate header `", key);
+  return r;
+}
+
+static int add_sse_headers(photon::net::http::Headers& headers, const SseOptions& sse) {
+  int r = validate_sse_options(sse);
+  if (r < 0) return r;
+  r = insert_header_checked(headers, kHeaderSSE, sse.algorithm);
+  if (r < 0) return r;
+  if (!sse.kms_key_id.empty()) {
+    r = insert_header_checked(headers, kHeaderSSEKMSKeyId, sse.kms_key_id);
+    if (r < 0) return r;
+  }
+  return 0;
+}
+
+static SseResponse parse_sse_fields(const photon::net::http::Headers& headers) {
+  SseResponse response;
+  auto parse_field = [&](std::string_view name, void (SseResponse::*setter)(const std::string&)) {
+    auto it = headers.find(name);
+    if (it != headers.end()) (response.*setter)(std::string(it.second()));
+  };
+  parse_field(kHeaderSSE, &SseResponse::set_algorithm);
+  parse_field(kHeaderSSEKMSKeyId, &SseResponse::set_kms_key_id);
+  parse_field(kHeaderSSEDataAlgorithm, &SseResponse::set_data_algorithm);
+  parse_field(kHeaderRequestId, &SseResponse::set_request_id);
+  return response;
+}
+
+void parse_sse_response(const photon::net::http::Headers& headers, OptValue<SseResponse>* out) {
+  if (out) out->set(parse_sse_fields(headers));
+}
+
 static ssize_t body_writer_cb(void* iov_view, photon::net::http::Request* req) {
   auto view = static_cast<iovector_view*>(iov_view);
   auto ret = req->writev(view->iov, view->iovcnt);
@@ -411,7 +479,13 @@ class OssClientImpl : public Client {
   int copy_object(std::string_view src_object, std::string_view dst_object,
                   ObjectCopyOptions& opts);
 
-  int init_multipart_upload(std::string_view object, void** context);
+  int init_multipart_upload(std::string_view object, void** context) {
+    MultipartUploadOptions opts;
+    return init_multipart_upload(object, context, opts);
+  }
+
+  int init_multipart_upload(std::string_view object, void** context,
+                            MultipartUploadOptions& opts);
 
   ssize_t upload_part(void* context, size_t cnt,
                       int part_number, BodyWriter writer,
@@ -764,13 +838,35 @@ int OssClient::do_list_objects_v1(std::string_view bucket,
 
 int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
                               ObjectCopyOptions& opts) {
+  if (opts.sse_response) opts.sse_response->reset();
+  if (opts.sse.has_value()) {
+    int r = validate_sse_options(opts.sse.value());
+    if (r < 0) return r;
+  }
+  if (!opts.source_if_match.empty() &&
+      estring_view(opts.source_if_match).find_first_of(kForbiddenHeaderChars) != std::string_view::npos)
+    LOG_ERROR_RETURN(EINVAL, -1,
+                     "source_if_match contains forbidden control characters");
+  int r = 0;
+
   DEFINE_ONSTACK_OP(m_client, Verb::PUT, dst_oss_url.url());
 
   estring oss_copy_source =
       estring("/").appends(src_oss_url.bucket(), "/", src_oss_url.object(true));
-  op.req.headers.insert(OSS_HEADER_KEY_X_OSS_COPY_SOURCE, oss_copy_source);
+  r = op.req.headers.insert(OSS_HEADER_KEY_X_OSS_COPY_SOURCE, oss_copy_source);
+  if (r < 0) return r;
   if (!opts.overwrite) {
-    op.req.headers.insert(OSS_HEADER_KEY_X_OSS_FORBID_OVERWRITE, "true");
+    r = op.req.headers.insert(OSS_HEADER_KEY_X_OSS_FORBID_OVERWRITE, "true");
+    if (r < 0) return r;
+  }
+  if (!opts.source_if_match.empty()) {
+    r = insert_header_checked(op.req.headers, kHeaderCopySourceIfMatch,
+                              opts.source_if_match);
+    if (r < 0) return r;
+  }
+  if (opts.sse.has_value()) {
+    r = add_sse_headers(op.req.headers, opts.sse.value());
+    if (r < 0) return r;
   }
 
   std::string_view dst_type{};  // use the same content type as the source
@@ -785,8 +881,22 @@ int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
   }
 
   opts.crc64.reset();
-  int r = sign_and_call(op, Verb::PUT, dst_oss_url);
+  r = sign_and_call(op, Verb::PUT, dst_oss_url);
   if (r < 0) return r;
+
+  // OSS can return HTTP 200 with an Error XML body.
+  auto reader = get_xml_node(op);
+  if (!reader) LOG_ERROR_RETURN(EINVAL, -1, "failed to parse xml resp_body");
+  if (!reader["CopyObjectResult"]) {
+    auto err_node = reader["Error"];
+    if (err_node) {
+      LOG_ERROR_RETURN(EIO, -1, "Copy error: Code[`], Message[`], request-id[`]", err_node["Code"].to_string_view(),
+                       err_node["Message"].to_string_view(), op.resp.headers[kHeaderRequestId]);
+    }
+    LOG_ERROR_RETURN(EINVAL, -1, "unexpected copy response without CopyObjectResult");
+  }
+
+  parse_sse_response(op.resp.headers, opts.sse_response);
 
   uint64_t crc64;
   if (get_resp_crc64(op, &crc64)) opts.crc64.set(crc64);
@@ -978,6 +1088,7 @@ int OssClient::list_objects(std::string_view prefix, ListObjectsCallback cb,
 
 int OssClient::head_object(std::string_view object, ObjectHeaderMeta& meta,
                            RequestTrace* trace) {
+  meta.reset_sse();
   auto oss_url = make_oss_url(object);
   DEFINE_ONSTACK_OP(m_client, Verb::HEAD, oss_url.url());
   int r = sign_and_call(op, Verb::HEAD, oss_url, {}, false, trace);
@@ -999,6 +1110,9 @@ int OssClient::fill_meta(HTTP_STACK_OP& op, ObjectHeaderMeta& meta) {
   if (it != op.resp.headers.end()) {
     meta.set_crc64(estring_view(it.second()).to_uint64());
   }
+
+  meta.sse = parse_sse_fields(op.resp.headers);
+  meta.set_sse();
   return 0;
 }
 
@@ -1044,6 +1158,7 @@ ssize_t OssClient::get_object_range(std::string_view obj_path, off_t offset,
                                     size_t cnt, BodyReader reader,
                                     ObjectHeaderMeta* meta,
                                     RequestTrace* trace) {
+  if (meta) meta->reset_sse();
   if (cnt == 0) return 0;
   int retry_times = m_oss_options.retry_times;
   auto retry_interval = m_oss_options.retry_base_interval_us;
@@ -1606,9 +1721,20 @@ ssize_t OssClient::put_object(std::string_view object, size_t cnt,
   auto oss_url = make_oss_url(object);
   auto content_type = lookup_mime_type(object);
 
+  if (opts.sse_response) opts.sse_response->reset();
+  if (opts.sse.has_value()) {
+    int r = validate_sse_options(opts.sse.value());
+    if (r < 0) return r;
+  }
+  int r = 0;
+
   DEFINE_ONSTACK_OP(m_client, Verb::PUT, oss_url.url());
   if (!content_type.empty()) {
     op.req.headers.insert(OSS_HEADER_KEY_CONTENT_TYPE, content_type);
+  }
+  if (opts.sse.has_value()) {
+    r = add_sse_headers(op.req.headers, opts.sse.value());
+    if (r < 0) return r;
   }
   op.req.headers.content_length(cnt);
   auto body_writer_wrapper = [&writer, cnt](photon::net::http::Request* req) -> ssize_t {
@@ -1619,8 +1745,9 @@ ssize_t OssClient::put_object(std::string_view object, size_t cnt,
     return 0;
   };
   op.body_writer = body_writer_wrapper;
-  int r = sign_and_call(op, Verb::PUT, oss_url, {}, false, trace);
+  r = sign_and_call(op, Verb::PUT, oss_url, {}, false, trace);
   if (r < 0) return r;
+  parse_sse_response(op.resp.headers, opts.sse_response);
   r = verify_crc64_if_needed(op, oss_url.object(), opts.expected_crc64);
   if (r < 0) return r;
   fill_upload_response(op, opts);
@@ -1631,6 +1758,9 @@ ssize_t OssClient::append_object(std::string_view object,
                                  const struct iovec* iov, int iovcnt,
                                  off_t position, ObjectUploadOptions& opts,
                                  RequestTrace* trace) {
+  if (opts.sse_response) opts.sse_response->reset();
+  if (opts.sse.has_value())
+    LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on AppendObject");
   iovector_view view((struct iovec*)iov, iovcnt);
   auto cnt = view.sum();
 
@@ -1652,6 +1782,7 @@ ssize_t OssClient::append_object(std::string_view object,
   op.body_writer = {&view, &body_writer_cb};
   int r = sign_and_call(op, Verb::POST, oss_url, query_params, false, trace);
   if (r < 0) return r;
+  parse_sse_response(op.resp.headers, opts.sse_response);
   r = verify_crc64_if_needed(op, oss_url.object(), opts.expected_crc64);
   if (r < 0) return r;
   fill_upload_response(op, opts);
@@ -1674,7 +1805,17 @@ struct oss_multipart_context {
   photon::spinlock lock;
 };
 
-int OssClient::init_multipart_upload(std::string_view object, void** context) {
+int OssClient::init_multipart_upload(std::string_view object, void** context,
+                                     MultipartUploadOptions& opts) {
+  if (opts.sse_response) opts.sse_response->reset();
+  if (!context) LOG_ERROR_RETURN(EINVAL, -1, "Init requires a context output");
+  *context = nullptr;
+  if (opts.sse.has_value()) {
+    int r = validate_sse_options(opts.sse.value());
+    if (r < 0) return r;
+  }
+  int r = 0;
+
   auto oss_url = make_oss_url(object);
 
   DEFINE_CONST_STATIC_ORDERED_STRING_KV(query_params,
@@ -1686,8 +1827,12 @@ int OssClient::init_multipart_upload(std::string_view object, void** context) {
   auto content_type = lookup_mime_type(object);
   if (!content_type.empty())
     op.req.headers.insert(OSS_HEADER_KEY_CONTENT_TYPE, content_type);
+  if (opts.sse.has_value()) {
+    r = add_sse_headers(op.req.headers, opts.sse.value());
+    if (r < 0) return r;
+  }
 
-  int r = sign_and_call(op, Verb::POST, oss_url, query_params);
+  r = sign_and_call(op, Verb::POST, oss_url, query_params);
   if (r < 0) return r;
 
   auto reader = get_xml_node(op);
@@ -1695,6 +1840,8 @@ int OssClient::init_multipart_upload(std::string_view object, void** context) {
   auto upload_id = NodeStrValue(reader["InitiateMultipartUploadResult"]["UploadId"]);
   if (!upload_id.has_value())
     LOG_ERROR_RETURN(EINVAL, -1, "invalid response with no upload id provided");
+
+  parse_sse_response(op.resp.headers, opts.sse_response);
 
   oss_multipart_context* ctx = new oss_multipart_context;
   ctx->obj_path.appends(object);
@@ -1707,8 +1854,11 @@ int OssClient::init_multipart_upload(std::string_view object, void** context) {
 ssize_t OssClient::upload_part(void* context, size_t cnt,
                                int part_number, BodyWriter writer,
                                ObjectUploadOptions& opts) {
+  if (opts.sse_response) opts.sse_response->reset();
   assert(context);
 
+  if (opts.sse.has_value())
+    LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on UploadPart");
   oss_multipart_context* ctx = (oss_multipart_context*)context;
   assert(!ctx->upload_id.empty());
 
@@ -1739,6 +1889,7 @@ ssize_t OssClient::upload_part(void* context, size_t cnt,
   if (etag.empty())
     LOG_ERROR_RETURN(EINVAL, -1, "unexpected response with empty etag");
 
+  parse_sse_response(op.resp.headers, opts.sse_response);
   r = verify_crc64_if_needed(op, oss_url.object(), opts.expected_crc64);
   if (r < 0) return r;
 
@@ -1827,7 +1978,11 @@ int OssClient::complete_multipart_upload(void* context,
   iovector_view view(&iov, 1);
   auto oss_url = make_oss_url(ctx->obj_path);
 
+  // Consume context even when local validation fails.
   DEFER(delete ctx);
+
+  if (opts.sse_response) opts.sse_response->reset();
+  if (opts.sse.has_value()) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on CompleteMultipartUpload");
 
   // must appear in dictionary order!
   DEFINE_ORDERED_STRING_KV(query_params,
@@ -1837,6 +1992,20 @@ int OssClient::complete_multipart_upload(void* context,
   op.body_writer = {&view, &body_writer_cb};
   int r = sign_and_call(op, Verb::POST, oss_url, query_params);
   if (r < 0) return r;
+
+  // OSS can return HTTP 200 with an Error XML body.
+  auto reader = get_xml_node(op);
+  if (!reader) LOG_ERROR_RETURN(EINVAL, -1, "failed to parse xml resp_body");
+  if (!reader["CompleteMultipartUploadResult"]) {
+    auto err_node = reader["Error"];
+    if (err_node) {
+      LOG_ERROR_RETURN(EIO, -1, "Complete error: Code[`], Message[`], request-id[`]", err_node["Code"].to_string_view(),
+                       err_node["Message"].to_string_view(), op.resp.headers[kHeaderRequestId]);
+    }
+    LOG_ERROR_RETURN(EINVAL, -1, "unexpected complete response without CompleteMultipartUploadResult");
+  }
+
+  parse_sse_response(op.resp.headers, opts.sse_response);
   r = verify_crc64_if_needed(op, oss_url.object(), opts.expected_crc64);
   if (r < 0) return r;
   fill_upload_response(op, opts);
@@ -2193,6 +2362,17 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
                                             uint32_t cache_ttl_secs) {
   if (cache_ttl_secs) return new CachedAuthenticator(auth, cache_ttl_secs);
   return auth;
+}
+
+int Client::init_multipart_upload(std::string_view object, void** context,
+                                  MultipartUploadOptions& opts) {
+  if (context) *context = nullptr;
+  if (opts.sse_response) opts.sse_response->reset();
+  if (opts.sse.has_value())
+    LOG_ERROR_RETURN(
+        EOPNOTSUPP, -1,
+        "this Client implementation does not support multipart SSE options");
+  return init_multipart_upload(object, context);
 }
 
 }  // namespace objstore

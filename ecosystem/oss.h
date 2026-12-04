@@ -102,13 +102,6 @@ struct ObjectMeta {
   DEFINE_OPTIONAL_FIELD(std::string, type, 1 << 3)  // Appendable/Normal/...
 };
 
-struct ObjectHeaderMeta : public ObjectMeta {
-  DEFINE_OPTIONAL_FIELD(std::string, storage_class, 1 << 4)
-  DEFINE_OPTIONAL_FIELD(uint64_t, crc64, 1 << 5)
-
-#undef DEFINE_OPTIONAL_FIELD
-};
-
 struct RequestTrace {
   std::string request_id;       // x-oss-request-id, empty if server unreached
   int http_code = 0;            // HTTP status code, 0 if server unreached
@@ -152,11 +145,49 @@ class OptValue {
   bool has_value_ = false;
 };
 
+// Accepted by PutObject, CopyObject and multipart Init only.
+struct SseOptions {
+  std::string algorithm;   // e.g. "AES256", "KMS"
+  std::string kms_key_id;  // optional CMK id for the KMS algorithm
+};
+
+// Observed SSE attributes; policy verification belongs to the caller.
+struct SseResponse {
+  uint8_t flags = 0;
+
+  DEFINE_OPTIONAL_FIELD(std::string, algorithm, 1 << 0)
+  DEFINE_OPTIONAL_FIELD(std::string, kms_key_id, 1 << 1)
+  // x-oss-server-side-data-encryption, distinct from the SSE mode.
+  DEFINE_OPTIONAL_FIELD(std::string, data_algorithm, 1 << 2)
+  DEFINE_OPTIONAL_FIELD(std::string, request_id, 1 << 3)
+
+  void reset() { flags = 0; }
+};
+
+// A present observation records business success, even without SSE headers.
+void parse_sse_response(const photon::net::http::Headers& headers, OptValue<SseResponse>* out);
+
+struct ObjectHeaderMeta : public ObjectMeta {
+  DEFINE_OPTIONAL_FIELD(std::string, storage_class, 1 << 4)
+  DEFINE_OPTIONAL_FIELD(uint64_t, crc64, 1 << 5)
+  DEFINE_OPTIONAL_FIELD(SseResponse, sse, 1 << 6)
+
+#undef DEFINE_OPTIONAL_FIELD
+};
+
 struct ObjectCopyOptions {
   bool overwrite = false;
   bool set_mime = false;
 
   OptValue<uint64_t> crc64;
+
+  // CopyObject does not inherit the source encryption policy.
+  OptValue<SseOptions> sse;
+  // x-oss-copy-source-if-match.
+  std::string source_if_match;
+
+  // outputs
+  OptValue<SseResponse>* sse_response = nullptr;
 };
 
 struct ObjectPartCopyOptions {
@@ -229,6 +260,18 @@ struct ObjectUploadOptions {
 
   // outputs
   std::string *etag = nullptr;
+
+  // Append new fields after crc64/etag for existing aggregate initializers.
+  // SSE input is accepted only by PutObject.
+  OptValue<SseOptions> sse;
+
+  OptValue<SseResponse>* sse_response = nullptr;
+};
+
+// OSS fixes encryption at Init; callers retain their verification policy.
+struct MultipartUploadOptions {
+  OptValue<SseOptions> sse;
+  OptValue<SseResponse>* sse_response = nullptr;
 };
 
 // [WARNING] Retry-safety MUST be made sure. The framework re-calls from the 
@@ -481,6 +524,12 @@ class Client : public Object {
   virtual int get_object_meta(std::string_view obj, ObjectMeta& meta) = 0;
 
   virtual void set_credentials(CredentialParameters&& credentials) = 0;
+
+  // Legacy implementations fall back without SSE, otherwise return EOPNOTSUPP.
+  // Requires a valid context output. Complete/Abort consume context on every
+  // outcome; all Part operations must finish first.
+  virtual int init_multipart_upload(std::string_view object, void** context,
+                                    MultipartUploadOptions& opts);
 };
 
 Client* new_oss_client(const ClientOptions& opt, Authenticator* auth);
