@@ -21,13 +21,14 @@ limitations under the License.
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <vector>
 #include <numeric>
 #include <sys/statvfs.h>
 
 #include "cache_store.h"
 #include <photon/common/alog.h>
 #include <photon/common/alog-stdstring.h>
-#include <photon/common/enumerable.h>
+#include <photon/common/estring.h>
 #include <photon/common/utility.h>
 #include <photon/photon.h>
 #include <photon/thread/thread11.h>
@@ -461,51 +462,99 @@ bool FileCachePool::afterFtrucate(FileNameMap::iterator iter) {
 }
 
 int FileCachePool::traverseDir(const std::string& root) {
-  // Scan-time parallel stat: names are collected in batches of
-  // kScanBatchSize and stat()ed on kScanStatWorkers OS threads.
-  static constexpr size_t kScanBatchSize = 1024;
-  static constexpr size_t kScanStatWorkers = 8;
-
-  photon::WorkPool wp(kScanStatWorkers, photon::INIT_EVENT_NONE,
-                      photon::INIT_IO_NONE, -1);
+  // Parallel scan: the sub-directories directly under root are handed to
+  // kScanWorkers worker threads. Each task walks a whole sub-tree with Walker,
+  // stat()s the files it meets and queues the results as one batch. Only this
+  // coroutine takes the batches out and insertFile()s them, under m_lock_.
+  // A task covers a whole sub-tree, so the parallelism is bounded by the
+  // number of sub-directories directly under root.
+  static constexpr size_t kScanWorkers = 8;
   struct ScanEntry {
     std::string name;
     uint64_t size;
-    bool ok;
   };
-  std::vector<ScanEntry> batch;
-  batch.reserve(kScanBatchSize);
+  std::vector<std::string> subdirs;
+  std::vector<std::vector<ScanEntry>> results;  // batches, guarded by lock
+  size_t finished = 0;                          // sub-trees done, by lock too
+  photon::mutex lock;
   photon::semaphore sem(0);
   int count = 0;
 
-  auto processBatch = [&]() {
-    for (auto& e : batch) {
-      wp.async_call(new auto([this, &e, &sem] {
-        DEFER(sem.signal(1));
-        struct stat st = {};
-        if (mediaFs_->stat(e.name.c_str(), &st) < 0)
-            LOG_ERRNO_RETURN(0, void(), "stat failed, name : `", e.name);
-        e.size = st.st_blocks * kDiskBlockSize;
-        e.ok = true;
-      }));
+  // Runs on a worker thread: lists and stat()s one sub-tree into a batch.
+  auto scanDir = [&](const std::string& dir) {
+    std::vector<ScanEntry> entries;
+    for (Walker walker(mediaFs_, dir); walker.valid(); walker.next()) {
+      if (exit_) break;
+      auto name = walker.path();
+      struct stat st = {};
+      if (mediaFs_->stat(name.data(), &st) < 0)
+        LOG_ERROR("stat failed, name : `, errno `", name, ERRNO());
+      else
+        entries.push_back({std::string(name), st.st_blocks * kDiskBlockSize});
     }
-    sem.wait(batch.size());
-    for (auto& e : batch) {
-      if (e.ok) insertFile(e.name, e.size);
+    {
+      SCOPED_LOCK(lock);
+      results.push_back(std::move(entries));
+      finished++;
     }
-    count += batch.size();
-    batch.clear();
+    sem.signal(1);
   };
 
-  for (auto file : enumerable(Walker(mediaFs_, root))) {
+  // insertFile()s the batches queued so far. Returns true once every sub-tree
+  // is done (and its batch taken).
+  auto insertResults = [&]() {
+    std::vector<std::vector<ScanEntry>> taken;
+    bool done;
+    {
+      SCOPED_LOCK(lock);
+      done = finished == subdirs.size();
+      taken.swap(results);
+    }
+    for (auto& entries : taken) {
+      for (auto& e : entries) insertFile(e.name, e.size);
+      count += entries.size();
+    }
+    return done;
+  };
+
+  // Sub-directories directly under root are scanned in parallel; files there,
+  // if any, are inserted right away.
+  auto dirp = mediaFs_->opendir(root.c_str());
+  if (!dirp) {
+    LOG_ERRNO_RETURN(0, -1, "failed to opendir(`)", root);
+  }
+  DEFER(mediaFs_->closedir(dirp));
+
+  std::string prefix = root;
+  if (prefix.back() != '/') prefix.push_back('/');
+  while (auto entry = dirp->readdir()) {
     if (exit_) break;
-    batch.push_back({std::string(file), 0, false});
-    if (batch.size() >= kScanBatchSize) {
-      processBatch();
-      photon::thread_yield();
+    std::string_view name = entry->d_name;
+    if (is_dots(name)) continue;
+    auto path = estring().appends(prefix, name);
+    struct stat st = {};
+    if (mediaFs_->lstat(path.c_str(), &st) < 0) {
+      LOG_ERROR("lstat failed, name : `, errno `", path, ERRNO());
+    } else if (S_ISDIR(st.st_mode)) {
+      subdirs.push_back(path);
+    } else if (mediaFs_->stat(path.c_str(), &st) == 0) {
+      insertFile(path, st.st_blocks * kDiskBlockSize);
+      count++;
     }
   }
-  if (!exit_ && !batch.empty()) processBatch();
+
+  if (!subdirs.empty()) {
+    photon::WorkPool wp(std::min(kScanWorkers, subdirs.size()),
+                        photon::INIT_EVENT_NONE, photon::INIT_IO_NONE, -1);
+    for (auto& dir : subdirs) {
+      wp.async_call(new auto([&dir, &scanDir] { scanDir(dir); }));
+    }
+    while (!insertResults()) {
+      if (exit_) break;
+      sem.wait(1);
+    }
+  }
+
   LOG_INFO("` files under path `", count, root);
   return 0;
 }
@@ -526,10 +575,9 @@ int FileCachePool::insertFile(std::string_view file, uint64_t fileSize) {
   for (auto* tier : coldTiers_) {
     if (tier->contains(file)) return 0;
   }
-  coldTiers_[0]->insert(file);
+  // Scanned files go to the idle tier directly.
+  coldTiers_.back()->insert(file);
   totalUsed_ += fileSize;
-
-  demoteToCold();
   return 0;
 }
 
@@ -662,11 +710,11 @@ std::string_view InactiveCacheTier::victim() { return lru_.back()->first; }
 
 // --- IdleCacheTier ---
 bool IdleCacheTier::contains(std::string_view name) {
-  return index_.find(std::string(name)) != index_.end();
+  return index_.find(name) != index_.end();
 }
 
 void IdleCacheTier::remove(std::string_view name) {
-  auto it = index_.find(std::string(name));
+  auto it = index_.find(name);
   if (it == index_.end()) return;
   index_.erase(it);
 }
