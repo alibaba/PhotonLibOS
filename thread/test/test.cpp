@@ -967,6 +967,141 @@ TEST(context_switch, defer)
     switch_context_defer(r.from, r.to, &defer_ctx, th);
 }
 
+namespace {
+using SwitchCheck = long double (*)(photon::thread*, photon::thread*, long double);
+
+struct SwitchProbe {
+    photon::thread* self = nullptr;
+    photon::thread* peer = nullptr;
+    int seed = 0;
+    int matches = 0;
+    SwitchCheck check = nullptr;
+};
+}  // namespace
+
+#if defined(__x86_64__)
+constexpr int kSwitchRounds = 32;
+
+// Keep the live value / red-zone locals in an out-of-line leaf: the switch's
+// call is hidden in asm, so the compiler may keep an x87 value in %st(0) and
+// place locals in the 128-byte red zone across it.
+//
+// Note: the red-zone case needs an NDEBUG (release) build. With asserts on,
+// switch_context's prepare_switch() emits calls on the assert-fail path, so the
+// helper is no longer a leaf and the compiler keeps its locals in a normal
+// frame instead of the red zone.
+__attribute__((noinline))
+long double CheckX87AcrossSwitch(photon::thread* from, photon::thread* to,
+                                 long double value) {
+    asm volatile("" : "+t"(value));
+    switch_context(from, to);
+    asm volatile("" : "+t"(value));
+    return value;
+}
+
+__attribute__((noinline))
+long double CheckRedZoneAcrossSwitch(photon::thread* from, photon::thread* to,
+                                     long double value) {
+    volatile uint64_t words[2] = {0x1111222233334444ULL, 0x5555666677778888ULL};
+    switch_context(from, to);
+    bool intact = words[0] == 0x1111222233334444ULL &&
+                  words[1] == 0x5555666677778888ULL;
+    return intact ? value : -1.0L;
+}
+
+void* SwitchWithLiveValue(void* arg) {
+    auto* probe = static_cast<SwitchProbe*>(arg);
+    auto* me = probe->self;
+    auto* peer = probe->peer;
+    for (int i = 0; i < kSwitchRounds; ++i) {
+        me->state = states::READY;
+        peer->state = states::RUNNING;
+        CURRENT = peer;  // the raw switch does not update CURRENT
+        long double expected = (probe->seed + i) * 0.5L;
+        probe->matches += probe->check(me, peer, expected) == expected;
+    }
+    return nullptr;
+}
+
+void RunSwitchProbe(SwitchCheck check) {
+    SwitchProbe first, second;
+    second.seed = kSwitchRounds;
+    first.check = second.check = check;
+    auto* t1 = thread_create(&SwitchWithLiveValue, &first);
+    auto* t2 = thread_create(&SwitchWithLiveValue, &second);
+    ASSERT_NE(nullptr, t1);
+    ASSERT_NE(nullptr, t2);
+    first.self = t1;
+    first.peer = t2;
+    second.self = t2;
+    second.peer = t1;
+    // One yield runs both threads to completion: they switch to each other
+    // directly, then die back into the scheduler.
+    thread_yield();
+    EXPECT_EQ(kSwitchRounds, first.matches);
+    EXPECT_EQ(kSwitchRounds, second.matches);
+}
+
+TEST(context_switch, preserves_live_x87_values) {
+    RunSwitchProbe(CheckX87AcrossSwitch);
+}
+
+TEST(context_switch, preserves_red_zone_locals) {
+    RunSwitchProbe(CheckRedZoneAcrossSwitch);
+}
+
+// Force live values into the callee-saved GPRs the switch saves, so a register
+// the switch fails to save/restore is detected instead of hidden by the
+// optimizer. The value is a long double only to reuse the SwitchCheck harness
+// above; the registers under test are pinned from its integer part.
+__attribute__((noinline))
+long double CheckCalleeSavedGprsAcrossSwitch(photon::thread* from,
+                                             photon::thread* to,
+                                             long double value) {
+    uint64_t v = (uint64_t)value;
+    register uint64_t rbx asm("rbx") = v;
+    register uint64_t r12 asm("r12") = v + 1;
+    register uint64_t r13 asm("r13") = v + 2;
+    register uint64_t r14 asm("r14") = v + 3;
+    register uint64_t r15 asm("r15") = v + 4;
+    switch_context(from, to);
+    asm volatile("" : "+r"(rbx), "+r"(r12), "+r"(r13), "+r"(r14), "+r"(r15));
+    bool intact = rbx == v && r12 == v + 1 && r13 == v + 2 && r14 == v + 3 &&
+                  r15 == v + 4;
+    return intact ? value : -1.0L;
+}
+
+TEST(context_switch, preserves_live_callee_saved_gprs) {
+    RunSwitchProbe(CheckCalleeSavedGprsAcrossSwitch);
+}
+
+static void defer_noop(void*) {}
+
+// Same, but through the defer path: switch_context_defer() must save/restore
+// the same callee-saved GPRs. The defer function is a no-op that returns into
+// the resumed fiber.
+__attribute__((noinline))
+long double CheckCalleeSavedGprsDeferAcrossSwitch(photon::thread* from,
+                                                  photon::thread* to,
+                                                  long double value) {
+    uint64_t v = (uint64_t)value;
+    register uint64_t rbx asm("rbx") = v;
+    register uint64_t r12 asm("r12") = v + 1;
+    register uint64_t r13 asm("r13") = v + 2;
+    register uint64_t r14 asm("r14") = v + 3;
+    register uint64_t r15 asm("r15") = v + 4;
+    switch_context_defer(from, to, &defer_noop, nullptr);
+    asm volatile("" : "+r"(rbx), "+r"(r12), "+r"(r13), "+r"(r14), "+r"(r15));
+    bool intact = rbx == v && r12 == v + 1 && r13 == v + 2 && r14 == v + 3 &&
+                  r15 == v + 4;
+    return intact ? value : -1.0L;
+}
+
+TEST(context_switch, preserves_live_callee_saved_gprs_defer) {
+    RunSwitchProbe(CheckCalleeSavedGprsDeferAcrossSwitch);
+}
+#endif  // defined(__x86_64__)
+
 template<typename...Ts>
 void std_threads_create_join(int N, Ts&&...xs)
 {
