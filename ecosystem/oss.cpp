@@ -200,6 +200,8 @@ static int error_http_status_to_errno(int status_code) {
       return ENOENT;
     case 409:
       return ENOTSUP;
+    case 412:
+      return ESTALE;
     case 416:
       return EINVAL;
   }
@@ -1054,6 +1056,10 @@ retry:
   DEFINE_ONSTACK_OP(m_client, Verb::GET, oss_url.url());
   op.req.headers.insert(OSS_HEADER_KEY_X_OSS_RANGE_BEHAVIOR, "standard");
   op.req.headers.range(offset, offset + cnt - 1);
+  // A pre-set meta->etag is the If-Match condition: on version mismatch the
+  // server returns 412 (mapped to ESTALE) without transferring the body.
+  if (meta && meta->has_etag())
+    op.req.headers.insert(OSS_HEADER_KEY_IF_MATCH, meta->etag);
   int r = sign_and_call(op, Verb::GET, oss_url, {}, invalidate_cache, trace);
   if (r < 0) {
     if (errno == EACCES && !invalidate_cache) {
