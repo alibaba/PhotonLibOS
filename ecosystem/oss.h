@@ -474,7 +474,8 @@ class Client : public Object {
 
   virtual int rename_object(std::string_view src_path,
                             std::string_view dst_path,
-                            bool set_mime = false) = 0;
+                            bool set_mime = false,
+                            bool overwrite = true) = 0;
 
   virtual int put_symlink(std::string_view obj, std::string_view target) = 0;
 
