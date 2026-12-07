@@ -19,6 +19,7 @@ limitations under the License.
 // all the defined header keys should be in lower case
 static const char OSS_HEADER_KEY_CONTENT_TYPE[]   = "content-type";
 static const char OSS_HEADER_KEY_CONTENT_MD5[]    = "content-md5";
+static const char OSS_HEADER_KEY_IF_MATCH[]       = "if-match";
 static const char OSS_HEADER_KEY_X_OSS_COPY_SOURCE[]        = "x-oss-copy-source";
 static const char OSS_HEADER_KEY_X_OSS_COPY_SOURCE_RANGE[]  = "x-oss-copy-source-range";
 static const char OSS_HEADER_KEY_X_OSS_METADATA_DIRECTIVE[] = "x-oss-metadata-directive";
