@@ -433,7 +433,7 @@ class OssClientImpl : public Client {
   int delete_object(std::string_view obj);
 
   int rename_object(std::string_view src_path, std::string_view dst_path,
-                    bool set_mime = false);
+                    bool set_mime = false, bool overwrite = true);
 
   int put_symlink(std::string_view obj, std::string_view target);
 
@@ -890,12 +890,13 @@ retry:
 }
 
 int OssClient::rename_object(std::string_view src_path,
-                             std::string_view dst_path, bool set_mime) {
+                             std::string_view dst_path, bool set_mime,
+                             bool overwrite) {
   auto src_oss_url = make_oss_url(src_path);
   auto dst_oss_url = make_oss_url(dst_path);
 
   ObjectCopyOptions opts;
-  opts.overwrite = true;
+  opts.overwrite = overwrite;
   opts.set_mime = set_mime;
   if (do_copy_object(src_oss_url, dst_oss_url, opts) < 0) return -1;
   // Same key: the copy succeeds, so deleting src would remove the object.
