@@ -282,6 +282,9 @@ class Client : public Object {
         }, meta, trace);
   }
 
+  // If meta->etag is set before the call, it is sent as If-Match: a version
+  // mismatch returns -1 with errno ESTALE (HTTP 412) and no body is read.
+  // On success meta is filled with the response metadata (etag included).
   virtual ssize_t get_object_range(std::string_view object, off_t offset,
                                    size_t cnt, BodyReader reader,
                                    ObjectHeaderMeta* meta = nullptr,
