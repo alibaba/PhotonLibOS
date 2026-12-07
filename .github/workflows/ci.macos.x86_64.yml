@@ -11,7 +11,7 @@ on:
 jobs:
   macOS13-x86:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - uses: szenius/set-timezone@v2.0
