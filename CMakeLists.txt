@@ -206,7 +206,7 @@ endif ()
 
 # An object library compiles source files but does not archive or link their object files.
 add_library(photon_obj OBJECT ${PHOTON_SRC})
-target_include_directories(photon_obj PRIVATE include)
+target_include_directories(photon_obj PRIVATE include ${OPENSSL_INCLUDE_DIRS})
 
 target_compile_definitions(photon_obj PRIVATE _FILE_OFFSET_BITS=64 FUSE_USE_VERSION=29)
 if (PHOTON_ENABLE_URING)
@@ -291,7 +291,7 @@ list(APPEND version_scripts "-Wl,--version-script=${PROJECT_SOURCE_DIR}/tools/li
 # Link photon shared lib
 add_library(photon_shared SHARED $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_shared PROPERTIES OUTPUT_NAME photon)
-target_include_directories(photon_shared PUBLIC include ${CURL_INCLUDE_DIRS})
+target_include_directories(photon_shared PUBLIC include ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIRS})
 if (NOT APPLE)
     target_link_libraries(photon_shared
             PRIVATE ${version_scripts} -Wl,--whole-archive ${static_deps} -Wl,--no-whole-archive
@@ -307,7 +307,7 @@ endif ()
 # Link photon static lib
 add_library(photon_static STATIC $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_static PROPERTIES OUTPUT_NAME photon_sole)
-target_include_directories(photon_static PUBLIC include ${CURL_INCLUDE_DIRS})
+target_include_directories(photon_static PUBLIC include ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIRS})
 target_link_libraries(photon_static
         PUBLIC ${shared_deps}
         PRIVATE ${static_deps}
