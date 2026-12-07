@@ -383,16 +383,15 @@ class OssClientImpl : public Client {
                    ListObjectsParameters = {}, std::string* marker = nullptr,
                    RequestTrace* trace = nullptr);
 
-  int head_object(std::string_view object, ObjectHeaderMeta& meta,
+  int head_object(std::string_view object, ObjectMeta& meta,
                   RequestTrace* trace = nullptr);
 
   int fill_meta(HTTP_STACK_OP& op, ObjectMeta& meta);
-  int fill_meta(HTTP_STACK_OP& op, ObjectHeaderMeta& meta);
   int fill_upload_response(HTTP_STACK_OP& op, ObjectUploadOptions& opts);
 
   ssize_t get_object_range(std::string_view object, off_t offset,
                            size_t cnt, BodyReader reader,
-                           ObjectHeaderMeta* meta = nullptr,
+                           ObjectMeta* meta = nullptr,
                            RequestTrace* trace = nullptr);
 
   int batch_get_objects(std::vector<GetObjectParameters>& params,
@@ -979,30 +978,13 @@ int OssClient::list_objects(std::string_view prefix, ListObjectsCallback cb,
   return 0;
 }
 
-int OssClient::head_object(std::string_view object, ObjectHeaderMeta& meta,
+int OssClient::head_object(std::string_view object, ObjectMeta& meta,
                            RequestTrace* trace) {
   auto oss_url = make_oss_url(object);
   DEFINE_ONSTACK_OP(m_client, Verb::HEAD, oss_url.url());
   int r = sign_and_call(op, Verb::HEAD, oss_url, {}, false, trace);
   if (r < 0) return r;
   return fill_meta(op, meta);
-}
-
-int OssClient::fill_meta(HTTP_STACK_OP& op, ObjectHeaderMeta& meta) {
-  int ret = fill_meta(op, (ObjectMeta&)meta);
-  if (ret < 0) return ret;
-
-  auto it = op.resp.headers.find("x-oss-storage-class");
-  if (it != op.resp.headers.end()) {
-    meta.set_storage_class();
-    meta.storage_class.assign(it.second().data(), it.second().size());
-  }
-
-  it = op.resp.headers.find("x-oss-hash-crc64ecma");
-  if (it != op.resp.headers.end()) {
-    meta.set_crc64(estring_view(it.second()).to_uint64());
-  }
-  return 0;
 }
 
 int OssClient::fill_meta(HTTP_STACK_OP& op, ObjectMeta& meta) {
@@ -1029,6 +1011,17 @@ int OssClient::fill_meta(HTTP_STACK_OP& op, ObjectMeta& meta) {
     meta.set_type();
     meta.type.assign(it.second().data(), it.second().size());
   }
+
+  it = op.resp.headers.find("x-oss-storage-class");
+  if (it != op.resp.headers.end()) {
+    meta.set_storage_class();
+    meta.storage_class.assign(it.second().data(), it.second().size());
+  }
+
+  it = op.resp.headers.find("x-oss-hash-crc64ecma");
+  if (it != op.resp.headers.end()) {
+    meta.set_crc64(estring_view(it.second()).to_uint64());
+  }
   return 0;
 }
 
@@ -1045,7 +1038,7 @@ int OssClient::fill_upload_response(HTTP_STACK_OP& op,
 
 ssize_t OssClient::get_object_range(std::string_view obj_path, off_t offset,
                                     size_t cnt, BodyReader reader,
-                                    ObjectHeaderMeta* meta,
+                                    ObjectMeta* meta,
                                     RequestTrace* trace) {
   if (cnt == 0) return 0;
   int retry_times = m_oss_options.retry_times;
