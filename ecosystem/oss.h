@@ -35,48 +35,6 @@ namespace objstore {
 
 using StringKV = ordered_string_kv;
 
-template <typename T>
-class OptValue {
- public:
-  bool has_value() const { return has_value_; }
-  const T& value() const { return value_; }
-  void set(T v) {
-    value_ = std::move(v);
-    has_value_ = true;
-  }
-  void reset() {
-    value_ = {};
-    has_value_ = false;
-  }
-  explicit operator bool() const { return has_value_; }
-
- private:
-  T value_{};
-  bool has_value_ = false;
-};
-
-// Accepted by PutObject, CopyObject and multipart Init only.
-struct SseOptions {
-  std::string algorithm;   // e.g. "AES256", "KMS"
-  std::string kms_key_id;  // optional CMK id for the KMS algorithm
-};
-
-// Observed SSE attributes; policy verification belongs to the caller.
-struct SseResponse {
-  uint8_t flags = 0;
-
-  DEFINE_OPTIONAL_FIELD(std::string, algorithm, 1 << 0)
-  DEFINE_OPTIONAL_FIELD(std::string, kms_key_id, 1 << 1)
-  // x-oss-server-side-data-encryption, distinct from the SSE mode.
-  DEFINE_OPTIONAL_FIELD(std::string, data_algorithm, 1 << 2)
-  DEFINE_OPTIONAL_FIELD(std::string, request_id, 1 << 3)
-
-  void reset() { flags = 0; }
-};
-
-// A present observation records business success, even without SSE headers.
-void parse_sse_response(const photon::net::http::Headers& headers, OptValue<SseResponse>* out);
-
 std::string_view lookup_mime_type(std::string_view name);
 
 static constexpr int OSS_MAX_PATH_LEN = 1023;
@@ -119,16 +77,6 @@ struct ClientOptions {
   IPVersion ip_version = IPVersion::kBoth;
 };
 
-// Object metadata filled by the read APIs. Fields are filled only on
-// success; always check has_xxx() before reading a field.
-//   head_object, get_object_range, batch_get_objects: all fields.
-//   get_object_meta: size, mtime, etag only -- the GetObjectMeta API does
-//     not return type/storage_class/crc64.
-struct ObjectMeta {
-  uint8_t flags = 0;
-
-  void reset() { flags = 0; }
-
 #define DEFINE_OPTIONAL_FIELD(type, name, flag)                  \
   static_assert((flag) > 0 && ((flag) & ((flag) - 1)) == 0,      \
                 "Flag must be a power of two");                  \
@@ -146,13 +94,36 @@ struct ObjectMeta {
     flags &= ~(flag);                                            \
   }
 
+// Request encryption parameters and response attributes; verification belongs to the caller.
+struct ServerSideEncryption {
+  uint8_t flags = 0;
+
+  DEFINE_OPTIONAL_FIELD(std::string, algorithm, 1 << 0)
+  DEFINE_OPTIONAL_FIELD(std::string, kms_key_id, 1 << 1)
+  // x-oss-server-side-data-encryption, distinct from the SSE mode.
+  DEFINE_OPTIONAL_FIELD(std::string, data_algorithm, 1 << 2)
+  DEFINE_OPTIONAL_FIELD(std::string, request_id, 1 << 3)
+
+  void reset() { flags = 0; }
+};
+
+// Object metadata filled by the read APIs. Fields are filled only on
+// success; always check has_xxx() before reading a field.
+//   head_object, get_object_range, batch_get_objects: all fields.
+//   get_object_meta: size, mtime, etag only -- the GetObjectMeta API does
+//     not return type/storage_class/crc64.
+struct ObjectMeta {
+  uint8_t flags = 0;
+
+  void reset() { flags = 0; }
+
   DEFINE_OPTIONAL_FIELD(size_t, size, 1)
   DEFINE_OPTIONAL_FIELD(time_t, mtime, 1 << 1)
   DEFINE_OPTIONAL_FIELD(std::string, etag, 1 << 2)
   DEFINE_OPTIONAL_FIELD(std::string, type, 1 << 3)  // Appendable/Normal/...
   DEFINE_OPTIONAL_FIELD(std::string, storage_class, 1 << 4)
   DEFINE_OPTIONAL_FIELD(uint64_t, crc64, 1 << 5)
-  DEFINE_OPTIONAL_FIELD(SseResponse, sse, 1 << 6)
+  DEFINE_OPTIONAL_FIELD(ServerSideEncryption, sse, 1 << 6)
 
 #undef DEFINE_OPTIONAL_FIELD
 };
@@ -175,19 +146,36 @@ struct RequestTrace {
   void reset() { *this = RequestTrace{}; }
 };
 
+template <typename T>
+class OptValue {
+ public:
+  bool has_value() const { return has_value_; }
+  const T& value() const { return value_; }
+  void set(T v) {
+    value_ = std::move(v);
+    has_value_ = true;
+  }
+  void reset() {
+    value_ = {};
+    has_value_ = false;
+  }
+  explicit operator bool() const { return has_value_; }
+
+ private:
+  T value_{};
+  bool has_value_ = false;
+};
+
 struct ObjectCopyOptions {
   bool overwrite = false;
   bool set_mime = false;
 
   OptValue<uint64_t> crc64;
-
-  // CopyObject does not inherit the source encryption policy.
-  OptValue<SseOptions> sse;
-  // x-oss-copy-source-if-match.
-  std::string source_if_match;
-
-  // outputs
-  OptValue<SseResponse>* sse_response = nullptr;
+  // Pre-set source_meta.etag binds CopyObject to the observed source version.
+  ObjectMeta source_meta;
+  // Request policy is preserved; the result owns actual response attributes.
+  OptValue<ServerSideEncryption> sse;
+  OptValue<ServerSideEncryption> sse_response;
 };
 
 struct ObjectPartCopyOptions {
@@ -262,18 +250,14 @@ struct ObjectUploadOptions {
 
   // outputs
   std::string *etag = nullptr;
-
-  // Append new fields after crc64/etag for existing aggregate initializers.
-  // SSE input is accepted only by PutObject.
-  OptValue<SseOptions> sse;
-
-  OptValue<SseResponse>* sse_response = nullptr;
+  // Input for PutObject only; never overwritten by response attributes.
+  OptValue<ServerSideEncryption> sse;
+  OptValue<ServerSideEncryption> sse_response;
 };
 
-// OSS fixes encryption at Init; callers retain their verification policy.
 struct MultipartUploadOptions {
-  OptValue<SseOptions> sse;
-  OptValue<SseResponse>* sse_response = nullptr;
+  OptValue<ServerSideEncryption> sse;
+  OptValue<ServerSideEncryption> sse_response;
 };
 
 // [WARNING] Retry-safety MUST be made sure. The framework re-calls from the 
@@ -531,9 +515,8 @@ class Client : public Object {
 
   virtual void set_credentials(CredentialParameters&& credentials) = 0;
 
-  // Legacy implementations fall back without SSE, otherwise return EOPNOTSUPP.
-  // Requires a valid context output. Complete/Abort consume context on every
-  // outcome; all Part operations must finish first.
+  // Legacy implementations reject SSE input, otherwise use the old Init.
+  // Complete/Abort consume context on every outcome; finish all Parts first.
   virtual int init_multipart_upload(std::string_view object, void** context,
                                     MultipartUploadOptions& opts);
 };
