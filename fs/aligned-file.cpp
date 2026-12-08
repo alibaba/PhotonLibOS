@@ -66,16 +66,16 @@ namespace fs
 
         // A shared lock is owned by the table and released by m_borrow; a
         // directly constructed adaptor owns its own lock instead.
-        AlignedFileLockBorrow* m_borrow = nullptr;     // null if self-owned
+        AlignedFileLockBorrow m_borrow;     // {nullptr, nullptr, false} if self-owned
         AlignedFileLock* m_lock = nullptr;
 
         AlignedFileAdaptor(IFile* underlay_file, uint32_t alignment, bool align_memory,
                            bool ownership, IOAlloc* allocator,
-                           AlignedFileLockBorrow* borrow = nullptr)
+                           AlignedFileLockBorrow borrow = {nullptr, nullptr, false})
             : ForwardFile_Ownership(underlay_file, ownership),
-              m_borrow(borrow)
+              m_borrow(std::move(borrow))
         {
-            m_lock = m_borrow ? &**m_borrow : new AlignedFileLock();
+            m_lock = m_borrow ? &*m_borrow : new AlignedFileLock();
             // if no allocator specified, initialized by align_memory
             if (allocator == nullptr) {
                 // if align_memory, bind to aligned alloc, else use default
@@ -90,9 +90,7 @@ namespace fs
         }
         ~AlignedFileAdaptor() override
         {
-            if (m_borrow)
-                delete m_borrow;
-            else
+            if (!m_borrow)
                 delete m_lock;
         }
         // Locks a range of this file together with the resize mutex, then
@@ -390,7 +388,7 @@ namespace fs
                 m_align_memory,
                 true,
                 m_allocator,
-                new AlignedFileLockBorrow(std::move(borrow))
+                std::move(borrow)
             );
         }
         virtual IFile* open(const char* path, int flags) override {
