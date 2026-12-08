@@ -33,7 +33,7 @@ ICachedFileSystem *new_full_file_cached_fs(IFileSystem *srcFs, IFileSystem *medi
                                            IOAlloc *allocator, int quotaDirLevel,
                                            CacheFnTransFunc fn_trans_func,
                                            uint64_t storeCacheTTLUsecs,
-                                           bool asyncInit) {
+                                           bool asyncInit, uint32_t initScanWorkers) {
     if (refillUnit % 4096 != 0 || !is_power_of_2(refillUnit)) {
         LOG_ERROR_RETURN(EINVAL, nullptr, "refill Unit need to be aligned to 4KB and power of 2")
     }
@@ -42,7 +42,7 @@ ICachedFileSystem *new_full_file_cached_fs(IFileSystem *srcFs, IFileSystem *medi
     }
     FileCachePool *pool = nullptr;
     pool = new FileCachePool(mediaFs, capacityInGB, periodInUs, diskAvailInBytes,
-                             refillUnit, storeCacheTTLUsecs, asyncInit);
+                             refillUnit, storeCacheTTLUsecs, asyncInit, initScanWorkers);
     pool->Init();
     return new_cached_fs(srcFs, pool, 4096, allocator, fn_trans_func);
 }
