@@ -112,7 +112,8 @@ class OssSseHttpTest : public ::testing::Test {
     resp.set_result(out.status);
     for (const auto& kv : out.headers) resp.headers.insert(kv.first, kv.second);
     resp.headers.content_length(out.body.size());
-    if (!out.body.empty()) resp.write((void*)out.body.data(), out.body.size());
+    if (req.verb() != Verb::HEAD && !out.body.empty())
+      resp.write((void*)out.body.data(), out.body.size());
     return 0;
   }
 
