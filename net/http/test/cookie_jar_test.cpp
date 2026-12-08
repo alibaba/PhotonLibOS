@@ -177,14 +177,14 @@ TEST(cookie_jar, attribute_names_are_case_insensitive) {
         {"sid=x; MaX-aGe=0", "", false, "5.2.2"},
         {"sid=x; expires=Thu, 01 Jan 1970 00:00:00 GMT", "", false, "5.2.1"},
         {"sid=x; EXPIRES=Thu, 01 Jan 1970 00:00:00 GMT", "", false, "5.2.1"},
-        // Path and Domain are observable through the filters in set_cookies_to_headers:
-        // an unrecognised attribute leaves them empty, which matches every request.
-        {"sid=x; path=/nomatch", "", false, "5.2.4"},
-        {"sid=x; PATH=/nomatch", "", false, "5.2.4"},
-        {"sid=x; domain=other", "", false, "5.2.3"},
-        {"sid=x; DOMAIN=other", "", false, "5.2.3"},
-        {"sid=x; path=/", "sid=x", false, "5.2.4: control, the path does match"},
-        {"sid=x; domain=host", "sid=x", false, "5.2.3: control, the domain does match"},
+        // release/0.8's simple jar does not store Path or Domain, so these
+        // attributes are parsed and then ignored: the cookie is always sent.
+        {"sid=x; path=/nomatch", "sid=x", false, "0.8 ignores Path"},
+        {"sid=x; PATH=/nomatch", "sid=x", false, "0.8 ignores Path"},
+        {"sid=x; domain=other", "sid=x", false, "0.8 ignores Domain"},
+        {"sid=x; DOMAIN=other", "sid=x", false, "0.8 ignores Domain"},
+        {"sid=x; path=/", "sid=x", false, "0.8 ignores Path"},
+        {"sid=x; domain=host", "sid=x", false, "0.8 ignores Domain"},
     };
     CHECK_ROWS(rows);
 }

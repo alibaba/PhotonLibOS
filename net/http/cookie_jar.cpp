@@ -20,31 +20,15 @@ limitations under the License.
 #include "parser.h"
 #include <photon/common/string-keyed.h>
 #include <photon/common/estring.h>
+#include <photon/common/utility.h>
 #include <photon/common/alog.h>
+#include <photon/common/alog-stdstring.h>
 
 namespace photon {
 namespace net {
 namespace http {
 
 using namespace std;
-
-static uint64_t local_gmt_gap_us = 0;
-static uint64_t time_gmt_to_local(uint64_t local_now) {
-    if (local_gmt_gap_us == 0) {
-        time_t now = time(nullptr);
-        tm* gmt = gmtime(&now);
-        auto now_s = mktime(gmt);
-        local_gmt_gap_us = (now - now_s) * 1000ULL * 1000ULL;
-    }
-    return local_now + local_gmt_gap_us;
-}
-
-static uint64_t date_to_stamp(const string& date) {
-    struct tm tm;
-    memset(&tm, 0, sizeof(tm));
-    strptime(date.data(), "%a, %d %b %Y %H:%M:%S", &tm);
-    return time_gmt_to_local(mktime(&tm) * 1000 * 1000);
-}
 
 struct SimpleValue{
     uint64_t m_expire;
@@ -158,51 +142,28 @@ class SimpleCookie {
 public:
     unordered_map_string_key<SimpleValue> m_kv;
     int get_cookies_from_headers(Message* message)  {
-<<<<<<< HEAD
+        // release/0.8's SimpleValue only carries {expire, value} and there is
+        // no HeadersBase::equal_range; keep that model and port the RFC 6265
+        // parsing of the name-value pair, Max-Age and Expires.
         auto it = message->headers.find("Set-Cookie");
-        while (it != message->headers.end() && it.first() == "Set-Cookie") {
-            LOG_INFO("get cookie");
-            auto Cookies = it.second();
-            Parser p(Cookies);
-            uint64_t expire = -1UL;
-            p.skip_string("__Host-");
-            p.skip_string("__Secure-");
-            auto key = Cookies | p.extract_until_char('=');
-            if (key.size() == 0) return -1;
-            p.skip_chars('=');
-            auto value = Cookies | p.extract_until_char(';');
-            p.skip_until_string("Expires=");
-            if (!p.is_done()) {
-                p.skip_string("Expires=");
-                auto date = Cookies | p.extract_until_char(';');
-                expire = date_to_stamp(date);
-            }
-            m_kv[key] = {expire, value};
-            ++it;
-=======
-        auto r = message->headers.equal_range("Set-Cookie");
         uint64_t now = time(0);
-        for (auto it = r.first; it != r.second; ++it) {
+        while (it != message->headers.end() &&
+               estring_view(it.first()).icmp("Set-Cookie") == 0) {
             auto Cookies = it.second();
             Parser p(Cookies);
             // 5.2 step 1: the name-value pair ends at the first ';'
             auto nv = Cookies | p.extract_until_char(';');
             // 5.2 step 2
             auto eq = nv.find('=');
-            if (eq == nv.npos) continue;
+            if (eq == nv.npos) { ++it; continue; }
             // 5.2 steps 3 and 4: split at the first '=', then trim WSP
             auto key   = nv.substr(0, eq).trim();
             auto value = nv.substr(eq + 1).trim();
             // 5.2 step 5
-            if (key.empty()) continue;
-            bool HttpOnly = false;
-            bool Partitioned = false;
-            bool Secure = false;
-            char SameSite = 0;
+            if (key.empty()) { ++it; continue; }
             uint64_t expire = -1ULL;
             uint64_t max_age_expire = -1ULL;
-            estring_view Path, Domain;
-            while(!p.is_done()) {
+            while (!p.is_done()) {
                 auto attr = Cookies | p.extract_until_char(';');
                 // 5.2 unparsed-attributes step 4: no '=' means an empty value
                 auto eq2 = attr.find('=');
@@ -213,12 +174,12 @@ public:
                 v2 = v2.trim();
                 if (k2.icmp("Max-Age") == 0) {
                     int64_t age = 0;
-                    // 5.2.2 steps 1 and 2: the value is exactly an optional '-' plus digits
+                    // 5.2.2 steps 1 and 2: exactly an optional '-' plus digits
                     if (v2.empty() || parse_int_digits(v2, &age) != v2.size()) {
                         LOG_DEBUG("invalid integer format for 'Max-Age': ", v2);
                     } else {
-                        // 5.2.2 step 4: not positive means the earliest representable date
-                        max_age_expire = (age <= 0) ? 0 : sat_add(now, age);
+                        // 5.2.2 step 4: not positive means the earliest date
+                        max_age_expire = (age <= 0) ? 0 : sat_add(now, (uint64_t)age);
                     }
                 } else if (k2.icmp("Expires") == 0) {
                     uint64_t t;
@@ -228,35 +189,17 @@ public:
                         expire = t;
                     }
                 }
-                else if (k2.icmp("SameSite") == 0 && v2.size() > 0) SameSite = v2[0];
-                else if (k2.icmp("Path") == 0) Path = v2;
-                else if (k2.icmp("Domain") == 0) Domain = v2;
-                else if (k2.icmp("Secure") == 0) Secure = true;
-                else if (k2.icmp("HttpOnly") == 0) HttpOnly = true;
-                else if (k2.icmp("Partitioned") == 0) Partitioned = true;
-                else LOG_DEBUG("unknown cookie attribute ", attr);
+                // Other attributes (Path/Domain/Secure/...) are not stored by
+                // release/0.8's simple jar, so they are ignored here.
             }
-            // 5.3 step 3: Max-Age wins over Expires no matter which comes first,
-            // so it is applied after the loop rather than where it is seen
+            // 5.3 step 3: Max-Age wins over Expires wherever it appears
             if (max_age_expire != -1ULL) expire = max_age_expire;
-            #define LOG_DEBUG_CONTINUE(...) { LOG_DEBUG(__VA_ARGS__); continue; }
-            if (!Secure) {
-                if (Partitioned)
-                    LOG_DEBUG_CONTINUE(VALUE(Secure), VALUE(Partitioned));
-                if (key.starts_with("__Secure-"))
-                    LOG_DEBUG_CONTINUE(VALUE(Secure), VALUE(key));
-                if (key.starts_with("__Host-") && (!Domain.empty() || Path != '/'))
-                    LOG_DEBUG_CONTINUE(VALUE(Secure), VALUE(key), VALUE(Domain), VALUE(Path));
-            }
-            auto& cookie = m_cookies[key];
-            if (value  != cookie.get_value() || Domain != cookie.get_domain() ||
-                Path   != cookie.get_path()) cookie.set_contents(value, Domain, Path);
-            cookie.expire      = expire;
-            cookie.HttpOnly    = HttpOnly;
-            cookie.Partitioned = Partitioned;
-            cookie.Secure      = Secure;
-            cookie.SameSite    = SameSite;
->>>>>>> 9f42737 ([Backport][0.10 to 0.9] | fix(http): make the simple cookie jar follow RFC 6265 (#1759) (#1764) (#1767))
+            // SimpleValue keeps the expiry in microseconds
+            const uint64_t max_us = ~0ULL;
+            uint64_t expire_us = (expire > max_us / 1000000ULL)
+                               ? max_us : expire * 1000000ULL;
+            m_kv[key] = {expire_us, std::string(value.data(), value.size())};
+            ++it;
         }
         return 0;
     }
