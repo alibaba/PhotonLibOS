@@ -187,12 +187,12 @@ public:
     void timeout_s(uint64_t tmo) { timeout(tmo * 1000UL * 1000UL); }
 
     // Per-attempt cap in microseconds on connection establishment, further
-    // capped by the remaining overall timeout. -1ULL (default) adds no cap;
-    // 0 is treated as -1ULL. Does not cover DNS resolution or the origin TLS
+    // capped by the remaining overall timeout. -1UL (default) adds no cap;
+    // 0 is treated as -1UL. Does not cover DNS resolution or the origin TLS
     // handshake, which happens on first I/O under the overall timeout.
-    void dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us ? timeout_us : -1ULL; }
-    void dial_timeout_ms(uint64_t tmo) { dial_timeout(tmo * 1000ULL); }
-    void dial_timeout_s(uint64_t tmo) { dial_timeout(tmo * 1000ULL * 1000ULL); }
+    void dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us ? timeout_us : -1UL; }
+    void dial_timeout_ms(uint64_t tmo) { dial_timeout(tmo * 1000UL); }
+    void dial_timeout_s(uint64_t tmo) { dial_timeout(tmo * 1000UL * 1000UL); }
     uint64_t dial_timeout() const { return m_dial_timeout; }
 
     // Max idle time in microseconds before a pooled connection is closed.
@@ -208,14 +208,9 @@ protected:
     StoredURL m_proxy_url;
     std::string m_proxy_auth;
     std::string m_user_agent;
-<<<<<<< HEAD
     uint64_t m_timeout = -1UL;
+    uint64_t m_dial_timeout = -1UL;
     uint64_t m_connection_idle_expiration = -1UL;
-=======
-    uint64_t m_timeout = -1ULL;
-    uint64_t m_dial_timeout = -1ULL;
-    uint64_t m_connection_idle_expiration = -1ULL;
->>>>>>> 5fa2a5b (feat(http,oss): expose independent dial timeout for connection establishment (#1770) (#1779))
     bool m_proxy = false;
     std::vector<IPAddr> m_bind_ips;
     Resolver* m_resolver = nullptr;

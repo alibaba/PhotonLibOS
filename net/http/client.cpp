@@ -221,69 +221,26 @@ public:
             LOG_ERROR_RETURN(ETIMEDOUT, ROUNDTRIP_FAILED, "connection timedout");
         auto &req = op->req;
         ISocketStream* s;
+        auto dial_tmo = std::min(m_dial_timeout, tmo.timeout());
         if (op->enable_proxy && !op->proxy_url.empty())
-            s = get_dialer().dial(op->proxy_url, m_resolver, tmo.timeout());
+            s = get_dialer().dial(op->proxy_url, m_resolver, dial_tmo);
         else if (op->enable_proxy && !m_proxy_url.empty())
-            s = get_dialer().dial(m_proxy_url, m_resolver, tmo.timeout());
+            s = get_dialer().dial(m_proxy_url, m_resolver, dial_tmo);
         else if (!op->uds_path.empty())
-            s = get_dialer().dial(op->uds_path, tmo.timeout());
+            s = get_dialer().dial(op->uds_path, dial_tmo);
         else
-            s = get_dialer().dial(req, m_resolver, tmo.timeout());
+            s = get_dialer().dial(req, m_resolver, dial_tmo);
         if (!s) {
             if (errno == ECONNREFUSED || errno == ENOENT) {
                 LOG_ERROR_RETURN(0, ROUNDTRIP_FAST_RETRY, "connection refused")
             }
-<<<<<<< HEAD
             LOG_ERROR_RETURN(0, ROUNDTRIP_NEED_RETRY, "connection failed");
         }
 
         SocketStream_ptr sock(s);
-=======
-            proxy_headers = &pa->headers;
-        }
-
-        // Use configuration's unused buffer region for the outgoing Message.
-        // Its bytes/index never overlap the retained configuration. Fall back
-        // to an owned buffer when capacity is tight or a cookie jar can add an
-        // unknown amount of header data. The original free region remains the
-        // response buffer after sending, preserving the existing reuse path.
-        auto space = req.get_remain_space();
-        size_t required = size_t(req.m_buf_size) + req.headers.size() + req.headers.kv_size() +
-            m_common_headers.size() + m_common_headers.kv_size() + m_user_agent.size() +
-            sizeof(USERAGENT) + 128;
-        if (proxy_headers) required += proxy_headers->size() + proxy_headers->kv_size();
-        std::unique_ptr<char, decltype(&free)> ownedBuffer(nullptr, &free);
-        char* buffer = space.first;
-        size_t capacity = space.second;
-        if (capacity < required || m_cookie_jar) {
-            // The estimate includes fields that precedence may discard. Clamp
-            // it before conversion; actual bounded inserts decide whether it fits.
-            // A custom cookie jar has no sizing API and must be invoked only once.
-            capacity = m_cookie_jar ? UINT16_MAX :
-                std::min(size_t(UINT16_MAX), std::max(required, size_t(req.m_buf_capacity)));
-            ownedBuffer.reset((char*)malloc(capacity));
-            if (!ownedBuffer)
-                LOG_ERROR_RETURN(ENOMEM, ROUNDTRIP_FAILED, "failed to allocate outgoing request buffer");
-            buffer = ownedBuffer.get();
-        }
-        Request outgoing(buffer, uint16_t(capacity));
-        if (outgoing.copy_request_line(req) < 0 ||
-            compose_request_headers(outgoing, req, proxy_headers) < 0)
-            return ROUNDTRIP_FAILED;
-        if (outgoing.headers.space_remain() < 2)
-            LOG_ERROR_RETURN(ENOBUFS, ROUNDTRIP_FAILED, "no room for request header terminator");
-        auto dialer = acquire_dialer();
-        if (!m_dialer) t.resolver = atomic_load_resolver(&m_resolver);
-        sock.reset(dialer->dial(t, std::min(m_dial_timeout, tmo.timeout())));
-        if (!sock) {
-            if (errno == ECONNREFUSED || errno == ENOENT)
-                LOG_ERROR_RETURN(0, ROUNDTRIP_FAST_RETRY, "connection refused");
-            LOG_ERROR_RETURN(0, ROUNDTRIP_NEED_RETRY, "connection failed");
-        }
         // Restore the overall timeout before any I/O: the dial budget must
         // not cap send_header or the deferred TLS handshake.
         sock->timeout(tmo.timeout());
->>>>>>> 5fa2a5b (feat(http,oss): expose independent dial timeout for connection establishment (#1770) (#1779))
         LOG_DEBUG("Sending request ` `", req.verb(), req.target());
         if (req.send_header(sock.get()) < 0) {
             sock->close();

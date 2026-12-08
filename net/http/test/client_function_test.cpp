@@ -322,8 +322,8 @@ TEST(http_client, zero_dial_timeout_adds_no_cap) {
     }
     std::unique_ptr<Client> client(new_http_client());
     client->timeout(300'000);
-    client->dial_timeout(0); // normalized to -1ULL when set, see client.h
-    EXPECT_EQ(-1ULL, client->dial_timeout());
+    client->dial_timeout(0); // normalized to -1UL when set, see client.h
+    EXPECT_EQ(-1UL, client->dial_timeout());
     auto target = std::string("http://127.0.0.1:") + std::to_string(l.port) + "/";
     Client::OperationOnStack<1024> op(client.get(), Verb::GET, target);
     ASSERT_EQ(0, op.req.headers.content_length(0));
