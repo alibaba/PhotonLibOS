@@ -47,7 +47,7 @@ protected:
 
     bool afterFtrucate(FileIterator iter) override;
     void eviction() override;
-    int insertFile(std::string_view file) override;
+    int insertFile(std::string_view file, uint64_t fileSize) override;
 
   private:
     struct DirInfo {

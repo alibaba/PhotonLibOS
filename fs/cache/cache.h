@@ -118,7 +118,8 @@ ICachedFileSystem *new_full_file_cached_fs(IFileSystem *srcFs,
                                            int quotaDirLevel,
                                            CacheFnTransFunc fn_trans_func = nullptr,
                                            uint64_t storeCacheTTLUsecs = 10'000'000,
-                                           bool asyncInit = false);
+                                           bool asyncInit = false,
+                                           uint32_t initScanWorkers = 0);
 
 /**
  * @param blk_size The proper size for cache metadata and IO efficiency. Large writes to cache media
