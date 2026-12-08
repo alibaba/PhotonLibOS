@@ -324,14 +324,7 @@ void QuotaFilePool::eviction() {
   FileCachePool::eviction();
 }
 
-int QuotaFilePool::insertFile(std::string_view file) {
-  struct stat st = {};
-  auto ret = mediaFs_->stat(file.data(), &st);
-  if (ret) {
-    LOG_ERRNO_RETURN(0, -1, "stat failed, name : `", file.data());
-  }
-  auto fileSize = st.st_blocks * kDiskBlockSize;
-
+int QuotaFilePool::insertFile(std::string_view file, uint64_t fileSize) {
   auto pos = getQuotaCtrlPos(file.data());
   if (!pos) {
     LOG_ERRNO_RETURN(0, -1, "path don't contain dir name : `", file.data());
