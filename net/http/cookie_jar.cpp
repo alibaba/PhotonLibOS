@@ -153,6 +153,8 @@ public:
             Parser p(Cookies);
             // 5.2 step 1: the name-value pair ends at the first ';'
             auto nv = Cookies | p.extract_until_char(';');
+            // release/0.8's Parser leaves the pointer on the delimiter
+            if (!p.is_done()) p.skip_chars(';');
             // 5.2 step 2
             auto eq = nv.find('=');
             if (eq == nv.npos) { ++it; continue; }
@@ -165,6 +167,8 @@ public:
             uint64_t max_age_expire = -1ULL;
             while (!p.is_done()) {
                 auto attr = Cookies | p.extract_until_char(';');
+                // release/0.8's Parser leaves the pointer on the delimiter
+                if (!p.is_done()) p.skip_chars(';');
                 // 5.2 unparsed-attributes step 4: no '=' means an empty value
                 auto eq2 = attr.find('=');
                 auto k2 = (eq2 == attr.npos) ? attr : attr.substr(0, eq2);
