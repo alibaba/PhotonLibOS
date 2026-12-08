@@ -80,7 +80,8 @@ class FileCachePool : public photon::fs::ICachePool {
 public:
     FileCachePool(photon::fs::IFileSystem *mediaFs, uint64_t capacityInGB, uint64_t periodInUs,
                   uint64_t diskAvailInBytes, uint64_t refillUnit,
-                  uint64_t storeCacheTTLUsecs = 10'000'000, bool asyncInit = false);
+                  uint64_t storeCacheTTLUsecs = 10'000'000, bool asyncInit = false,
+                  uint32_t initScanWorkers = 0);
     ~FileCachePool();
 
     static const uint64_t kDiskBlockSize = 512; // stat(2)
@@ -178,12 +179,15 @@ protected:
     virtual bool afterFtrucate(FileNameMap::iterator iter);
 
     int traverseDir(const std::string &root);
-    virtual int insertFile(std::string_view file);
+    int traverseDirConcurrently(const std::string &root);
+    virtual int insertFile(std::string_view file, uint64_t fileSize);
 
     // Traversing dir in background thread so a large
     // cache reuse does not block startup.
     void backgroundScan();
     bool asyncInit_ = false;
+    // Worker threads used by the directory scan; 0 to scan serially.
+    uint32_t initScanWorkers_ = 0;
     // The background scan thread.
     photon::thread *scanThread_ = nullptr;
     photon::join_handle *scanJoin_ = nullptr;
