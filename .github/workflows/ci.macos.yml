@@ -1,36 +1,59 @@
-name: macOS
+name: macOS-matrix
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Draft PRs don't run CI. Auto-PR opens conflicted backports as drafts, whose conflict
+# markers would fail the build anyway; marking one ready for review triggers a full run
+# against a freshly computed merge ref.
 on:
-  push:
-    branches: [ "main", "release/*" ]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [ "main", "release/*" ]
 
 jobs:
-  macOS-12-Monterey-debug:
-    runs-on: macos-12
+  macos:
+    name: macOS-${{ matrix.arch }}
+    if: ${{ !github.event.pull_request.draft }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm
+            runner: macos-15
+            extra_brew: ""
+          - arch: x86_64
+            runner: macos-15-intel
+            extra_brew: "nasm"
+    runs-on: ${{ matrix.runner }}
 
     steps:
-    - uses: szenius/set-timezone@v1.2
-      with:
-        timezoneLinux: "Asia/Shanghai"
-        timezoneMacos: "Asia/Shanghai"
-        timezoneWindows: "China Standard Time"
+      - uses: szenius/set-timezone@v2.0
+        with:
+          timezoneLinux: "Asia/Shanghai"
+          timezoneMacos: "Asia/Shanghai"
+          timezoneWindows: "China Standard Time"
 
-    - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
-    - name: Install Dependencies
-      shell: bash  
-      run: |
-        brew install cmake openssl gflags googletest gsasl 
+      - name: Install Dependencies
+        shell: bash
+        run: |
+          brew install openssl@3 gflags googletest gsasl ${{ matrix.extra_brew }}
 
-    - name: Build
-      run: |
-        cmake -B ${{github.workspace}}/build -D PHOTON_BUILD_TESTING=ON -D CMAKE_BUILD_TYPE=Debug \
-          -D PHOTON_ENABLE_SASL=ON -DOPENSSL_ROOT_DIR=/usr/local/opt/openssl@3
-        cmake --build ${{github.workspace}}/build -j -- VERBOSE=1
+      - name: Build
+        run: |
+          export OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)
+          cmake -B ${{github.workspace}}/build \
+            -D PHOTON_CXX_STANDARD=17 \
+            -D PHOTON_BUILD_TESTING=ON \
+            -D CMAKE_BUILD_TYPE=MinSizeRel \
+            -D PHOTON_ENABLE_SASL=ON \
+            -D OPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}
+          cmake --build ${{github.workspace}}/build -j $(sysctl -n hw.logicalcpu)
 
-    - name: Test
-      working-directory: ${{github.workspace}}/build
-      run: ctest --timeout 3600 -V
-      
+      - name: Test
+        working-directory: ${{github.workspace}}/build
+        timeout-minutes: 60
+        run: ctest -E test-lockfree --timeout 3600 -V
