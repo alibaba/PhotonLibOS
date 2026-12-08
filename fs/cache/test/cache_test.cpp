@@ -2001,8 +2001,9 @@ TEST(CachePool, concurrent_stress) {
 // Populate `root` with `fileNum` cached files (one page each) through a
 // throwaway cache pool, then tear that pool down leaving the files on disk.
 // The returned totalUsed_ (blocks) lets callers assert the reused index.
+// With `subdirs` > 0, file i goes to "/d_<i % subdirs>/f_<i>" instead.
 static int64_t PopulateCacheDir(const std::string& root, int fileNum,
-                                IOAlloc* allocator) {
+                                IOAlloc* allocator, int subdirs = 0) {
   auto mediaFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
   auto alignFs = new_aligned_fs_adaptor(mediaFs, 4 * 1024, true, true);
   auto roCachedFs = new_full_file_cached_fs(nullptr, alignFs, 1024 * 1024,
@@ -2015,6 +2016,7 @@ static int64_t PopulateCacheDir(const std::string& root, int fileNum,
   buffer.push_back(4 * 1024);
   for (int i = 0; i < fileNum; i++) {
     std::string name = "/f_" + std::to_string(i);
+    if (subdirs > 0) name = "/d_" + std::to_string(i % subdirs) + name;
     auto store = pool->open(name.c_str(), O_CREAT | O_RDWR, 0644);
     EXPECT_NE(nullptr, store);
     if (store) {
@@ -2059,6 +2061,46 @@ TEST(CachePool, reuse_async_scan_rebuilds_index) {
   for (int i = 0; i < fileNum; i++) {
     std::string name = "/f_" + std::to_string(i);
     EXPECT_TRUE(T::active(pool, name) || T::inactive(pool, name) || T::idle(pool, name));
+  }
+}
+
+// Files spread over several top-level sub-directories, scanned serially
+// (scanWorkers=0, the default) and in parallel (with fewer threads than
+// requested when there are fewer sub-directories). Every file must be indexed
+// exactly once and accounted for.
+TEST(CachePool, reuse_async_scan_subdirs) {
+  auto cacheAllocator = new AlignedAlloc(4 * 1024);
+  DEFER(delete cacheAllocator);
+
+  const int fileNum = 600;
+  struct Case { int subdirs; uint32_t workers; };
+  for (auto c : {Case{3, 0}, Case{12, 0}, Case{3, 8}, Case{12, 8}}) {
+    int subdirs = c.subdirs;
+    std::string root = "ease/cache/reuse_async_subdirs" +
+                       std::to_string(subdirs) + "_" +
+                       std::to_string(c.workers) + "/";
+    SetupTestDir(root);
+    int64_t expectedUsed = PopulateCacheDir(root, fileNum, cacheAllocator, subdirs);
+    ASSERT_GT(expectedUsed, 0);
+
+    auto mediaFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+    auto alignFs = new_aligned_fs_adaptor(mediaFs, 4 * 1024, true, true);
+    auto roCachedFs = new_full_file_cached_fs(nullptr, alignFs, 1024 * 1024,
+        1, 1000 * 1000 * 1, 128ull * 1024 * 1024, cacheAllocator, 0, nullptr,
+        1000, /*asyncInit=*/true, c.workers);
+    auto pool = dynamic_cast<FileCachePool*>(roCachedFs->get_pool());
+    ASSERT_NE(nullptr, pool);
+    DEFER(delete roCachedFs);
+
+    ASSERT_TRUE(WaitScanDone(pool));
+    using T = FileCachePoolTest;
+    size_t entries = T::active_size(pool) + T::inactive_size(pool) + T::idle_size(pool);
+    EXPECT_EQ((size_t)fileNum, entries);
+    EXPECT_EQ(expectedUsed, T::total_used(pool));
+    for (int i = 0; i < fileNum; i++) {
+      std::string name = "/d_" + std::to_string(i % subdirs) + "/f_" + std::to_string(i);
+      EXPECT_TRUE(T::active(pool, name) || T::inactive(pool, name) || T::idle(pool, name));
+    }
   }
 }
 
