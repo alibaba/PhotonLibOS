@@ -21,6 +21,7 @@ limitations under the License.
 #include <stdlib.h>
 #include <queue>
 #include <algorithm>
+#include <random>
 #include <sys/time.h>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
@@ -142,7 +143,7 @@ void sleepq_perf(SleepQueue& sleepq, const vector<photon::thread*>& items)
     check(sleepq);
 
     auto pops = items;
-    random_shuffle(pops.begin(), pops.end());
+    std::shuffle(pops.begin(), pops.end(), std::mt19937(std::random_device{}()));
     pops.resize(pops.size()/2);
     {
         update_now();
