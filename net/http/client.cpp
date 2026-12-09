@@ -221,14 +221,15 @@ public:
             LOG_ERROR_RETURN(ETIMEDOUT, ROUNDTRIP_FAILED, "connection timedout");
         auto &req = op->req;
         ISocketStream* s;
+        auto dial_tmo = std::min(m_dial_timeout, tmo.timeout());
         if (op->enable_proxy && !op->proxy_url.empty())
-            s = get_dialer().dial(op->proxy_url, m_resolver, tmo.timeout());
+            s = get_dialer().dial(op->proxy_url, m_resolver, dial_tmo);
         else if (op->enable_proxy && !m_proxy_url.empty())
-            s = get_dialer().dial(m_proxy_url, m_resolver, tmo.timeout());
+            s = get_dialer().dial(m_proxy_url, m_resolver, dial_tmo);
         else if (!op->uds_path.empty())
-            s = get_dialer().dial(op->uds_path, tmo.timeout());
+            s = get_dialer().dial(op->uds_path, dial_tmo);
         else
-            s = get_dialer().dial(req, m_resolver, tmo.timeout());
+            s = get_dialer().dial(req, m_resolver, dial_tmo);
         if (!s) {
             if (errno == ECONNREFUSED || errno == ENOENT) {
                 LOG_ERROR_RETURN(0, ROUNDTRIP_FAST_RETRY, "connection refused")
@@ -237,6 +238,9 @@ public:
         }
 
         SocketStream_ptr sock(s);
+        // Restore the overall timeout before any I/O: the dial budget must
+        // not cap send_header or the deferred TLS handshake.
+        sock->timeout(tmo.timeout());
         LOG_DEBUG("Sending request ` `", req.verb(), req.target());
         if (req.send_header(sock.get()) < 0) {
             sock->close();

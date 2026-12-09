@@ -186,6 +186,15 @@ public:
     void timeout_ms(uint64_t tmo) { timeout(tmo * 1000UL); }
     void timeout_s(uint64_t tmo) { timeout(tmo * 1000UL * 1000UL); }
 
+    // Per-attempt cap in microseconds on connection establishment, further
+    // capped by the remaining overall timeout. -1UL (default) adds no cap;
+    // 0 is treated as -1UL. Does not cover DNS resolution or the origin TLS
+    // handshake, which happens on first I/O under the overall timeout.
+    void dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us ? timeout_us : -1UL; }
+    void dial_timeout_ms(uint64_t tmo) { dial_timeout(tmo * 1000UL); }
+    void dial_timeout_s(uint64_t tmo) { dial_timeout(tmo * 1000UL * 1000UL); }
+    uint64_t dial_timeout() const { return m_dial_timeout; }
+
     // Max idle time in microseconds before a pooled connection is closed.
     // -1UL (default) keeps idle connections until the peer closes them; 0 is
     // treated as -1UL. Must be set before the first request; see
@@ -200,6 +209,7 @@ protected:
     std::string m_proxy_auth;
     std::string m_user_agent;
     uint64_t m_timeout = -1UL;
+    uint64_t m_dial_timeout = -1UL;
     uint64_t m_connection_idle_expiration = -1UL;
     bool m_proxy = false;
     std::vector<IPAddr> m_bind_ips;
