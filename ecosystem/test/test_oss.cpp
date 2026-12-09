@@ -809,6 +809,7 @@ void BasicAuthOssTest::upload_with_options() {
   // append_object
   path = get_real_test_path("upload_with_options/testfile.append");
 
+  opts.sse.reset();
   ret = client->append_object(path, &iov, 1, 0, opts);
   ASSERT_EQ(ret, file_size) << "Failed to append object for upload test";
 
@@ -823,9 +824,11 @@ void BasicAuthOssTest::upload_with_options() {
   ret = client->init_multipart_upload(path, &context);
   ASSERT_EQ(ret, 0);
 
+  opts.sse.reset();
   ret = client->upload_part(context, &iov, 1, 1, opts);
   ASSERT_EQ(ret, file_size) << "Failed to upload object for upload test";
 
+  opts.sse.reset();
   ret = client->complete_multipart_upload(context, opts);
   ASSERT_EQ(ret, 0);
 
@@ -1106,8 +1109,8 @@ void BasicAuthOssTest::buf_multipart() {
   ASSERT_EQ(ret, 0);
 
   std::vector<char> part_buf(part_size);
-  ObjectUploadOptions opts;
   for (int i = 0; i < 3; i++) {
+    ObjectUploadOptions opts;
     memset(part_buf.data(), 'A' + i, part_size);
     auto r =
         client->upload_part(context, part_buf.data(), part_size, i + 1, opts);

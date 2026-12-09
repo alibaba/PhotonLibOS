@@ -406,8 +406,8 @@ static ServerSideEncryption parse_sse_fields(const photon::net::http::Headers& h
   return parse_sse_fields(headers, [](const auto& it) { return it.second(); });
 }
 
-static void parse_sse_response(const photon::net::http::Headers& headers, ServerSideEncryptionValue& out) {
-  out.set_observed(parse_sse_fields(headers));
+static void parse_sse_response(const photon::net::http::Headers& headers, OptValue<ServerSideEncryption>& out) {
+  out.set(parse_sse_fields(headers));
 }
 
 static ssize_t body_writer_cb(void* iov_view, photon::net::http::Request* req) {
@@ -829,7 +829,7 @@ int OssClient::do_list_objects_v1(std::string_view bucket,
 int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
                               ObjectCopyOptions& opts) {
   const auto& requested_sse = opts.sse;
-  if (requested_sse.is_requested()) {
+  if (requested_sse.has_value()) {
     int r = validate_sse_options(requested_sse.value());
     if (r < 0) return r;
   }
@@ -853,7 +853,7 @@ int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
     r = insert_header_checked(op.req.headers, OSS_HEADER_KEY_X_OSS_COPY_SOURCE_IF_MATCH, opts.source_meta.etag);
     if (r < 0) return r;
   }
-  if (requested_sse.is_requested()) {
+  if (requested_sse.has_value()) {
     r = add_sse_headers(op.req.headers, requested_sse.value());
     if (r < 0) return r;
   }
@@ -1709,7 +1709,7 @@ ssize_t OssClient::put_object(std::string_view object, size_t cnt,
   auto content_type = lookup_mime_type(object);
 
   const auto& requested_sse = opts.sse;
-  if (requested_sse.is_requested()) {
+  if (requested_sse.has_value()) {
     int r = validate_sse_options(requested_sse.value());
     if (r < 0) return r;
   }
@@ -1719,7 +1719,7 @@ ssize_t OssClient::put_object(std::string_view object, size_t cnt,
   if (!content_type.empty()) {
     op.req.headers.insert(OSS_HEADER_KEY_CONTENT_TYPE, content_type);
   }
-  if (requested_sse.is_requested()) {
+  if (requested_sse.has_value()) {
     r = add_sse_headers(op.req.headers, requested_sse.value());
     if (r < 0) return r;
   }
@@ -1745,7 +1745,7 @@ ssize_t OssClient::append_object(std::string_view object,
                                  const struct iovec* iov, int iovcnt,
                                  off_t position, ObjectUploadOptions& opts,
                                  RequestTrace* trace) {
-  bool has_sse_input = opts.sse.is_requested();
+  bool has_sse_input = opts.sse.has_value();
   if (has_sse_input) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on AppendObject");
   iovector_view view((struct iovec*)iov, iovcnt);
   auto cnt = view.sum();
@@ -1795,7 +1795,7 @@ int OssClient::init_multipart_upload(std::string_view object, void** context,
                                      MultipartUploadOptions* opts) {
   if (!context) LOG_ERROR_RETURN(EINVAL, -1, "Init requires a context output");
   *context = nullptr;
-  if (opts && opts->sse.is_requested()) {
+  if (opts && opts->sse.has_value()) {
     int r = validate_sse_options(opts->sse.value());
     if (r < 0) return r;
   }
@@ -1812,7 +1812,7 @@ int OssClient::init_multipart_upload(std::string_view object, void** context,
   auto content_type = lookup_mime_type(object);
   if (!content_type.empty())
     op.req.headers.insert(OSS_HEADER_KEY_CONTENT_TYPE, content_type);
-  if (opts && opts->sse.is_requested()) {
+  if (opts && opts->sse.has_value()) {
     r = add_sse_headers(op.req.headers, opts->sse.value());
     if (r < 0) return r;
   }
@@ -1838,7 +1838,7 @@ int OssClient::init_multipart_upload(std::string_view object, void** context,
 ssize_t OssClient::upload_part(void* context, size_t cnt,
                                int part_number, BodyWriter writer,
                                ObjectUploadOptions& opts) {
-  bool has_sse_input = opts.sse.is_requested();
+  bool has_sse_input = opts.sse.has_value();
   assert(context);
 
   if (has_sse_input) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on UploadPart");
@@ -1964,7 +1964,7 @@ int OssClient::complete_multipart_upload(void* context,
   // Consume context even when local validation fails.
   DEFER(delete ctx);
 
-  bool has_sse_input = opts.sse.is_requested();
+  bool has_sse_input = opts.sse.has_value();
   if (has_sse_input) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on CompleteMultipartUpload");
 
   // must appear in dictionary order!

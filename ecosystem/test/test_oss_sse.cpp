@@ -172,8 +172,6 @@ TEST_F(OssSseHttpTest, response_fields_preserve_presence_and_own_values) {
   opts.sse.set(kms());
   ASSERT_EQ(do_put(client, opts), 1);
   ASSERT_TRUE(opts.sse.has_value());
-  EXPECT_TRUE(opts.sse.is_observed());
-  EXPECT_FALSE(opts.sse.is_requested());
   const auto snapshot = opts.sse.value();
   EXPECT_EQ(snapshot.flags, 0x0f);
   EXPECT_EQ(snapshot.algorithm, "KMS");
@@ -181,8 +179,6 @@ TEST_F(OssSseHttpTest, response_fields_preserve_presence_and_own_values) {
   EXPECT_EQ(snapshot.data_algorithm, "AES256");
   EXPECT_EQ(snapshot.request_id, "request-1");
   opts.sse.set(kms());
-  EXPECT_TRUE(opts.sse.is_requested());
-  EXPECT_FALSE(opts.sse.is_observed());
   ASSERT_EQ(do_put(client, opts), 1);
   ASSERT_TRUE(opts.sse.has_value());
   EXPECT_FALSE(opts.sse.value().has_algorithm());
@@ -199,20 +195,18 @@ TEST_F(OssSseHttpTest, response_fields_preserve_presence_and_own_values) {
   reused.reset();
   EXPECT_EQ(reused.flags, 0);
   opts.sse.reset();
-  EXPECT_FALSE(opts.sse.is_requested());
-  EXPECT_FALSE(opts.sse.is_observed());
   ASSERT_EQ(do_put(client, opts), 1);
   EXPECT_TRUE(opts.sse.has_value());
   EXPECT_EQ(opts.sse.value().flags, 0);
+  opts.sse.reset();
   ASSERT_EQ(do_put(client, opts), 1);
-  EXPECT_TRUE(opts.sse.is_observed());
   EXPECT_EQ(opts.sse.value().kms_key_id, "key-1");
   EXPECT_EQ(auth->last_headers.count("x-oss-server-side-encryption"), 0u);
   EXPECT_EQ(auth->last_headers.count("x-oss-server-side-encryption-key-id"), 0u);
   char data = 'x';
   iovec iov{&data, 1};
+  opts.sse.reset();
   ASSERT_EQ(client->append_object("test-obj", &iov, 1, 0, opts), 1);
-  EXPECT_TRUE(opts.sse.is_observed());
   EXPECT_EQ(opts.sse.value().flags, 0);
 }
 
@@ -240,7 +234,6 @@ TEST_F(OssSseHttpTest, put_preserves_input_on_failure_and_replaces_it_on_success
   ASSERT_TRUE(opts.sse.has_value());
   EXPECT_EQ(opts.sse.value().kms_key_id, "key-1");
   EXPECT_EQ(opts.sse.value().flags, cases.front().input.flags);
-  EXPECT_TRUE(opts.sse.is_requested());
   for (size_t i = 0; i < cases.size(); ++i) {
     const auto& c = cases[i];
     // Retry the failed call unchanged; restore the input after each success.
@@ -335,8 +328,8 @@ TEST_F(OssSseHttpTest, copy_uses_source_metadata_and_returns_destination_encrypt
   ASSERT_TRUE(opts.sse.has_value());
   EXPECT_EQ(opts.sse.value().algorithm, "KMS");
   EXPECT_EQ(opts.sse.value().kms_key_id, "other-key");
+  opts.sse.reset();
   ASSERT_EQ(client->copy_object("src", "dst", opts), 0);
-  EXPECT_TRUE(opts.sse.is_observed());
   EXPECT_EQ(auth->last_headers.count("x-oss-server-side-encryption"), 0u);
   EXPECT_EQ(auth->last_headers.count("x-oss-server-side-encryption-key-id"), 0u);
 }
@@ -356,34 +349,41 @@ TEST_F(OssSseHttpTest, multipart_only_init_has_input_and_caller_owns_abort) {
   void* ctx = nullptr;
   ASSERT_EQ(client->init_multipart_upload("obj", &ctx, &init), 0);
   ASSERT_NE(ctx, nullptr);
-  ASSERT_TRUE(init.sse.is_observed());
+  ASSERT_TRUE(init.sse.has_value());
   EXPECT_EQ(init.sse.value().algorithm, "AES256");
   EXPECT_FALSE(init.sse.value().has_kms_key_id());
   ASSERT_EQ(client->abort_multipart_upload(ctx), 0);
   ctx = nullptr;
   for (bool encrypted : {false, true}) {
+    init.sse.reset();
     ASSERT_EQ(client->init_multipart_upload("obj", &ctx, encrypted ? &init : nullptr), 0);
     char data[4] = {};
     iovec iov{data, sizeof(data)};
     ObjectUploadOptions opts;
     ASSERT_EQ(client->upload_part(ctx, &iov, 1, 1, opts), (ssize_t)sizeof(data));
-    ASSERT_TRUE(opts.sse.is_observed());
+    ASSERT_TRUE(opts.sse.has_value());
     EXPECT_EQ(opts.sse.value().has_algorithm(), encrypted);
+    EXPECT_EQ(client->upload_part(ctx, &iov, 1, 2, opts), -1);
+    EXPECT_EQ(errno, EINVAL);
+    ASSERT_TRUE(opts.sse.has_value());
     if (encrypted) {
       EXPECT_EQ(opts.sse.value().kms_key_id, "part-key");
+    }
+    opts.sse.reset();
+    if (encrypted) {
       EXPECT_EQ(client->upload_part(ctx, &iov, 1, 2, opts), -1);
-      ASSERT_TRUE(opts.sse.is_observed());
-      EXPECT_EQ(opts.sse.value().kms_key_id, "part-key");
+      EXPECT_FALSE(opts.sse.has_value());
     }
     ASSERT_EQ(client->upload_part(ctx, &iov, 1, 2, opts), (ssize_t)sizeof(data));
-    ASSERT_TRUE(opts.sse.is_observed());
+    ASSERT_TRUE(opts.sse.has_value());
     EXPECT_EQ(opts.sse.value().has_algorithm(), encrypted);
     if (encrypted) {
       EXPECT_EQ(opts.sse.value().kms_key_id, "next-key");
     }
+    opts.sse.reset();
     ASSERT_EQ(client->complete_multipart_upload(ctx, opts), 0);
     ctx = nullptr;
-    ASSERT_TRUE(opts.sse.is_observed());
+    ASSERT_TRUE(opts.sse.has_value());
     EXPECT_EQ(opts.sse.value().kms_key_id, "other-key");
   }
   ASSERT_EQ(requests.size(), 11u);
@@ -452,26 +452,21 @@ TEST_F(OssSseHttpTest, crc_failure_preserves_sse_and_etag) {
   EXPECT_EQ(errno, EIO);
   ASSERT_TRUE(put.sse.has_value());
   EXPECT_EQ(put.sse.value().kms_key_id, "requested-key");
-  EXPECT_TRUE(put.sse.is_requested());
   EXPECT_EQ(etag, "unchanged");
   MultipartUploadOptions init;
   init.sse.set(kms());
   void* ctx = nullptr;
   ASSERT_EQ(client->init_multipart_upload("obj", &ctx, &init), 0);
   ObjectUploadOptions part{&crc, &etag};
-  part.sse.set_observed(kms("previous-part"));
   EXPECT_EQ(client->upload_part(ctx, "x", 1, 1, part), -1);
   EXPECT_EQ(errno, EIO);
-  EXPECT_TRUE(part.sse.is_observed());
-  EXPECT_EQ(part.sse.value().kms_key_id, "previous-part");
+  EXPECT_FALSE(part.sse.has_value());
   EXPECT_EQ(etag, "unchanged");
   ObjectUploadOptions complete{&crc, &etag};
-  complete.sse = part.sse;
   EXPECT_EQ(client->complete_multipart_upload(ctx, complete), -1);
   ctx = nullptr;
   EXPECT_EQ(errno, EIO);
-  EXPECT_TRUE(complete.sse.is_observed());
-  EXPECT_EQ(complete.sse.value().kms_key_id, "previous-part");
+  EXPECT_FALSE(complete.sse.has_value());
   EXPECT_EQ(etag, "unchanged");
 }
 

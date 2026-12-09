@@ -166,33 +166,6 @@ class OptValue {
   bool has_value_ = false;
 };
 
-// set() supplies a request; set_observed() records a successful response.
-// Failed calls preserve both the value and its source.
-class ServerSideEncryptionValue {
- public:
-  bool has_value() const { return value_.has_value(); }
-  const ServerSideEncryption& value() const { return value_.value(); }
-  bool is_requested() const { return has_value() && requested_; }
-  bool is_observed() const { return has_value() && !requested_; }
-  void set(ServerSideEncryption v) {
-    value_.set(std::move(v));
-    requested_ = true;
-  }
-  void set_observed(ServerSideEncryption v) {
-    value_.set(std::move(v));
-    requested_ = false;
-  }
-  void reset() {
-    value_.reset();
-    requested_ = false;
-  }
-  explicit operator bool() const { return has_value(); }
-
- private:
-  OptValue<ServerSideEncryption> value_;
-  bool requested_ = false;
-};
-
 struct ObjectCopyOptions {
   bool overwrite = false;
   bool set_mime = false;
@@ -200,9 +173,9 @@ struct ObjectCopyOptions {
   OptValue<uint64_t> crc64;
   // Pre-set source_meta.etag binds CopyObject to the observed source version.
   ObjectMeta source_meta;
-  // In/out: unchanged on failure; replaced with response attributes only on success.
-  // Only values supplied through set() are sent as request parameters.
-  ServerSideEncryptionValue sse;
+  // On success, sse contains the response attributes; on failure it is unchanged.
+  // Before reuse after success, reset sse or set the policy for the next request.
+  OptValue<ServerSideEncryption> sse;
 };
 
 struct ObjectPartCopyOptions {
@@ -277,15 +250,16 @@ struct ObjectUploadOptions {
 
   // outputs
   std::string *etag = nullptr;
-  // In/out: input for PutObject only; unchanged on failure (including CRC failure).
-  // Replaced only on success; observed values may be reused by Part/Complete/Append.
-  ServerSideEncryptionValue sse;
+  // On success, sse contains the response attributes; on failure it is unchanged.
+  // Before reuse after success, reset sse or set the policy for the next PutObject.
+  // Append/UploadPart/Complete require sse to be reset before each call.
+  OptValue<ServerSideEncryption> sse;
 };
 
 struct MultipartUploadOptions {
-  // In/out: unchanged on failure; replaced with response attributes only on success.
-  // Only values supplied through set() are sent as request parameters.
-  ServerSideEncryptionValue sse;
+  // On success, sse contains the response attributes; on failure it is unchanged.
+  // Before reuse after success, reset sse or set the policy for the next request.
+  OptValue<ServerSideEncryption> sse;
 };
 
 // [WARNING] Retry-safety MUST be made sure. The framework re-calls from the 
