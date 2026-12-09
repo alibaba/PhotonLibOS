@@ -349,6 +349,10 @@ static bool get_resp_crc64(HTTP_STACK_OP& op, uint64_t* crc64) {
   return estring_view(it.second()).to_uint64_check(crc64);
 }
 
+static bool has_sse_request(const ServerSideEncryption* sse) {
+  return sse && (sse->has_algorithm() || sse->has_kms_key_id());
+}
+
 static int validate_sse_options(const ServerSideEncryption& sse) {
   if (!sse.has_algorithm() || sse.algorithm.empty()) LOG_ERROR_RETURN(EINVAL, -1, "SSE algorithm must not be empty");
   if (sse.algorithm != OSS_SSE_ALGORITHM_AES256 &&
@@ -406,8 +410,8 @@ static ServerSideEncryption parse_sse_fields(const photon::net::http::Headers& h
   return parse_sse_fields(headers, [](const auto& it) { return it.second(); });
 }
 
-static void parse_sse_response(const photon::net::http::Headers& headers, OptValue<ServerSideEncryption>& out) {
-  out.set(parse_sse_fields(headers));
+static void parse_sse_response(const photon::net::http::Headers& headers, ServerSideEncryption* out) {
+  if (out) *out = parse_sse_fields(headers);
 }
 
 static ssize_t body_writer_cb(void* iov_view, photon::net::http::Request* req) {
@@ -828,9 +832,9 @@ int OssClient::do_list_objects_v1(std::string_view bucket,
 
 int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
                               ObjectCopyOptions& opts) {
-  const auto& requested_sse = opts.sse;
-  if (requested_sse.has_value()) {
-    int r = validate_sse_options(requested_sse.value());
+  const auto* requested_sse = opts.sse;
+  if (has_sse_request(requested_sse)) {
+    int r = validate_sse_options(*requested_sse);
     if (r < 0) return r;
   }
   if (opts.source_meta.has_etag() &&
@@ -853,8 +857,8 @@ int OssClient::do_copy_object(OssUrl& src_oss_url, OssUrl& dst_oss_url,
     r = insert_header_checked(op.req.headers, OSS_HEADER_KEY_X_OSS_COPY_SOURCE_IF_MATCH, opts.source_meta.etag);
     if (r < 0) return r;
   }
-  if (requested_sse.has_value()) {
-    r = add_sse_headers(op.req.headers, requested_sse.value());
+  if (has_sse_request(requested_sse)) {
+    r = add_sse_headers(op.req.headers, *requested_sse);
     if (r < 0) return r;
   }
 
@@ -1077,7 +1081,6 @@ int OssClient::list_objects(std::string_view prefix, ListObjectsCallback cb,
 
 int OssClient::head_object(std::string_view object, ObjectMeta& meta,
                            RequestTrace* trace) {
-  meta.reset_sse();
   auto oss_url = make_oss_url(object);
   DEFINE_ONSTACK_OP(m_client, Verb::HEAD, oss_url.url());
   int r = sign_and_call(op, Verb::HEAD, oss_url, {}, false, trace);
@@ -1120,8 +1123,7 @@ int OssClient::fill_meta(HTTP_STACK_OP& op, ObjectMeta& meta) {
   if (it != op.resp.headers.end()) {
     meta.set_crc64(estring_view(it.second()).to_uint64());
   }
-  meta.sse = parse_sse_fields(op.resp.headers);
-  meta.set_sse();
+  parse_sse_response(op.resp.headers, meta.sse);
   return 0;
 }
 
@@ -1140,7 +1142,6 @@ ssize_t OssClient::get_object_range(std::string_view obj_path, off_t offset,
                                     size_t cnt, BodyReader reader,
                                     ObjectMeta* meta,
                                     RequestTrace* trace) {
-  if (meta) meta->reset_sse();
   if (cnt == 0) return 0;
   int retry_times = m_oss_options.retry_times;
   auto retry_interval = m_oss_options.retry_base_interval_us;
@@ -1183,7 +1184,8 @@ retry:
     ret = -1;
     errno = EIO;
   } else {
-    if (meta) fill_meta(op, *meta);
+    if (meta && fill_meta(op, *meta) < 0)
+      parse_sse_response(op.resp.headers, meta->sse);
   }
 
   return ret;
@@ -1572,6 +1574,8 @@ bool Frame::skip(FrameStream& stream) const { return stream.skip_frame(*this); }
 
 int OssClient::batch_get_objects(std::vector<GetObjectParameters>& params,
                                  RequestTrace* trace) {
+  // Stage optional SSE outputs until the batch and per-object reads succeed.
+  std::vector<std::pair<size_t, ServerSideEncryption>> sse_results;
   static std::string_view req_head = "<GetObjectsRequest>";
   static std::string_view req_tail = "</GetObjectsRequest>";
   estring req_list;
@@ -1583,7 +1587,6 @@ int OssClient::batch_get_objects(std::vector<GetObjectParameters>& params,
                      params[i].offset + cnt - 1, "</Range><RefId>", i + 1,
                      "</RefId></Object>");
     params[i].result = -1;
-    if (params[i].meta) params[i].meta->reset_sse();
   }
 
   struct iovec iov[3] = {{(void*)req_head.data(), req_head.size()},
@@ -1636,7 +1639,10 @@ int OssClient::batch_get_objects(std::vector<GetObjectParameters>& params,
             estring_view(meta_map["x-oss-hash-crc64ecma"]).to_uint64());
         param.meta->set_size(
             estring_view(meta_map["x-oss-object-size"]).to_int64());
-        param.meta->set_sse(parse_sse_fields(meta_map, [](const auto& it) -> std::string_view { return it->second; }));
+        if (param.meta->sse)
+          sse_results.emplace_back(
+              frame.ref_id - 1,
+              parse_sse_fields(meta_map, [](const auto& it) -> std::string_view { return it->second; }));
       }
     } else if (frame.kind == Frame::FrameKind::Data) {
       auto& param = params[frame.ref_id - 1];
@@ -1696,6 +1702,10 @@ int OssClient::batch_get_objects(std::vector<GetObjectParameters>& params,
                   read_good_cnt, result.success_count);
         return -1;
       }
+      for (const auto& result : sse_results) {
+        auto& param = params[result.first];
+        if (param.result >= 0) *param.meta->sse = result.second;
+      }
       return result.success_count;
     }
   }
@@ -1708,9 +1718,9 @@ ssize_t OssClient::put_object(std::string_view object, size_t cnt,
   auto oss_url = make_oss_url(object);
   auto content_type = lookup_mime_type(object);
 
-  const auto& requested_sse = opts.sse;
-  if (requested_sse.has_value()) {
-    int r = validate_sse_options(requested_sse.value());
+  const auto* requested_sse = opts.sse;
+  if (has_sse_request(requested_sse)) {
+    int r = validate_sse_options(*requested_sse);
     if (r < 0) return r;
   }
   int r = 0;
@@ -1719,8 +1729,8 @@ ssize_t OssClient::put_object(std::string_view object, size_t cnt,
   if (!content_type.empty()) {
     op.req.headers.insert(OSS_HEADER_KEY_CONTENT_TYPE, content_type);
   }
-  if (requested_sse.has_value()) {
-    r = add_sse_headers(op.req.headers, requested_sse.value());
+  if (has_sse_request(requested_sse)) {
+    r = add_sse_headers(op.req.headers, *requested_sse);
     if (r < 0) return r;
   }
   op.req.headers.content_length(cnt);
@@ -1745,8 +1755,6 @@ ssize_t OssClient::append_object(std::string_view object,
                                  const struct iovec* iov, int iovcnt,
                                  off_t position, ObjectUploadOptions& opts,
                                  RequestTrace* trace) {
-  bool has_sse_input = opts.sse.has_value();
-  if (has_sse_input) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on AppendObject");
   iovector_view view((struct iovec*)iov, iovcnt);
   auto cnt = view.sum();
 
@@ -1795,8 +1803,8 @@ int OssClient::init_multipart_upload(std::string_view object, void** context,
                                      MultipartUploadOptions* opts) {
   if (!context) LOG_ERROR_RETURN(EINVAL, -1, "Init requires a context output");
   *context = nullptr;
-  if (opts && opts->sse.has_value()) {
-    int r = validate_sse_options(opts->sse.value());
+  if (opts && has_sse_request(opts->sse)) {
+    int r = validate_sse_options(*opts->sse);
     if (r < 0) return r;
   }
   int r = 0;
@@ -1812,8 +1820,8 @@ int OssClient::init_multipart_upload(std::string_view object, void** context,
   auto content_type = lookup_mime_type(object);
   if (!content_type.empty())
     op.req.headers.insert(OSS_HEADER_KEY_CONTENT_TYPE, content_type);
-  if (opts && opts->sse.has_value()) {
-    r = add_sse_headers(op.req.headers, opts->sse.value());
+  if (opts && has_sse_request(opts->sse)) {
+    r = add_sse_headers(op.req.headers, *opts->sse);
     if (r < 0) return r;
   }
 
@@ -1838,10 +1846,8 @@ int OssClient::init_multipart_upload(std::string_view object, void** context,
 ssize_t OssClient::upload_part(void* context, size_t cnt,
                                int part_number, BodyWriter writer,
                                ObjectUploadOptions& opts) {
-  bool has_sse_input = opts.sse.has_value();
   assert(context);
 
-  if (has_sse_input) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on UploadPart");
   oss_multipart_context* ctx = (oss_multipart_context*)context;
   assert(!ctx->upload_id.empty());
 
@@ -1964,8 +1970,6 @@ int OssClient::complete_multipart_upload(void* context,
   // Consume context even when local validation fails.
   DEFER(delete ctx);
 
-  bool has_sse_input = opts.sse.has_value();
-  if (has_sse_input) LOG_ERROR_RETURN(EINVAL, -1, "SSE options are not allowed on CompleteMultipartUpload");
 
   // must appear in dictionary order!
   DEFINE_ORDERED_STRING_KV(query_params,

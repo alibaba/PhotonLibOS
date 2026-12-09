@@ -123,7 +123,8 @@ struct ObjectMeta {
   DEFINE_OPTIONAL_FIELD(std::string, type, 1 << 3)  // Appendable/Normal/...
   DEFINE_OPTIONAL_FIELD(std::string, storage_class, 1 << 4)
   DEFINE_OPTIONAL_FIELD(uint64_t, crc64, 1 << 5)
-  DEFINE_OPTIONAL_FIELD(ServerSideEncryption, sse, 1 << 6)
+  // Optional, caller-owned output; unchanged on failure. reset() preserves this pointer.
+  ServerSideEncryption* sse = nullptr;
 
 #undef DEFINE_OPTIONAL_FIELD
 };
@@ -173,9 +174,9 @@ struct ObjectCopyOptions {
   OptValue<uint64_t> crc64;
   // Pre-set source_meta.etag binds CopyObject to the observed source version.
   ObjectMeta source_meta;
-  // On success, sse contains the response attributes; on failure it is unchanged.
-  // Before reuse after success, reset sse or set the policy for the next request.
-  OptValue<ServerSideEncryption> sse;
+  // Optional, caller-owned in/out; empty request fields mean observe only.
+  // Success replaces *sse; failure leaves it unchanged. Restore the policy before reuse.
+  ServerSideEncryption* sse = nullptr;
 };
 
 struct ObjectPartCopyOptions {
@@ -250,16 +251,16 @@ struct ObjectUploadOptions {
 
   // outputs
   std::string *etag = nullptr;
-  // On success, sse contains the response attributes; on failure it is unchanged.
-  // Before reuse after success, reset sse or set the policy for the next PutObject.
-  // Append/UploadPart/Complete require sse to be reset before each call.
-  OptValue<ServerSideEncryption> sse;
+  // Optional, caller-owned: in/out for PutObject, output only for Append/Part/Complete.
+  // Empty request fields mean observe only. Success replaces *sse; failure leaves it unchanged.
+  // Restore the policy before reusing PutObject; output-only calls need no reset.
+  ServerSideEncryption* sse = nullptr;
 };
 
 struct MultipartUploadOptions {
-  // On success, sse contains the response attributes; on failure it is unchanged.
-  // Before reuse after success, reset sse or set the policy for the next request.
-  OptValue<ServerSideEncryption> sse;
+  // Optional, caller-owned in/out; empty request fields mean observe only.
+  // Success replaces *sse; failure leaves it unchanged. Restore the policy before reuse.
+  ServerSideEncryption* sse = nullptr;
 };
 
 // [WARNING] Retry-safety MUST be made sure. The framework re-calls from the 
