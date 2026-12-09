@@ -286,6 +286,27 @@ TEST(ObjectCache, borrow_with_once) {
     EXPECT_EQ(2, count.load());
 }
 
+TEST(ObjectCache, refs) {
+    ObjectCache<int, ShowOnDtor*> ocache(1000ULL * 1000 * 10);
+    auto ctor = [](int id) { return new ShowOnDtor(id); };
+
+    EXPECT_EQ(0u, ocache.refs());
+    {
+        auto b1 = ocache.borrow(1, [&] { return ctor(1); });
+        EXPECT_EQ(1u, ocache.refs());
+        auto b2 = ocache.borrow(1, [&] { return ctor(1); });
+        EXPECT_EQ(2u, ocache.refs());
+        {
+            auto b3 = ocache.borrow(2, [&] { return ctor(2); });
+            EXPECT_EQ(3u, ocache.refs());
+        }
+        EXPECT_EQ(2u, ocache.refs());
+    }
+    // released entries stay cached, but they no longer hold references
+    EXPECT_EQ(0u, ocache.refs());
+    EXPECT_EQ(2u, ocache.size());
+}
+
 struct OCArgV2 {
     ObjectCacheV2<int, ShowOnDtor*>* oc;
     int id;

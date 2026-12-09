@@ -359,6 +359,15 @@ public:
             _recycle = rhs._recycle;
         }
     };
+
+    // total number of live references across all entries
+    uint64_t refs() {
+        SCOPED_LOCK(_lock);
+        uint64_t n = 0;
+        for (auto x : _set)
+            n += static_cast<Item*>(x)->_refcnt;
+        return n;
+    }
 };
 
 // Resource pool based on reference count
