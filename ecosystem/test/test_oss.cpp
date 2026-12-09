@@ -42,8 +42,6 @@ class BasicAuthOssTest : public ::testing::Test {
     ASSERT_NE(client, nullptr) << "Failed to create OSS client";
   }
   void SetUp() override {
-    if (FLAGS_ak.empty() || FLAGS_sk.empty() || FLAGS_endpoint.empty() || FLAGS_bucket.empty())
-      GTEST_SKIP() << "OSS integration tests require ak, sk, endpoint and bucket";
     auto random_suffix =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
@@ -1880,6 +1878,15 @@ int main(int argc, char* argv[]) {
   ::testing::InitGoogleTest(&argc, argv);
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   bool cloud = !FLAGS_ak.empty() && !FLAGS_sk.empty() && !FLAGS_endpoint.empty() && !FLAGS_bucket.empty();
+  if (!cloud) {
+    auto& filter = ::testing::GTEST_FLAG(filter);
+    if (filter.find('-') == std::string::npos)
+      filter += "-";
+    else if (filter.back() != '-')
+      filter += ":";
+    filter += "BasicAuthOssTest.*:CachedAuthOssTest.*:CustomCachedAuthOssTest.*";
+    LOG_INFO("OSS integration tests excluded: credentials not supplied");
+  }
   if (cloud) photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
   DEFER({ if (cloud) photon::fini(); });
   return RUN_ALL_TESTS();
