@@ -2453,7 +2453,7 @@ static uint64_t ws_yield_canary_frame(photon::thread* self, uint64_t fiber_id,
     } else {
         // Periodically pause outside AtomicRunQ (and yield the OS CPU slice on
         // low-core CI VMs / ARM64 where stack_pages_gc is a no-op) so peer
-        // stealers can acquire background_try_lock(), while keeping 15/16 of
+        // stealers can acquire runq_lock.try_lock(), while keeping 15/16 of
         // iterations tight to stress the context-switch race window.
         if ((iter & 15) == 7) {
             std::this_thread::yield();
@@ -2526,8 +2526,8 @@ struct FastStealerVCpu {
 
 // Concurrently yielding, GC-ing, and self-migrating stealable fibers on a
 // passive vCPU while active stealers scan its runq exercises:
-//   - deferring states::READY until after _photon_switch_context_defer saves RSP,
-//   - asymmetric_spinLock seq_cst mutual exclusion between AtomicRunQ and ws_scan_runq,
+//   - deferring states::READY until after RSP is saved and switched off the outgoing stack,
+//   - runq_lock mutual exclusion between AtomicRunQ and ws_scan_runq,
 //   - raced single-element runq handling in thread_yield() / thread_yield_fast().
 TEST(WorkStealing, concurrent_yield_and_steal) {
     auto main_vcpu = photon::get_vcpu();

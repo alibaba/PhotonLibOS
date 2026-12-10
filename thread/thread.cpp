@@ -499,65 +499,11 @@ namespace photon
         }
     };
 
-    // A special spinlock that distinguishes a foreground vCPU among
-    // background vCPUs, and makes the foreground as fast as possible.
-    // Generic spinlock uses atomic exchange to obtain the lock, which
-    // depends on bus lock and costs much CPU cycles than this design.
-    class asymmetric_spinLock {
-        // Keeping both bytes in `vcpu_t`'s hot cache line 0 avoids touching a
-        // second cache line on every `AtomicRunQ` critical section.
-        std::atomic_bool foreground_locked {false},
-                         background_locked {false};
-
-        void wait_while(std::atomic_bool& x) {
-            while (unlikely(x.load(std::memory_order_seq_cst))) {
-                do { spin_wait(); }
-                while(likely(x.load(std::memory_order_relaxed)));
-            }
-        }
-
-    public:
-        void foreground_lock() {
-            // Sequential consistency prevents StoreLoad reordering between
-            // publishing `foreground_locked` and observing `background_locked`
-            // (classic Dekker mutual exclusion with `background_try_lock`).
-            foreground_locked.store(true, std::memory_order_seq_cst);
-
-            // wait if (unlikely) background locked
-            wait_while(background_locked);
-        }
-        bool background_try_lock() {
-            while(true) {
-                // wait if (unlikely) foreground locked
-                wait_while(foreground_locked);
-
-                // try lock
-                if (background_locked.exchange(true, std::memory_order_seq_cst))
-                    return false;   // avoid wait while holding the lock
-
-                // check to make sure it is still unlocked
-                if (likely(!foreground_locked.load(std::memory_order_seq_cst)))
-                    return true;
-
-                // otherwise release lock, wait, and repeat again
-                background_locked.store(false, std::memory_order_release);
-                spin_wait();
-            }
-            return true;
-        }
-        void foreground_unlock() {
-            foreground_locked.store(false, std::memory_order_release);
-        }
-        void background_unlock() {
-            background_locked.store(false, std::memory_order_release);
-        }
-    };
-
     struct vcpu_t0 : public vcpu_base {
 // offset 16B
         SleepQueue sleepq;  // sizeof(sleepq) should be 24: ptr, size and capcity
 // offset 40B
-        asymmetric_spinLock runq_lock;
+        spinlock runq_lock;
         uint8_t flags = 0;
         uint8_t state = states::RUNNING;
         std::atomic<uint32_t> nthreads{1};
@@ -646,11 +592,11 @@ namespace photon
     class AtomicRunQ : public RunQ {
     public:
         vcpu_t* vcpu;
-        mutable asymmetric_spinLock* plock;
+        mutable spinlock* plock;
         AtomicRunQ(const RunQ& runq = RunQ()) : RunQ(runq) {
             vcpu = current->get_vcpu();
             if (unlikely(vcpu->flags & VCPU_ENABLE_PASSIVE_WORK_STEALING)) {
-                (plock = &vcpu->runq_lock) -> foreground_lock();
+                (plock = &vcpu->runq_lock)->lock();
             } else {
                 plock = nullptr;
             }
@@ -664,7 +610,7 @@ namespace photon
             if (update_current)
                 *pc = current;
             if (unlikely(plock != nullptr))
-                plock->foreground_unlock();
+                plock->unlock();
         }
         static void prefetch_context(thread* from, thread* to)
         {
@@ -2368,8 +2314,8 @@ insert_list:
     thread* ws_scan_runq(vcpu_t* v, vcpu_t* u) {
         // published vcpus always have an idle worker
         if (!ws_runq_may_have_stealable(u)) return nullptr;
-        if (!u->runq_lock.background_try_lock()) return nullptr;
-        DEFER(u->runq_lock.background_unlock());
+        if (u->runq_lock.try_lock() < 0) return nullptr;
+        DEFER(u->runq_lock.unlock());
         return ws_scan_q(v, u, u->idle_worker, true);
     }
     static bool try_work_stealing(vcpu_t* vcpu) {
