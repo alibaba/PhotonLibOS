@@ -24,6 +24,7 @@ limitations under the License.
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include <photon/net/socket.h>
 #include <photon/net/security-context/tls-stream.h>
@@ -60,6 +61,11 @@ static void* client_test_malloc(size_t size) {
 #include <photon/common/stream.h>
 #include <photon/common/memory-stream/memory-stream.h>
 #include <photon/fs/localfs.h>
+// Both filesystem.h and base_socket.h define UNIMPLEMENTED.
+#pragma push_macro("UNIMPLEMENTED")
+#undef UNIMPLEMENTED
+#include "../../base_socket.h"
+#pragma pop_macro("UNIMPLEMENTED")
 #include "../../../test/gtest.h"
 #include "../../test/cert-key.cpp"
 #include "../../security-context/test/test_cert_utils.h"
@@ -100,6 +106,233 @@ public:
         return 0;
     }
 };
+
+class ResponseReadStream : public SocketStreamBase {
+public:
+    std::string_view input;
+    size_t scalar_recv_limit = SIZE_MAX;
+    int max_iov_count = 0;
+    bool check_chunk_bounds = false;
+    bool fail_recv = false;
+    uint64_t timeout_us = -1ULL;
+
+    uint64_t timeout() const override { return timeout_us; }
+    void timeout(uint64_t value) override { timeout_us = value; }
+
+    ssize_t read(void* buf, size_t count) override {
+        auto size = std::min(count, input.size());
+        memcpy(buf, input.data(), size);
+        input.remove_prefix(size);
+        return size;
+    }
+
+    ssize_t recv(void* buf, size_t count, int) override {
+        return read(buf, std::min(count, scalar_recv_limit));
+    }
+
+    ssize_t recv(const iovec* iov, int iovcnt, int) override {
+        iovector_view dest((struct iovec*)iov, iovcnt);
+        auto requested = dest.sum();
+        if (check_chunk_bounds) {
+            auto chunk_end = input.find("\r\n");
+            EXPECT_TRUE(chunk_end != std::string_view::npos);
+            EXPECT_LE(requested, chunk_end);
+        }
+        max_iov_count = std::max(max_iov_count, iovcnt);
+        if (fail_recv) {
+            input.remove_prefix(dest.memcpy_from(input.data(), 1));
+            errno = EIO;
+            return -1;
+        }
+        auto copied = dest.memcpy_from(input.data(), std::min(requested, input.size()));
+        input.remove_prefix(copied);
+        return copied;
+    }
+};
+
+class ReadableResponse : public Response {
+public:
+    using Response::skip_remain;
+
+    char m_header_buf[8192];
+    int receive(ISocketStream *stream) {
+        reset(m_header_buf, sizeof(m_header_buf), false, stream);
+        return receive_header();
+    }
+};
+
+TEST(http_client, fixed_length_body_readv_preserves_next_response) {
+    ResponseReadStream stream;
+    stream.input = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc";
+    ReadableResponse resp;
+    ASSERT_EQ(0, resp.receive(&stream));
+
+    stream.input = "defghiHTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+    char first[2], second[3], third[3], last[] = "xxxx";
+    const iovec iov[] = {{first, sizeof(first)}, {second, sizeof(second)},
+                         {third, sizeof(third)}, {last, sizeof(last) - 1}};
+    ASSERT_EQ(9, resp.readv(iov, 4));
+    EXPECT_EQ("ab", std::string_view(first, sizeof(first)));
+    EXPECT_EQ("cde", std::string_view(second, sizeof(second)));
+    EXPECT_EQ("fgh", std::string_view(third, sizeof(third)));
+    EXPECT_STREQ("ixxx", last);
+    EXPECT_GT(stream.max_iov_count, 1);
+    EXPECT_EQ(0, resp.readv(iov, 4));
+
+    ASSERT_EQ(0, resp.receive(&stream));
+    EXPECT_EQ(204, resp.status_code());
+}
+
+TEST(http_client, response_readv_skips_empty_iovecs) {
+    struct ResponseParts {
+        std::string_view prefetched;
+        std::string_view remaining;
+    };
+    const ResponseParts responses[] = {
+        {"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab", "c"},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", "c\r\n0\r\n\r\n"},
+    };
+    for (const auto& response : responses) {
+        for (bool use_mutable : {false, true}) {
+            SCOPED_TRACE(use_mutable);
+            ResponseReadStream stream;
+            stream.input = response.prefetched;
+            ReadableResponse resp;
+            ASSERT_EQ(0, resp.receive(&stream));
+            stream.input = response.remaining;
+
+            iovec empty[2] = {};
+            ASSERT_EQ(0, use_mutable ? resp.readv_mutable(empty, 2) : resp.readv(empty, 2));
+            EXPECT_EQ(response.remaining, stream.input);
+
+            char first, last[] = "xxx";
+            iovec iov[] = {{nullptr, 0}, {&first, 1}, {nullptr, 0},
+                           {last, sizeof(last) - 1}, {nullptr, 0}};
+            ASSERT_EQ(3, use_mutable ? resp.readv_mutable(iov, 5) : resp.readv(iov, 5));
+            EXPECT_EQ('a', first);
+            EXPECT_STREQ("bcx", last);
+            if (use_mutable) {
+                EXPECT_EQ(last + 2, iov[1].iov_base);
+                EXPECT_EQ(1, iov[1].iov_len);
+            } else {
+                EXPECT_EQ(0, iov[0].iov_len);
+                EXPECT_EQ(&first, iov[1].iov_base);
+                EXPECT_EQ(1, iov[1].iov_len);
+                EXPECT_EQ(last, iov[3].iov_base);
+                EXPECT_EQ(sizeof(last) - 1, iov[3].iov_len);
+            }
+        }
+    }
+}
+
+TEST(http_client, fixed_length_body_readv_returns_partial_data_at_eof) {
+    ResponseReadStream stream;
+    stream.input = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab";
+    ReadableResponse resp;
+    ASSERT_EQ(0, resp.receive(&stream));
+
+    stream.input = "cd";
+    char first[2], second[] = "xxx", third[] = "xxx";
+    const iovec iov[] = {{first, sizeof(first)}, {second, sizeof(second) - 1},
+                         {third, sizeof(third) - 1}};
+    ASSERT_EQ(4, resp.readv(iov, 3));
+    EXPECT_EQ("ab", std::string_view(first, sizeof(first)));
+    EXPECT_STREQ("cdx", second);
+    EXPECT_STREQ("xxx", third);
+    EXPECT_EQ(0, resp.readv(iov, 3));
+}
+
+TEST(http_client, fixed_length_body_readv_does_not_drain_after_error) {
+    ResponseReadStream stream;
+    stream.input = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    ReadableResponse resp;
+    ASSERT_EQ(0, resp.receive(&stream));
+
+    stream.input = "abHTTP/1.1 204 No Content\r\n\r\n";
+    stream.fail_recv = true;
+    char first, second;
+    const iovec iov[] = {{&first, 1}, {&second, 1}};
+    ASSERT_EQ(-1, resp.readv(iov, 2));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ('a', first);
+    errno = 0;
+    EXPECT_EQ(-1, resp.read(&second, 1));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(-1, resp.skip_remain());
+    EXPECT_EQ("bHTTP/1.1 204 No Content\r\n\r\n", stream.input);
+}
+
+TEST(http_client, response_readv_stops_on_error_in_second_iovec) {
+    struct TimeoutStream : ResponseReadStream {
+        using ResponseReadStream::recv;
+        size_t before_timeout = SIZE_MAX;
+
+        ssize_t read(void* buf, size_t count) override {
+            auto n = ResponseReadStream::read(buf, std::min(count, before_timeout));
+            if (count > before_timeout) {
+                before_timeout = SIZE_MAX;
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            before_timeout -= n;
+            return n;
+        }
+
+        ssize_t recv(const iovec* iov, int, int) override {
+            return read(iov->iov_base, iov->iov_len);
+        }
+
+        // Some streams report only completed iovecs when a later read fails.
+        ssize_t readv(const iovec* iov, int iovcnt) override {
+            ssize_t received = 0;
+            for (int i = 0; i < iovcnt; ++i) {
+                auto n = read(iov[i].iov_base, iov[i].iov_len);
+                if (n <= 0) return received ? received : n;
+                received += n;
+            }
+            return received;
+        }
+    };
+
+    for (size_t before_timeout : {2, 3}) {
+        SCOPED_TRACE(before_timeout);
+        TimeoutStream stream;
+        stream.input = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n";
+        ReadableResponse resp;
+        ASSERT_EQ(0, resp.receive(&stream));
+        stream.input = "abcdef";
+        stream.before_timeout = before_timeout;
+        char buf[4];
+        const iovec iov[] = {{buf, 2}, {buf + 2, 2}};
+        EXPECT_EQ(-1, resp.readv(iov, 2));
+        EXPECT_EQ(ETIMEDOUT, errno);
+        EXPECT_EQ(std::string_view("abcdef").substr(before_timeout), stream.input);
+    }
+}
+
+TEST(http_client, chunked_body_readv_decodes_chunk_boundaries) {
+    ResponseReadStream stream;
+    stream.input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nab";
+    ReadableResponse resp;
+    ASSERT_EQ(0, resp.receive(&stream));
+
+    stream.input = "cdefg\r\n6\r\nhijklm\r\n0\r\n\r\n";
+    stream.scalar_recv_limit = 5;
+    stream.check_chunk_bounds = true;
+    char first[3], second[3], third[3], fourth[3], last[] = "xxxx";
+    const iovec iov[] = {{first, sizeof(first)}, {second, sizeof(second)},
+                         {third, sizeof(third)}, {fourth, sizeof(fourth)},
+                         {last, sizeof(last) - 1}};
+    ASSERT_EQ(13, resp.readv(iov, 5));
+    EXPECT_EQ("abc", std::string_view(first, sizeof(first)));
+    EXPECT_EQ("def", std::string_view(second, sizeof(second)));
+    EXPECT_EQ("ghi", std::string_view(third, sizeof(third)));
+    EXPECT_EQ("jkl", std::string_view(fourth, sizeof(fourth)));
+    EXPECT_STREQ("mxxx", last);
+    EXPECT_EQ(0, resp.readv(iov, 5));
+    EXPECT_TRUE(stream.input.empty());
+    EXPECT_GT(stream.max_iov_count, 1);
+}
 
 TEST(http_client, response_allocation_failure_closes_connection) {
     std::unique_ptr<ISocketServer> tcp(new_tcp_socket_server());
@@ -1580,17 +1813,14 @@ TEST(http_client, http11_connection_close_no_content_length) {
     EXPECT_EQ(200, op->resp.status_code());
     EXPECT_EQ("close", op->resp.headers["Connection"]);
 
-    std::string out;
-    out.resize(g_close_delim_payload.size() + 1024);
-    size_t total = 0;
-    while (total < out.size()) {
-        auto r = op->resp.read((char*)out.data() + total, out.size() - total);
-        ASSERT_GE(r, 0);
-        if (r == 0) break;
-        total += r;
-    }
+    std::string out(g_close_delim_payload.size() + 1024, '\0');
+    const size_t split = out.size() / 2;
+    const iovec iov[] = {{&out[0], split},
+                         {&out[split], out.size() - split}};
+    auto total = op->resp.readv(iov, 2);
+    ASSERT_EQ(g_close_delim_payload.size(), total);
+    EXPECT_EQ(0, op->resp.readv(iov, 2));
     out.resize(total);
-    EXPECT_EQ(g_close_delim_payload.size(), out.size());
     EXPECT_EQ(g_close_delim_payload, out);
 }
 
