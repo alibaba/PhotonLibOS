@@ -225,11 +225,11 @@ ok:     entry.interests |= eint;
         return -1;
     }
     template <typename DataCB, typename FDCB>
-    void wait_for_events(uint64_t timeout, const DataCB& datacb,
+    int wait_for_events(uint64_t timeout, const DataCB& datacb,
                          const FDCB& fdcb) {
         if (!_events_remain) {
             int ret = do_epoll_wait(timeout);
-            if (ret < 0) return;
+            if (ret < 0) return -1;
         }
 
         while (_events_remain && fdcb()) {
@@ -261,6 +261,7 @@ ok:     entry.interests |= eint;
                              .data = nullptr});
             }
         }
+        return 0;
     }
     virtual ssize_t wait_for_events(void** data, size_t count,
                                     Timeout timeout) override {
@@ -282,14 +283,14 @@ ok:     entry.interests |= eint;
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout) override {
         ssize_t n = 0;
-        wait_for_events(timeout,
+        int ret = wait_for_events(timeout,
             [&](void* data) __INLINE__ {
                 assert(data);
                 thread_interrupt((thread*)data, EOK);
                 n++;
             },
             [&]() __INLINE__ { return true; });
-        return n;
+        return ret < 0 ? -1 : n;
     }
     virtual int cancel_wait() override { return eventfd_write(_evfd, 1); }
 
