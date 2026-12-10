@@ -409,6 +409,33 @@ TEST(Perf, ThreadSwitchWithStandaloneTSUpdater)
     return;
 }
 
+TEST(Thread, IdlerRefreshesSleepingDeadlinesWithFastYield)
+{
+    for (bool standalone : {false, true}) {
+        if (standalone) { ASSERT_EQ(0, timestamp_updater_init()); }
+        DEFER(if (standalone) timestamp_updater_fini());
+        bool stop = false, watchdog = false;
+        auto spinner = thread_create11([&] {
+            auto limit = now_time() + 1000000;
+            while (!stop) {
+                // This coroutine deliberately never refreshes photon::now.
+                if (now_time() >= limit) { watchdog = true; break; }
+                thread_yield_fast();
+            }
+        });
+        ASSERT_NE(nullptr, spinner);
+        auto join = thread_enable_join(spinner);
+        DEFER({ stop = true; thread_join(join); });
+        for (int i = 0; i < 8; ++i) {
+            __update_now();
+            auto deadline = now + 1000;
+            ASSERT_EQ(0, thread_usleep(1000));
+            EXPECT_GE(now, deadline);
+            ASSERT_FALSE(watchdog);
+        }
+    }
+}
+
 thread_local int shot_count;
 thread_local photon::condition_variable shot_cond;
 uint64_t on_timer_asdf(void* arg)
