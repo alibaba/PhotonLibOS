@@ -75,8 +75,11 @@ static size_t match_digits(estring_view t, size_t least, size_t most, int16_t* v
 static bool match_month(estring_view t, int16_t* v) {
     static const char names[][4] = {"jan", "feb", "mar", "apr", "may", "jun",
                                     "jul", "aug", "sep", "oct", "nov", "dec"};
+    if (t.size() < 3) return false;
+    char buf[4] = {tolower_fast(t[0]), tolower_fast(t[1]), tolower_fast(t[2]), 0};
+    auto x = *(const int*)buf;
     for (int16_t i = 0; i < 12; i++)
-        if (t.istarts_with(names[i])) {
+        if (x == *(const int*)names[i]) {
             *v = i;
             return true;
         }
@@ -136,6 +139,27 @@ static bool parse_cookie_date(estring_view sv, uint64_t* expiry) {
     return true;
 }
 
+// Packs a lowercase attribute name: byte i is stored in bits [8i, 8i+8),
+// so a name of up to 8 bytes fits in a uint64_t.
+template <size_t N>
+constexpr uint64_t lower_key(const char (&s)[N]) {
+    static_assert(N <= 9, "cookie attribute names are at most 8 bytes");
+    uint64_t v = 0;
+    for (size_t i = 0; i < N - 1; i++)
+        v |= (uint64_t)(uint8_t)s[i] << (8 * i);
+    return v;
+}
+
+constexpr uint64_t kMaxAge      = lower_key("max-age"),
+                   kExpires     = lower_key("expires"),
+                   kSameSite    = lower_key("samesite"),
+                   kPath        = lower_key("path"),
+                   kDomain      = lower_key("domain"),
+                   kSecure      = lower_key("secure"),
+                   kHttpOnly    = lower_key("httponly"),
+                   kPartitioned = lower_key("partitio");
+constexpr uint32_t kPartitionedTail = lower_key("oned");
+
 class SimpleCookie {
 public:
     unordered_map_string_key<CookieItem> m_cookies;
@@ -171,7 +195,14 @@ public:
                 // 5.2 unparsed-attributes step 5
                 k2 = k2.trim();
                 v2 = v2.trim();
-                if (k2.icmp("Max-Age") == 0) {
+                auto ikey = *(uint64_t*)k2.data();  // the buffer is large engough
+                if (k2.size() < 8) {
+                    size_t M = (8 - k2.size()) * 8; // to clear high M bits
+                    ikey = (ikey << M) >> M;
+                }
+                ikey = tolower_fast8(ikey);
+                switch (ikey) {
+                case kMaxAge: {
                     int64_t age = 0;
                     // 5.2.2 steps 1 and 2: the value is exactly an optional '-' plus digits
                     if (v2.empty() || v2.to_int64_check(&age) != v2.size()) {
@@ -180,21 +211,34 @@ public:
                         // 5.2.2 step 4: not positive means the earliest representable date
                         max_age_expire = (age <= 0) ? 0 : sat_add(now, age);
                     }
-                } else if (k2.icmp("Expires") == 0) {
+                    break;
+                }
+                case kExpires: {
                     uint64_t t;
                     if (!parse_cookie_date(v2, &t)) {
                         LOG_DEBUG("invalid time format for 'Expires': ", v2);
                     } else {
                         expire = t;
                     }
+                    break;
                 }
-                else if (k2.icmp("SameSite") == 0 && v2.size() > 0) SameSite = v2[0];
-                else if (k2.icmp("Path") == 0) Path = v2;
-                else if (k2.icmp("Domain") == 0) Domain = v2;
-                else if (k2.icmp("Secure") == 0) Secure = true;
-                else if (k2.icmp("HttpOnly") == 0) HttpOnly = true;
-                else if (k2.icmp("Partitioned") == 0) Partitioned = true;
-                else LOG_DEBUG("unknown cookie attribute ", attr);
+                case kPartitioned:
+                    // the first 8 bytes match, so the last 4 must match too
+                    if (k2.size() == 11 && kPartitionedTail == (uint32_t)tolower_fast8(
+                                *(uint32_t*)(k2.data() + k2.size() - 4)))
+                        Partitioned = true;
+                    else goto unknown;
+                    break;
+                case kSameSite:
+                    if (v2.size() > 0) SameSite = v2[0];
+                    break;
+                case kPath:     Path   = v2; break;
+                case kDomain:   Domain = v2; break;
+                case kSecure:   Secure = true; break;
+                case kHttpOnly: HttpOnly = true; break;
+                default: unknown:
+                    LOG_DEBUG("unknown cookie attribute ", attr);
+                }
             }
             // 5.3 step 3: Max-Age wins over Expires no matter which comes first,
             // so it is applied after the loop rather than where it is seen

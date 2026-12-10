@@ -698,12 +698,26 @@ struct hash<estring> {
 
 namespace photon {
 
-inline char tolower_fast(char c) {
+constexpr inline char tolower_fast(char c) {
     return c + ('a' - 'A') * ('A' <= c && c <= 'Z');
 }
 
-inline char toupper_fast(char c) {
+constexpr inline char toupper_fast(char c) {
     return c - ('a' - 'A') * ('a' <= c && c <= 'z');
+}
+
+constexpr inline uint64_t check_cases(uint64_t x, char a, char z) {
+    uint64_t all_bytes = 0x0101010101010101;
+    uint64_t heptets = x & (0x7f * all_bytes);
+    uint64_t is_ascii = ~x & (0x80 * all_bytes);
+    uint64_t is_gt_Z = heptets + (0x7f - z) * all_bytes;
+    uint64_t is_ge_A = heptets + (0x80 - a) * all_bytes;
+    return (is_ge_A ^ is_gt_Z) & is_ascii;
+}
+
+constexpr inline uint64_t tolower_fast8(uint64_t x) {
+    uint64_t is_upper = check_cases(x, 'A', 'Z');
+    return x | (is_upper >> 2);
 }
 
 // convert string to lower or upper, if len == 0 then len = strlen(in)
