@@ -100,7 +100,7 @@ public:
             return fired;
         }
 
-        void reap(uint64_t timeout) {
+        int reap(uint64_t timeout) {
             uint8_t cool_down_ms = 1;
             // since timeout may less than 1ms
             // in such condition, timeout_ms should be at least 1
@@ -114,14 +114,15 @@ public:
                     if (err.no == EINTR) continue;
                     ::usleep(1024LL * cool_down_ms);
                     if (cool_down_ms > 16)
-                        LOG_ERROR_RETURN(err.no, , "epoll_wait() failed ", err);
+                        LOG_ERROR_RETURN(err.no, -1, "epoll_wait() failed ", err);
                     timeout = sat_sub(timeout, cool_down_ms);
                     cool_down_ms *= 2;
                     continue;
                 }
                 remains += ret;
-                return;
+                return 0;
             }
+            LOG_ERROR_RETURN(EBADF, -1, "invalid epoll descriptor");
         }
     };
 
@@ -219,27 +220,31 @@ public:
     }
 
     template <typename DataCB, typename FDCB>
-    void wait_for_events(uint64_t timeout, const DataCB& datacb,
+    int wait_for_events(uint64_t timeout, const DataCB& datacb,
                          const FDCB& fdcb) {
-        int fired = 0;
-        int turn;
-        do {
-            turn = rpoller.notify_one(datacb, fdcb) +
-                   wpoller.notify_one(datacb, fdcb) +
-                   epoller.notify_one(datacb, fdcb);
-            fired += turn;
-        } while (turn);
+        auto notify = [&]() {
+            int fired = 0, turn;
+            do {
+                turn = rpoller.notify_one(datacb, fdcb) +
+                       wpoller.notify_one(datacb, fdcb) +
+                       epoller.notify_one(datacb, fdcb);
+                fired += turn;
+            } while (turn);
+            return fired;
+        };
+        auto fired = notify();
         if (!fired) {
             // no events ready
             eventfd_t value;
-            engine.reap(timeout);
+            if (engine.reap(timeout) < 0) return -1;
+            int error = 0;
             engine.notify_all(
                 [&](epoll_data_t data) __INLINE__ {
                     switch (data.u64) {
                         case (uint64_t)POLLERTYPE::READER:
                         case (uint64_t)POLLERTYPE::WRITER:
                         case (uint64_t)POLLERTYPE::ERROR:
-                            poller(data.u64).reap(0);
+                            if (poller(data.u64).reap(0) < 0) error = -1;
                             return;
                         case (uint64_t)POLLERTYPE::EVENT:
                             eventfd_read(evfd, &value);
@@ -251,7 +256,12 @@ public:
                     }
                 },
                 [&]() __INLINE__ { return true; });
+            // Deliver the newly reaped events in this call, so a productive
+            // master probe is not mistaken for an empty one by the scheduler.
+            notify();
+            if (error) return -1;
         }
+        return 0;
     }
     virtual ssize_t wait_for_events(void** data, size_t count,
                                     Timeout timeout) override {
@@ -274,7 +284,7 @@ public:
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout) override {
         ssize_t n = 0;
-        wait_for_events(
+        int ret = wait_for_events(
             timeout,
             [&](epoll_data_t data) __INLINE__ {
                 assert(data.ptr);
@@ -284,7 +294,7 @@ public:
                 n++;
             },
             [&]() __INLINE__ { return true; });
-        return n;
+        return ret < 0 ? -1 : n;
     }
     virtual int cancel_wait() override { return eventfd_write(evfd, 1); }
 
