@@ -23,11 +23,13 @@ limitations under the License.
 namespace photon {
 namespace net {
 namespace http {
-DEFINE_ENUM_STR(Verb, verbstr, UNKNOWN, DELETE, GET, HEAD, POST, PUT, CONNECT,
-                OPTIONS, TRACE, COPY, LOCK, MKCOL, MOV, PROPFIND, PROPPATCH,
-                SEARCH, UNLOCK, BIND, REBIND, UNBIND, ACL, REPORT, MKACTIVITY,
-                CHECKOUT, MERGE, MSEARCH, NOTIFY, SUBSCRIBE, UNSUBSCRIBE, PATCH,
-                PURGE, MKCALENDAR, LINK, UNLINK);
+DEFINE_ENUM_STR(Verb, verbstr, GET, POST, HEAD, PUT, PATCH, DELETE, OPTIONS,
+                CONNECT, TRACE, PROPFIND, PROPPATCH, MKCOL, COPY, MOV, LOCK,
+                UNLOCK, SEARCH, MSEARCH, BIND, REBIND, UNBIND, ACL, REPORT,
+                MKACTIVITY, CHECKOUT, MERGE, NOTIFY, SUBSCRIBE, UNSUBSCRIBE,
+                PURGE, MKCALENDAR, LINK, UNLINK, UNKNOWN);
+static_assert((int)Verb::UNKNOWN == (int)decltype(verbstr)::size() - 1,
+              "UNKNOWN must be the last Verb");
 Verb string_to_verb(std::string_view v);
 } // namespace http
 } // namespace net

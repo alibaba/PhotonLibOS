@@ -286,7 +286,7 @@ size_t Message::body_size() const {
 }
 
 Verb string_to_verb(std::string_view v) {
-    for (auto i = Verb::UNKNOWN; i <= Verb::UNLINK; i = Verb((int)i + 1)) {
+    for (auto i = Verb::GET; i < Verb::UNKNOWN; i = Verb((int)i + 1)) {
         if (verbstr[i] == v) return i;
     }
     return Verb::UNKNOWN;
