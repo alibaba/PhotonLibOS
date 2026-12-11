@@ -386,21 +386,12 @@ public:
         }
         uint64_t value;
         eventfd_read(m_eventfd, &value);
-<<<<<<< HEAD
 
         // Reap events
         size_t num = 0;
         io_uring_cqe* cqe = nullptr;
         uint32_t head = 0;
         unsigned i = 0;
-=======
-        return reap_events(data, count);
-    }
-    ssize_t reap_events(void** data = 0, size_t count = 0, size_t* fired = nullptr) {
-        io_uring_cqe* cqe;
-        uint32_t head = 0, num = 0, n = 0;
-        DEFER( io_uring_cq_advance(m_ring, n) );
->>>>>>> a1ad3c4 (perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803))
         io_uring_for_each_cqe(m_ring, head, cqe) {
             ++i;
             auto ctx = (ioCtx*) io_uring_cqe_get_data(cqe);
@@ -433,7 +424,7 @@ public:
         return num;
     }
 
-    int reap_events() {
+    int reap_events(size_t* fired = nullptr) {
         uint32_t head = 0;
         unsigned i = 0;
         io_uring_cqe* cqe;
@@ -486,29 +477,9 @@ public:
             } else if (cqe->flags & IORING_CQE_F_MORE) {
                 continue;
             }
-<<<<<<< HEAD
-=======
-            // No F_MORE from here on, i.e., the final CQE of this request
-            ctx->done = true;
-            if (!ctx->is_event) {
-                if (!ctx->is_canceller && ctx->res == -ECANCELED) {
-                    // An I/O was canceled because of:
-                    // 1. IORING_OP_LINK_TIMEOUT. Leave the interrupt job to the linked timer later.
-                    // 2. IORING_OP_POLL_REMOVE. The I/O is actually a polling.
-                    // 3. IORING_OP_ASYNC_CANCEL. This OP is the superset of case 2.
-                    ctx->res = -ETIMEDOUT;
-                    if (!ctx->draining) continue;
-                } else if (ctx->is_canceller && ctx->res == -ECANCELED) {
-                    // The linked timer itself is also a canceller. The reasons it got cancelled could be:
-                    // 1. I/O finished in time
-                    // 2. I/O was cancelled by IORING_OP_ASYNC_CANCEL
-                    if (!ctx->draining) continue;
-                }
-                photon::thread_interrupt(ctx->th_id, EOK);
-                if (fired) ++*fired;
->>>>>>> a1ad3c4 (perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803))
 
             photon::thread_interrupt(ctx->th_id, EOK);
+            if (fired) ++*fired;
         }
 
         io_uring_cq_advance(m_ring, i);
@@ -526,13 +497,9 @@ public:
             return -1;
         }
 
-<<<<<<< HEAD
-        return reap_events();
-=======
         size_t fired = 0;
-        if (reap_events(nullptr, 0, &fired) < 0) return -1;
+        reap_events(&fired);
         return fired;
->>>>>>> a1ad3c4 (perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803))
     }
 
     int cancel_wait() override {
