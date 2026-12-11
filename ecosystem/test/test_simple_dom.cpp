@@ -218,6 +218,29 @@ TEST(simple_dom, json) {
     expect_eq_vals(doc["a"], {"1", "2", "3", "4"});
 }
 
+TEST(simple_dom, json_string_braces) {
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {R"({"value":"{"})", "{"},
+        {R"({"value":"}"})", "}"},
+        {R"({"value":"}}{{"})", "}}{{"},
+        {R"({"value":"{}"})", "{}"},
+        {R"({"value":"\u007b\u007d"})", "{}"},
+        {R"({"value":"\"\\{\u0000}"})", std::string("\"\\{\0}", 5)},
+        {R"(/* { */ {"value":"}"} /* } */)", "}"},
+    };
+    for (const auto& x : cases) {
+        SCOPED_TRACE(x.first);
+        auto doc = parse_copy(x.first.data(), x.first.size(), DOC_JSON);
+        ASSERT_TRUE(doc);
+        EXPECT_EQ(doc["value"].to_string_view(), estring_view(x.second));
+    }
+    const std::string json = R"({"{":"}","}":"{"})";
+    auto doc = parse_copy(json.data(), json.size(), DOC_JSON);
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc["{"], "}");
+    EXPECT_EQ(doc["}"], "{");
+}
+
 TEST(simple_dom, illegal_formats) {
     auto ck_parse_copy = [](const std::vector<string>& formats, int type) {
         for (const auto& s : formats) {
@@ -251,9 +274,13 @@ TEST(simple_dom, fix_trail) {
     static char s1[] = R"({"a":"b")";
     static char s2[] = R"({"a":"b"} 	  )";
     static char s3[] = "{\"a\":\0\"b\"}";
+    static char s4[] = R"({"a":"b"}garbage)";
+    static char s5[] = R"({"a":"b"}{"c":"d"})";
+    static char s6[] = "{\"a\":\"b\"}\0garbage";
     static std::pair<estring_view, bool> json[] = {
         {s0, false}, {s1, false}, {s2, true},
-        {{s3, sizeof(s3) - 1}, false},
+        {{s3, sizeof(s3) - 1}, false}, {s4, false}, {s5, false},
+        {{s6, sizeof(s6) - 1}, false},
     };
     for (auto x: json) {
         auto doc = parse((char*)x.first.data(), x.first.size(), DOC_JSON);
@@ -278,6 +305,11 @@ TEST(simple_dom, not_null_terminated) {
     n = estring_view(j1).find('}') + 1;
     EXPECT_FALSE(parse(j1, n, DOC_JSON));
     EXPECT_EQ(estring_view(j1 + n), "xxxxxxxx");
+
+    char j2[] = {'{', '"', 'a', '"', ':', '"', '}', '"', '}'};
+    doc = parse(j2, sizeof(j2), DOC_JSON);
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc["a"], "}");
 
     char x0[] = "<a><b k='v'>1</b><c>2</c></a><a>";
     n = estring_view(x0).find("</a>") + 4;

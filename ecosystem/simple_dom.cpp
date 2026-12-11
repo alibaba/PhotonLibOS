@@ -303,14 +303,12 @@ static char* find_trail(estring_view text, char header, char trailer) {
 }
 
 static NodeImpl* parse_json(char* text, size_t size, int flags) {
-    // without kParseStopWhenDoneFlag, rapidjson will expect the last character of
-    // the JSON string to be '\0'.
+    if (estring_view(text, size).find('\0') != estring_view::npos)
+        LOG_ERROR_RETURN(EINVAL, nullptr, "unexpected '\\0'");
     const auto kFlags = kParseNumbersAsStringsFlag |
                         kParseInsituFlag | kParseCommentsFlag |
-                        kParseTrailingCommasFlag | kParseStopWhenDoneFlag;
-    auto trail = find_trail({text, size}, '{', '}');
-    if (!trail) return nullptr;
-    JStream s(text, trail + 1);
+                        kParseTrailingCommasFlag;
+    JStream s(text, text + size);
     JHandler h(text, &s);
     using Encoding = UTF8<>;
     GenericReader<Encoding, Encoding> reader;
