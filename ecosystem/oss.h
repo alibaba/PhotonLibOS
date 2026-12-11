@@ -22,6 +22,7 @@ limitations under the License.
 #include <photon/common/ordered_span.h>
 #include <photon/common/stream.h>
 #include <photon/common/string_view.h>
+#include <photon/ecosystem/alicloud_credentials.h>
 #include <photon/net/http/headers.h>
 #include <photon/net/http/verb.h>
 #include <sys/uio.h>
@@ -201,13 +202,10 @@ struct ListObjectsCBParameters {
 
 using ListObjectsCallback = Delegate<int, const ListObjectsCBParameters&>;
 
-struct CredentialParameters {
-  std::string accessKeyId;
-  std::string accessKeySecret;
-  std::string securityToken;
-};
+// Shared with other Alibaba Cloud clients; see alicloud_credentials.h.
+using CredentialParameters = alicloud::Credentials;
 
-class Authenticator : Object {
+class Authenticator : public alicloud::CredentialProvider {
  public:
   struct SignParameters {
     std::string_view region, endpoint, bucket, object;
@@ -219,7 +217,7 @@ class Authenticator : Object {
   virtual int sign(photon::net::http::Headers& headers,
                    const SignParameters& params) = 0;
 
-  virtual const CredentialParameters* get_credentials() { return nullptr; }
+  const CredentialParameters* get_credentials() override { return nullptr; }
 
   // may be ignored for some implementations
   virtual void set_credentials(CredentialParameters&& credentials) = 0;
@@ -533,6 +531,14 @@ Authenticator* new_basic_oss_authenticator(
 // if cache_ttl_secs is 0, the original authenticator will be returned.
 Authenticator* new_cached_oss_authenticator(Authenticator* auth,
                                             uint32_t cache_ttl_secs = 60);
+
+// Signs with credentials obtained from `provider`, so temporary credentials
+// can rotate under one client. On success the returned authenticator owns
+// `provider`; set_credentials() has nothing to replace and is ignored. Avoid
+// wrapping it in a cached authenticator unless the cache lifetime is shorter
+// than the provider's credential lifetime.
+Authenticator* new_provider_oss_authenticator(
+    alicloud::CredentialProvider* provider);
 
 // one typical CustomAutheticator example
 /*class CustomAuthenticator : public Authenticator {
