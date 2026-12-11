@@ -2089,7 +2089,12 @@ insert_list:
     static void* idler(void*) {
         RunQ rq;
         auto last_idle = now;
+        // Count switch pairs (out and back for a single runnable peer).
+        // Probe after 32 switches initially and at most 2048 when quiet.
+        constexpr uint32_t initial_interval = 16, max_interval = 1024;
+        uint32_t interval = initial_interval;
         auto vcpu = rq.current->get_vcpu();
+        uint64_t last_poll_switch = vcpu->switch_count;
         while (vcpu->state != states::DONE) {
             while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
@@ -2097,10 +2102,24 @@ insert_list:
                 thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
+<<<<<<< HEAD
                 if (unlikely(sat_sub(now, last_idle) >= 1000UL)) {
                     vcpu->master_event_engine->wait_and_fire_events(0);
                     last_idle = now;
                 }
+=======
+                if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
+                    sat_sub(now, last_idle) < 1000ULL) continue;
+                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                if (n > 0)
+                    interval = initial_interval;
+                else if (n == 0)
+                    interval = min(interval + (interval + 1) / 2, max_interval);
+                else
+                    interval = max_interval;
+                last_poll_switch = vcpu->switch_count;
+                last_idle = now;
+>>>>>>> a1ad3c4 (perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803))
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -2113,6 +2132,8 @@ insert_list:
                 sat_sub(sleepq.front()->ts_wakeup, now));
             vcpu->master_event_engine->wait_and_fire_events(usec);
             last_idle = now;
+            interval = initial_interval;
+            last_poll_switch = vcpu->switch_count;
         }
         return nullptr;
     }
