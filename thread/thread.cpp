@@ -156,8 +156,21 @@ namespace photon
             assert((uint64_t)_ptr % 16 == 0);
             push(0);
             push(0);
-            push(ret2func);
-            push(th);   // rbp <== th
+            push(ret2func);   // entry point, consumed by the first switch
+            push(th);         // rbp <== th
+#if defined(__x86_64__)
+            // Reserve the slots of the callee-saved GPRs the switch saves, so
+            // the first switch's pops balance. Their values are don't-care.
+            push(0);          // rbx
+#if defined(_WIN64)
+            push(0);          // rdi
+            push(0);          // rsi
+#endif
+            push(0);          // r12
+            push(0);          // r13
+            push(0);          // r14
+            push(0);          // r15
+#endif
         }
         void** pointer_ref()
         {
@@ -764,39 +777,33 @@ namespace photon
     static_assert(offsetof(thread, arg)   == 0x40, "...");
     static_assert(offsetof(thread, start) == 0x48, "...");
 
-    // switch_context() and switch_context_defer() hide a function call inside
-    // an asm statement, so the compiler can not see what happens across it:
-    // other photon threads run in between, and they may change any register
-    // and any memory. So, besides the GPRs, the asm statements must declare
-    // as clobbered all the vector / mask / flag registers that are not
-    // preserved by the switch, as well as "memory". Otherwise the compiler
-    // may keep a value in e.g. %xmm0 across the switch, and get garbage back.
+    // On x86-64, switch_context() and switch_context_defer() call the switch
+    // functions as ordinary C functions, so the compiler sees the call and
+    // handles the red zone (SysV) and the caller-saved registers (GPR, xmm,
+    // x87 st(0)-st(7), flags) by itself, on demand. The switch saves the
+    // callee-saved GPRs and resumes through an indirect jump (%r8) instead of
+    // ret, so the return-stack buffer is not used across the stack switch.
+    // No inline asm clobber list is needed there.
     //
-    // Note that the ABI's caller-saved (volatile) registers, e.g. all xmm on
-    // x86-64 SysV, are NOT implied clobbered here, as the compiler does not
-    // treat an asm statement as a call. Nor does the C++ call of these inline
-    // functions help: once inlined, there is no call boundary at all; and
-    // even if not, -fipa-ra (enabled at -O2) lets the caller keep values in
-    // the volatile registers that the callee, as told by these very clobber
-    // lists, does not use. On the other hand, the callee-saved ones (xmm6-15
-    // on Win64, v8-v15 on aarch64) must be listed too, as the switch does not
+    // On aarch64 the switch is still an asm statement hiding a function call,
+    // so the compiler can not see what happens across it: other photon threads
+    // run in between, and they may change any register and any memory. So the
+    // asm statements must declare as clobbered all the registers that are not
+    // preserved by the switch, as well as "memory". Otherwise the compiler may
+    // keep a value in e.g. %v0 across the switch, and get garbage back.
+    //
+    // Note that the ABI's caller-saved (volatile) registers are NOT implied
+    // clobbered here, as the compiler does not treat an asm statement as a
+    // call. Nor does the C++ call of these inline functions help: once
+    // inlined, there is no call boundary at all; and even if not, -fipa-ra
+    // (enabled at -O2) lets the caller keep values in the volatile registers
+    // that the callee, as told by these very clobber lists, does not use. The
+    // callee-saved ones (v8-v15) must be listed too, as the switch does not
     // save them like a real callee would do.
     //
     // See the GCC manual, Extended Asm, "Clobbers and Scratch Registers", and
     // Optimize Options, "-fipa-ra".
-#if defined(__x86_64__)
-#ifdef __AVX512F__
-#define VECTOR_CLOBBERS_AVX512                                              \
-    "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23", \
-    "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31", \
-    "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7",
-#else
-#define VECTOR_CLOBBERS_AVX512
-#endif
-#define VECTOR_CLOBBERS VECTOR_CLOBBERS_AVX512                              \
-    "xmm0", "xmm1", "xmm2",  "xmm3",  "xmm4",  "xmm5",  "xmm6",  "xmm7",    \
-    "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
-#elif defined(__aarch64__) || defined(__arm64__)
+#if defined(__aarch64__) || defined(__arm64__)
 #ifdef __ARM_FEATURE_SVE
 #define VECTOR_CLOBBERS_SVE                                                 \
     "p0", "p1", "p2",  "p3",  "p4",  "p5",  "p6",  "p7",                    \
@@ -812,22 +819,65 @@ namespace photon
 #endif
 
 #if defined(__x86_64__)
+    extern "C" void _photon_switch_context(void** to, void** from)
+        asm("_photon_switch_context");
+    extern "C" void _photon_switch_context_defer(void* arg, void (*defer)(void*),
+                                                 void** to, void** from)
+        asm("_photon_switch_context_defer");
 #if !defined(_WIN64)
+    // _photon_switch_context switches the stack pointer between two fibers: it
+    // stores the current rsp to *from, resumes the target at its return address
+    // (via pop %r8 / jmp *%r8, an indirect jmp so the return-stack buffer, which
+    // the stack switch would desynchronize, is not used for prediction). rbp is
+    // saved/restored so a new fiber's first entry carries the thread pointer into
+    // the entry stub, and the other callee-saved GPRs are saved/restored
+    // explicitly. A saved context is laid out from low to high address as:
+    //
+    //        rsp -> [ %r15 ]
+    //               [ %r14 ]
+    //               [ %r13 ]
+    //               [ %r12 ]
+    //               [ %rbx ]
+    //               [ %rbp ]
+    //               [ return address ]  <- pushed by the caller's `call`
     asm(
 DEF_ASM_FUNC(_photon_switch_context) // (void** rdi_to, void** rsi_from)
 R"(
         push    %rbp
+        push    %rbx
+        push    %r12
+        push    %r13
+        push    %r14
+        push    %r15
+        mov     (%rdi), %rax
         mov     %rsp, (%rsi)
-        mov     (%rdi), %rsp
+        mov     %rax, %rsp
+        pop     %r15
+        pop     %r14
+        pop     %r13
+        pop     %r12
+        pop     %rbx
         pop     %rbp
-        ret
+        pop     %r8
+        jmp     *%r8
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer) // (void* rdi_arg, void (*rsi_defer)(void*), void** rdx_to, void** rcx_from)
 R"(
         push    %rbp
+        push    %rbx
+        push    %r12
+        push    %r13
+        push    %r14
+        push    %r15
+        mov     (%rdx), %rax
         mov     %rsp, (%rcx)
-        mov     (%rdx), %rsp
+        mov     %rax, %rsp
+        pop     %r15
+        pop     %r14
+        pop     %r13
+        pop     %r12
+        pop     %rbx
         pop     %rbp
         jmp     *%rsi
 )"
@@ -835,10 +885,17 @@ R"(
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* rdi_arg, void (*rsi_defer)(void*), void** rdx_to_th)
 R"(
         mov     (%rdx), %rsp
+        pop     %r15
+        pop     %r14
+        pop     %r13
+        pop     %r12
+        pop     %rbx
         pop     %rbp
         jmp     *%rsi
 )"
+    );
 
+    asm(
 DEF_ASM_FUNC(_photon_thread_stub)
 R"(
         mov     %rbp, %rbx
@@ -862,48 +919,66 @@ R"(
     inline void switch_context(thread* from, thread* to) {
         ASAN_SWITCH(to);
         prepare_switch(from, to);
-        auto _t_ = to->stack.pointer_ref();
-        register auto f asm("rsi") = from->stack.pointer_ref();
-        register auto t asm("rdi") = _t_;
-        asm volatile("call _photon_switch_context"  // (to, from)
-                     : "+r"(t), "+r"(f)
-                     :  // "0"(t), "1"(f)
-                     : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11",
-                       "r12", "r13", "r14", "r15", VECTOR_CLOBBERS, "memory");
+        _photon_switch_context(to->stack.pointer_ref(), from->stack.pointer_ref());
     }
 
     inline void switch_context_defer(thread* from, thread* to,
                                      void (*defer)(void*), void* arg) {
         ASAN_SWITCH(to);
         prepare_switch(from, to);
-        auto _t_ = to->stack.pointer_ref();
-        register auto f asm("rcx") = from->stack.pointer_ref();
-        register auto t asm("rdx") = _t_;
-        register auto a asm("rdi") = arg;
-        register auto d asm("rsi") = defer;
-        asm volatile(
-            "call _photon_switch_context_defer"  // (arg, defer, to, from)
-            : "+r"(t), "+r"(f), "+r"(a), "+r"(d)
-            :  // "0"(t), "1"(f), "2"(a), "3"(d)
-            : "rax", "rbx", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
-              "r15", VECTOR_CLOBBERS, "memory");
+        _photon_switch_context_defer(arg, defer, to->stack.pointer_ref(),
+                                     from->stack.pointer_ref());
     }
 #else // _WIN64
+    // Same switch as the SysV path: swap rsp, keep rbp for the new fiber's first
+    // entry, and resume via pop %r8 / jmp *%r8. The Win64 callee-saved set adds
+    // rdi and rsi, so the switch saves all eight.
     asm(
 DEF_ASM_FUNC(_photon_switch_context) // (void** rcx_to, void** rdx_from)
 R"(
         push    %rbp
+        push    %rbx
+        push    %rdi
+        push    %rsi
+        push    %r12
+        push    %r13
+        push    %r14
+        push    %r15
+        mov     (%rcx), %rax
         mov     %rsp, (%rdx)
-        mov     (%rcx), %rsp
+        mov     %rax, %rsp
+        pop     %r15
+        pop     %r14
+        pop     %r13
+        pop     %r12
+        pop     %rsi
+        pop     %rdi
+        pop     %rbx
         pop     %rbp
-        ret
+        pop     %r8
+        jmp     *%r8
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer) // (void* rcx_arg, void (*rdx_defer)(void*), void** r8_to, void** r9_from)
 R"(
         push    %rbp
+        push    %rbx
+        push    %rdi
+        push    %rsi
+        push    %r12
+        push    %r13
+        push    %r14
+        push    %r15
+        mov     (%r8), %rax
         mov     %rsp, (%r9)
-        mov     (%r8), %rsp
+        mov     %rax, %rsp
+        pop     %r15
+        pop     %r14
+        pop     %r13
+        pop     %r12
+        pop     %rsi
+        pop     %rdi
+        pop     %rbx
         pop     %rbp
         jmp     *%rdx
 )"
@@ -911,10 +986,19 @@ R"(
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* rcx_arg, void (*rdx_defer)(void*), void** r8_to)
 R"(
         mov     (%r8), %rsp
+        pop     %r15
+        pop     %r14
+        pop     %r13
+        pop     %r12
+        pop     %rsi
+        pop     %rdi
+        pop     %rbx
         pop     %rbp
         jmp     *%rdx
 )"
+    );
 
+    asm(
 // Reserve 32 bytes of shadow space for the calls to
 // the thread entry and _photon_thread_die.
 DEF_ASM_FUNC(_photon_thread_stub)
@@ -932,33 +1016,15 @@ R"(
     inline void switch_context(thread* from, thread* to) {
         ASAN_SWITCH(to);
         prepare_switch(from, to);
-        auto _t_ = to->stack.pointer_ref();
-        register auto f asm("rdx") = from->stack.pointer_ref();
-        register auto t asm("rcx") = _t_;
-        asm volatile("call _photon_switch_context"  // (to, from)
-                     : "+r"(t), "+r"(f)
-                     :  // "0"(t), "1"(f)
-                     : "rax", "rbx", "rsi", "rdi", "r8", "r9",
-                       "r10", "r11", "r12", "r13", "r14", "r15",
-                       VECTOR_CLOBBERS, "memory");
+        _photon_switch_context(to->stack.pointer_ref(), from->stack.pointer_ref());
     }
 
     inline void switch_context_defer(thread* from, thread* to,
                                      void (*defer)(void*), void* arg) {
         ASAN_SWITCH(to);
         prepare_switch(from, to);
-        auto _t_ = to->stack.pointer_ref();
-        register auto f asm("r9") = from->stack.pointer_ref();
-        register auto t asm("r8") = _t_;
-        register auto a asm("rcx") = arg;
-        register auto d asm("rdx") = defer;
-        asm volatile(
-            "call _photon_switch_context_defer"  // (arg, defer, to, from)
-            : "+r"(t), "+r"(f), "+r"(a), "+r"(d)
-            :  // "0"(t), "1"(f), "2"(a), "3"(d)
-            : "rax", "rbx", "rsi", "rdi", "r10",
-              "r11", "r12", "r13", "r14", "r15",
-              VECTOR_CLOBBERS, "memory");
+        _photon_switch_context_defer(arg, defer, to->stack.pointer_ref(),
+                                     from->stack.pointer_ref());
     }
 #endif // _WIN64
 
