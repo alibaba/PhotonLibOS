@@ -239,7 +239,7 @@ static int do_http_call(HTTP_STACK_OP& op, const ClientOptions& options,
 
   bool throttled = false;
   DEFER(if (trace) fill_request_trace(op, *trace, throttled));
-  
+
 __retry:
   if (trace) trace->attempts++;
   int __saved_errno = errno;
@@ -309,7 +309,7 @@ __retry:
       }
     }
     if (op.status_code == -1) {
-        LOG_ERROR("operation on [`] failed!, http connection error `", 
+        LOG_ERROR("operation on [`] failed!, http connection error `",
                   object, ERRNO(__saved_errno));
         errno = __saved_errno;
         if (errno != ETIMEDOUT) errno = EIO;
@@ -2065,19 +2065,50 @@ class BasicAuthenticator : public Authenticator {
   BasicAuthenticator(CredentialParameters&& credentials)
       : m_credentials(std::move(credentials)) {}
 
-  void set_credentials(CredentialParameters&& credentials) {
+  void set_credentials(CredentialParameters&& credentials) override {
     m_credentials = std::move(credentials);
   }
 
   int sign(photon::net::http::Headers& headers,
-           const Authenticator::SignParameters& params) {
+           const Authenticator::SignParameters& params,
+           const CredentialParameters& cred) {
     if (params.region.empty()) {
-      sign_v1(headers, params, m_credentials);
+      sign_v1(headers, params, cred);
     } else {
-      sign_v4(headers, params, m_credentials);
+      sign_v4(headers, params, cred);
     }
     return 0;
   }
+
+  int sign(photon::net::http::Headers& headers,
+           const Authenticator::SignParameters& params) override {
+    return sign(headers, params, m_credentials);
+  }
+};
+
+class ProviderAuthenticator : public BasicAuthenticator {
+ public:
+  explicit ProviderAuthenticator(alicloud::CredentialProvider* provider)
+      : BasicAuthenticator({}), m_provider(provider) {}
+
+  int sign(photon::net::http::Headers& headers,
+           const Authenticator::SignParameters& params) override {
+    auto* cred = m_provider->get_credentials();
+    if (!cred) return -1;
+    return BasicAuthenticator::sign(headers, params, *cred);
+  }
+
+  const CredentialParameters* get_credentials() override {
+    return m_provider->get_credentials();
+  }
+
+  // Credentials always come from the provider; there is nothing to replace.
+  void set_credentials(CredentialParameters&&) override {
+    LOG_ERROR_RETURN(ENOSYS, , "unable to set credentials to provider");
+  }
+
+ private:
+  std::unique_ptr<alicloud::CredentialProvider> m_provider;
 };
 
 class CachedAuthenticator : public Authenticator {
@@ -2190,6 +2221,13 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
                                             uint32_t cache_ttl_secs) {
   if (cache_ttl_secs) return new CachedAuthenticator(auth, cache_ttl_secs);
   return auth;
+}
+
+Authenticator* new_provider_oss_authenticator(
+    alicloud::CredentialProvider* provider) {
+  if (!provider)
+    LOG_ERROR_RETURN(EINVAL, nullptr, "null OSS credential provider");
+  return new ProviderAuthenticator(provider);
 }
 
 }  // namespace objstore
