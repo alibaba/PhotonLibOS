@@ -439,7 +439,7 @@ public:
         eventfd_read(m_eventfd, &value);
         return reap_events(data, count);
     }
-    ssize_t reap_events(void** data = 0, size_t count = 0) {
+    ssize_t reap_events(void** data = 0, size_t count = 0, size_t* fired = nullptr) {
         io_uring_cqe* cqe;
         uint32_t head = 0, num = 0, n = 0;
         DEFER( io_uring_cq_advance(m_ring, n) );
@@ -465,6 +465,7 @@ public:
                 assert(!ctx->is_event);
                 ctx->done = true;
                 photon::thread_interrupt(ctx->th_id, EOK);
+                if (fired) ++*fired;
                 continue;
             }
 
@@ -493,6 +494,7 @@ public:
                     if (!ctx->draining) continue;
                 }
                 photon::thread_interrupt(ctx->th_id, EOK);
+                if (fired) ++*fired;
 
             } else /* if (ctx->is_event) */ {
 
@@ -523,8 +525,9 @@ public:
             return -1;
         }
 
-        reap_events();
-        return 0;
+        size_t fired = 0;
+        if (reap_events(nullptr, 0, &fired) < 0) return -1;
+        return fired;
     }
 
     int cancel_wait() override {
