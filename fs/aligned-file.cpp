@@ -21,6 +21,16 @@ limitations under the License.
 #include <sys/stat.h>
 #if defined(__linux__)
 #include <linux/falloc.h>
+// Older kernel headers, e.g. the 3.10 uapi in Enterprise Linux 7 build
+// images, predate these flags. Their values are part of the fallocate(2)
+// ABI, so defining them here keeps the build host's header version out of
+// the picture, the same way localfs.cpp and virtual-file.cpp do.
+#ifndef FALLOC_FL_COLLAPSE_RANGE
+#define FALLOC_FL_COLLAPSE_RANGE 0x08
+#endif
+#ifndef FALLOC_FL_INSERT_RANGE
+#define FALLOC_FL_INSERT_RANGE 0x20
+#endif
 #endif
 #include <map>
 #include <memory>
