@@ -237,7 +237,7 @@ namespace fs
             Node* chdir(string_view path);
 
             // return 1 for file, 2 for dir
-            // -1 for non-existance or error
+            // -1 for non-existence or error
             int stat(string_view path);
 
             bool is_dir(string_view path)
