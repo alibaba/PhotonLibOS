@@ -1863,6 +1863,51 @@ static void* promise_worker(void* arg) {
     return 0;
 }
 
+TEST(AsymmetricSpinLock, MutualExclusionAndHandoff) {
+    constexpr uint64_t iterations = 2000000;
+    constexpr int rounds = 10;
+    uint64_t violations[2] = {}, acquisitions[2] = {};
+    for (int round = 0; round < rounds; ++round) {
+        asymmetric_spinLock lock;
+        std::atomic<bool> inside[2] = {}, ready[2] = {}, start{false};
+        auto worker = [&](int role) {
+            ready[role].store(true, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) spin_wait();
+            for (uint64_t i = 0; i < iterations; ++i) {
+                if (role == 0) {
+                    lock.foreground_lock();
+                } else if (!lock.background_try_lock()) {
+                    continue;
+                }
+                // Avoid RMWs, fences, and assertions here: they could hide
+                // the lock's missing StoreLoad ordering.
+                inside[role].store(true, std::memory_order_release);
+                if (inside[1 - role].load(std::memory_order_acquire))
+                    ++violations[role];
+                inside[role].store(false, std::memory_order_release);
+                ++acquisitions[role];
+                if (role == 0)
+                    lock.foreground_unlock();
+                else
+                    lock.background_unlock();
+            }
+        };
+        std::thread foreground(worker, 0), background(worker, 1);
+        while (!ready[0].load(std::memory_order_acquire) ||
+               !ready[1].load(std::memory_order_acquire))
+            std::this_thread::yield();
+        start.store(true, std::memory_order_release);
+        foreground.join();
+        background.join();
+    }
+    EXPECT_EQ(iterations * rounds, acquisitions[0]);
+    EXPECT_GT(acquisitions[1], 0U);
+    // A correct lock publishes the previous owner's cleared marker before
+    // the next owner enters. Seeing true violates exclusion or handoff.
+    EXPECT_EQ(0U, violations[0]) << "foreground observed background inside";
+    EXPECT_EQ(0U, violations[1]) << "background observed foreground inside";
+}
+
 static void* ws_basic(void* arg) {
     auto& stolen = *(bool*)arg;
     EXPECT_FALSE(stolen);

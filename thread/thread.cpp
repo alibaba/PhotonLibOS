@@ -20,6 +20,7 @@ limitations under the License.
 #include <photon/common/intrusive_list.h>
 #undef protected
 
+#include <atomic>
 #include <memory.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -506,7 +507,7 @@ namespace photon
                          background_locked {false};
 
         void wait_while(std::atomic_bool& x) {
-            while (unlikely(x.load(std::memory_order_acquire))) {
+            while (unlikely(x.load(std::memory_order_seq_cst))) {
                 do { spin_wait(); }
                 while(likely(x.load(std::memory_order_relaxed)));
             }
@@ -515,7 +516,7 @@ namespace photon
     public:
         void foreground_lock() {
             // lock
-            foreground_locked.store(true, std::memory_order_release);
+            foreground_locked.store(true, std::memory_order_seq_cst);
 
             // wait if (unlikely) background locked
             wait_while(background_locked);
@@ -526,11 +527,11 @@ namespace photon
                 wait_while(foreground_locked);
 
                 // try lock
-                if (background_locked.exchange(true, std::memory_order_acquire))
+                if (background_locked.exchange(true, std::memory_order_seq_cst))
                     return false;   // avoid wait while holding the lock
 
                 // check to make sure it is still unlocked
-                if (likely(!foreground_locked.load(std::memory_order_acquire)))
+                if (likely(!foreground_locked.load(std::memory_order_seq_cst)))
                     return true;
 
                 // otherwise release lock, wait, and repeat again
