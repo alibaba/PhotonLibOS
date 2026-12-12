@@ -86,6 +86,139 @@ TEST(client_tls, basic) {
     EXPECT_EQ("test", op->resp.headers["Test_Handle"]);
 }
 
+TEST(client_tls, response_readv_keeps_timeout_per_tls_receive) {
+    constexpr uint64_t timeout = 600'000;
+    constexpr uint64_t fragment_gap = 400'000;
+    photon::semaphore start_body;
+    auto handler = [&](net::http::Request&, net::http::Response& resp, std::string_view) {
+        if (resp.set_result(200) < 0 || resp.headers.content_length(4) < 0 ||
+            resp.write("a", 1) != 1 || start_body.wait(1, 3'000'000) < 0)
+            return -1;
+        photon::thread_usleep(fragment_gap);
+        if (resp.write("b", 1) != 1)
+            return -1;
+        photon::thread_usleep(fragment_gap);
+        return resp.write("cd", 2) == 2 ? 0 : -1;
+    };
+
+    auto ctx = net::new_tls_context(cert_str, key_str, passphrase_str);
+    DEFER(delete ctx);
+    ASSERT_NE(nullptr, ctx);
+    auto server = net::http::new_http_server();
+    DEFER(delete server);
+    server->add_handler(handler);
+    auto tcpserver = net::new_tls_server(ctx, net::new_tcp_socket_server(), true);
+    DEFER(delete tcpserver);
+    ASSERT_NE(nullptr, tcpserver);
+    tcpserver->set_handler(server->get_connection_handler());
+    ASSERT_EQ(0, tcpserver->bind_v4localhost());
+    ASSERT_EQ(0, tcpserver->listen());
+    ASSERT_EQ(0, tcpserver->start_loop());
+
+    auto client = net::http::new_http_client(nullptr, ctx);
+    DEFER(delete client);
+    ASSERT_NE(nullptr, client);
+    client->timeout(timeout);
+    auto url = estring().appends("https://127.0.0.1:", tcpserver->getsockname().port, "/test");
+    net::http::Client::OperationOnStack<> op(client, net::http::Verb::GET, url);
+    op.retry = 0;
+    const auto call_result = op.call();
+    start_body.signal(1);
+    ASSERT_EQ(0, call_result);
+    ASSERT_EQ(200, op.resp.status_code());
+
+    // The first iovec takes two receive waits to fill, each shorter than timeout.
+    char first[3], second;
+    const iovec iov[] = {{first, sizeof(first)}, {&second, sizeof(second)}};
+    ASSERT_EQ(4, op.resp.readv(iov, 2));
+    EXPECT_EQ("abc", std::string_view(first, sizeof(first)));
+    EXPECT_EQ('d', second);
+    EXPECT_EQ(0, op.resp.readv(iov, 2));
+}
+
+TEST(client_tls, response_readv_drops_connection_at_eof) {
+    constexpr uint64_t timeout = 5'000'000;
+    photon::semaphore send_body, close_notify_sent, release_connection, connection_released;
+    bool first_request_started = false;
+    auto handler = [&](net::ISocketStream* stream) {
+        struct ReadableRequest : net::http::Request {
+            using Request::Request;
+            using Request::receive_header;
+        };
+        char header_buf[8192];
+        ReadableRequest req(header_buf, sizeof(header_buf));
+        req.reset(stream);
+        if (req.receive_header(timeout) != 0) return -1;
+        if (req.target() == "/next") {
+            const std::string_view response =
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            return stream->write(response.data(), response.size()) == (ssize_t)response.size() ? 0 : -1;
+        }
+
+        first_request_started = true;
+        DEFER(connection_released.signal(1));
+        const std::string_view header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        if (stream->write(header.data(), header.size()) != (ssize_t)header.size() ||
+            send_body.wait(1, timeout) < 0 || stream->write("abc", 3) != 3 ||
+            stream->shutdown(ShutdownHow::Write) < 0)
+            return -1;
+        // Keep TCP open after TLS EOF so the pool cannot detect it by polling the socket.
+        close_notify_sent.signal(1);
+        return release_connection.wait(1);
+    };
+
+    auto ctx = net::new_tls_context(cert_str, key_str, passphrase_str);
+    DEFER(delete ctx);
+    ASSERT_NE(nullptr, ctx);
+    auto server = net::new_tls_server(ctx, net::new_tcp_socket_server(), true);
+    DEFER(delete server);
+    ASSERT_NE(nullptr, server);
+    server->set_handler(handler);
+    server->timeout(timeout);
+    ASSERT_EQ(0, server->bind_v4localhost());
+    ASSERT_EQ(0, server->listen());
+    ASSERT_EQ(0, server->start_loop());
+    auto url = estring().appends("https://127.0.0.1:", server->getsockname().port);
+
+    for (int iovcnt : {1, 2}) {
+        SCOPED_TRACE(iovcnt);
+        first_request_started = false;
+        DEFER({
+            release_connection.signal(1);
+            if (first_request_started) connection_released.wait(1);
+        });
+        auto client = net::http::new_http_client(nullptr, ctx);
+        DEFER(delete client);
+        ASSERT_NE(nullptr, client);
+        client->timeout(timeout);
+        net::http::Client::OperationOnStack<> first(
+            client, net::http::Verb::GET, estring().appends(url, "/first"));
+        first.retry = 0;
+        const auto result = first.call();
+        send_body.signal(1);
+        ASSERT_EQ(0, result);
+        ASSERT_EQ(200, first.resp.status_code());
+
+        char buf[8] = {};
+        const size_t first_size = iovcnt == 1 ? sizeof(buf) : 2;
+        const iovec iov[] = {{buf, first_size}, {buf + first_size, sizeof(buf) - first_size}};
+        ASSERT_EQ(3, first.resp.readv(iov, iovcnt));
+        ASSERT_EQ(0, close_notify_sent.wait(1, timeout));
+        EXPECT_EQ("abc", std::string_view(buf, 3));
+        first.resp.reset(nullptr);
+
+        net::http::Client::OperationOnStack<> next(
+            client, net::http::Verb::GET, estring().appends(url, "/next"));
+        next.retry = 0;
+        const auto next_result = next.call();
+        EXPECT_EQ(0, next_result);
+        if (next_result != 0) continue;
+        ASSERT_EQ(200, next.resp.status_code());
+        ASSERT_EQ(2, next.resp.read(buf, 2));
+        EXPECT_EQ("ok", std::string_view(buf, 2));
+    }
+}
+
 // Server Name Indication (SNI) for SSL
 #if OPENSSL_VERSION_NUMBER >= 0x10100000LL
 TEST(http_client, DISABLED_SNI) {

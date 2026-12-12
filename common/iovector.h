@@ -103,6 +103,9 @@ struct iovector_view
 //    size_t size() const;
     size_t sum() const;
 
+    // Compact the nonempty iovecs in their original order.
+    void remove_empty();
+
     // try to extract some bytes from back, to shrink size to `size`
     // return shrinked size, which may be equal to oringinal size
     size_t shrink_to(size_t size);

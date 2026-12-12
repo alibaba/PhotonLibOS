@@ -22,7 +22,10 @@ limitations under the License.
 #include <photon/net/socket.h>
 #include <photon/common/estring.h>
 #include <photon/common/stream.h>
+#include <algorithm>
+#include <limits>
 #include <tuple>
+#include <unistd.h>
 #include <utility>
 
 namespace photon {
@@ -67,6 +70,7 @@ public:
     ~BodyReadStream() {
     }
     virtual int close() override {
+        if (m_read_error) return -1;
         if (m_close_delim) return 0;
         auto stream_remain = m_body_remain - m_partial_body_remain;
         if (stream_remain > SKIP_LIMIT) return -1;
@@ -75,6 +79,10 @@ public:
     }
 
     virtual ssize_t read(void *buf, size_t count) override {
+        if (m_read_error) {
+            errno = m_read_error;
+            return -1;
+        }
         ssize_t ret = 0;
         if (!m_close_delim && count > m_body_remain) count = m_body_remain;
         auto read_from_remain = std::min(count, m_partial_body_remain);
@@ -98,24 +106,82 @@ public:
     }
 
     virtual ssize_t readv(const struct iovec *iov, int iovcnt) override {
-        ssize_t ret = 0;
-        SmartCloneIOV<32> ciovec(iov, iovcnt);
-        iovector_view iovec(ciovec.ptr, iovcnt);
-        while (!iovec.empty()) {
-            auto tmp = read(iovec.front().iov_base, iovec.front().iov_len);
-            if (tmp < 0) return tmp;
-            if (tmp == 0) break;
-            iovec.extract_front(tmp);
-            ret += tmp;
+        if (iovcnt == 0) return 0;
+        if (iovcnt == 1) {
+            auto dest = *iov;
+            return readv_mutable(&dest, 1);
         }
-        return ret;
+
+        SmartCloneIOV<32> ciovec(iov, iovcnt);
+        return readv_mutable(ciovec.ptr, iovcnt);
+    }
+
+    virtual ssize_t readv_mutable(struct iovec *iov, int iovcnt) override {
+        iovector_view dest(iov, iovcnt);
+        dest.remove_empty();
+        if (dest.empty()) return 0;
+        if (m_read_error) {
+            errno = m_read_error;
+            return -1;
+        }
+        dest.shrink_to(std::numeric_limits<ssize_t>::max());
+
+        ssize_t received = 0;
+        while (m_partial_body_remain > 0 && m_body_remain > 0 && !dest.empty()) {
+            auto copied = read(dest.front().iov_base,
+                               std::min(dest.front().iov_len, m_partial_body_remain));
+            dest.extract_front(copied);
+            received += copied;
+        }
+        auto remaining = m_body_remain;
+        auto ret = read_payload_iov(dest, remaining);
+        if (!m_close_delim) m_body_remain = remaining;
+        return ret < 0 ? ret : received + ret;
     }
 
 protected:
+    ssize_t read_payload_iov(iovector_view &dest, size_t &remaining) {
+        static const int max_read_iov = [] {
+            const auto saved_errno = errno;
+            const auto limit = ::sysconf(_SC_IOV_MAX);
+            errno = saved_errno;
+            if (limit > 0)
+                return static_cast<int>(std::min<long>(limit, std::numeric_limits<int>::max()));
+            return 16;  // POSIX minimum IOV_MAX.
+        }();
+        // Bound each receive to the current body or chunk. Restore the last
+        // iovec before advancing dest so its unused tail can be reused.
+        auto payload = dest;
+        auto excess = payload.shrink_less_than(remaining);
+        ssize_t received = 0;
+        while (remaining > 0 && !dest.empty()) {
+            auto iovcnt = std::min<int>(payload.end() - dest.begin(), max_read_iov);
+            payload.back().iov_len -= excess;
+            // A stream's readv may hide an error after filling an earlier iovec.
+            auto ret = iovcnt == 1 ? m_stream->read(dest.front().iov_base, dest.front().iov_len)
+                                   : m_stream->recv(dest.iov, iovcnt);
+            payload.back().iov_len += excess;
+            if (ret < 0) {
+                // A failed read can consume bytes without reporting them.
+                m_read_error = errno ? errno : EIO;
+                if (errno == 0)
+                    LOG_ERROR_RETURN(m_read_error, -1, "HTTP body read failed without errno");
+                return -1;
+            }
+            // Keep reading after a short read so the connection pool sees EOF.
+            if (ret == 0) break;
+            dest.extract_front(ret);
+            remaining -= ret;
+            received += ret;
+        }
+        return received;
+    }
+
     net::ISocketStream *m_stream;
     char* m_partial_body_buf;
     size_t m_partial_body_remain, m_body_remain;
     bool m_close_delim = false;
+    int m_read_error = 0;
 };
 
 class ChunkedBodyReadStream : public BodyReadStream {
@@ -125,6 +191,42 @@ public:
         m_line_size = body.size();
         m_get_line_buf = (char*)body.data();
     }
+
+    virtual ssize_t readv_mutable(struct iovec *iov, int iovcnt) override {
+        iovector_view dest(iov, iovcnt);
+        dest.remove_empty();
+        if (dest.empty()) return 0;
+        if (m_read_error) {
+            errno = m_read_error;
+            return -1;
+        }
+        dest.shrink_to(std::numeric_limits<ssize_t>::max());
+        if (dest.iovcnt == 1) return read(dest.front().iov_base, dest.front().iov_len);
+
+        ssize_t received = 0;
+        while (!dest.empty() && !m_finish) {
+            while (!dest.empty() && m_cursor < m_line_size && !m_finish) {
+                auto buf = dest.front().iov_base;
+                auto count = dest.front().iov_len;
+                auto copied = read_from_line_buf(buf, count);
+                if (copied == 0) break;
+                dest.extract_front(copied);
+                received += copied;
+            }
+            if (m_finish) break;
+            if (m_chunked_remain > 0) {
+                auto ret = read_payload_iov(dest, m_chunked_remain);
+                if (ret < 0) return ret;
+                received += ret;
+                if (m_chunked_remain > 0) break;
+            }
+            // Consume the next size or the terminator even when dest is full.
+            auto ret = get_new_chunk();
+            if (ret < 0) return ret;
+        }
+        return received;
+    }
+
     int close() override {
         if (!m_finish) return -1;
         return 0;
@@ -218,6 +320,10 @@ public:
         return 0;
     }
     virtual ssize_t read(void *buf, size_t count) override {
+        if (m_read_error) {
+            errno = m_read_error;
+            return -1;
+        }
         ssize_t ret = 0;
         while (count > 0 && !m_finish) {
             ret += read_from_line_buf(buf, count);

@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#include <algorithm>
 #include <sstream>
 #define protected public
 #include "iovector.h"
@@ -26,6 +27,14 @@ size_t iovector_view::sum() const
     for (int i = 0; i < iovcnt; ++i)
         s += iov[i].iov_len;
     return s;
+}
+
+void iovector_view::remove_empty()
+{
+    if (empty()) return;
+    auto last = std::remove_if(begin(), end(),
+                               [](const iovec& v) { return v.iov_len == 0; });
+    iovcnt = last - iov;
 }
 
 size_t iovector_view::shrink_to(size_t size)
