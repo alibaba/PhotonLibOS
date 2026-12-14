@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "socket.h"
 #include <netinet/tcp.h>
+#include <algorithm>
 #include <vector>
 #include <unordered_set>
 #include <photon/common/alog.h>
@@ -87,8 +88,10 @@ public:
         FORWARD_SOCK_ACT(less_equal, recv(buf, count, flags), count);
     }
     ssize_t recv(const struct iovec* iov, int iovcnt, int flags = 0) override {
-        FORWARD_SOCK_ACT(less_equal, recv(iov, iovcnt, flags),
-                         iovector_view((struct iovec*)iov, iovcnt).sum());
+        // TLS reads only the first iovec, so summing the remaining lengths on each recv is quadratic.
+        auto has_data = std::any_of(iov, iov + iovcnt,
+            [](const iovec& v) { return v.iov_len != 0; });
+        FORWARD_SOCK_ACT(less_equal, recv(iov, iovcnt, flags), has_data);
     }
     ssize_t send(const void* buf, size_t count, int flags = 0) override {
         FORWARD_SOCK_ACT(less, send(buf, count, flags), count);
