@@ -118,6 +118,17 @@ TEST(TestChecksum, crc32c_sw) {
     do_test_crc("crc32c_sw", crc32c_sw);
 }
 
+TEST(TestChecksum, crc32c_auto) {
+#if defined(__x86_64__)
+    const bool has_hw = __builtin_cpu_supports("sse4.2") &&
+                        __builtin_cpu_supports("pclmul");
+    ASSERT_EQ(has_hw, is_crc32c_hw_available());
+#endif
+    // The smallest three-way CRC32C block uses three 64-byte chunks.
+    alignas(8) uint8_t buf[3 * 64] = {1};
+    EXPECT_EQ(crc32c_sw(buf, sizeof(buf), 0), crc32c(buf, sizeof(buf)));
+}
+
 TEST(TestChecksum, crc32c_hw_small) {
     do_test_crc_small(crc32c_sw, crc32c_hw_portable, 0, 4000);
 }

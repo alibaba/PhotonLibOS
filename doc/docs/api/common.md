@@ -217,7 +217,7 @@ All checksums live under `<photon/common/checksum/...>`.
 
 | Header | Description |
 |--------|-------------|
-| `crc32c.h` | CRC32C with hardware-acceleration auto-detection (SSE4.2 / ARM CRC). Supports series, combine, trim. |
+| `crc32c.h` | CRC32C with hardware-acceleration auto-detection (SSE4.2 and PCLMULQDQ on x86-64, CRC on ARM). Supports series, combine, trim. |
 | `crc64ecma.h` | CRC64-ECMA with hardware/software auto-selection. |
 | `xxhash.h` | xxHash 32-bit (software). |
 | `digest.h` | OpenSSL EVP-based digest: `sha1`, `sha256`, `sha512`, `md5`, `HMAC_*`. |
