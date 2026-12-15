@@ -131,11 +131,13 @@ public:
         if (ret < 0) return ret;
 
         _n = 0;
-        nev += ret;
         for (int i = 0; i < ret; ++i) {
             if (_events[i].filter == EVFILT_USER) continue;
             auto th = (thread*)_events[i].udata;
-            if (th) thread_interrupt(th, EOK);
+            if (th) {
+                thread_interrupt(th, EOK);
+                ++nev;
+            }
         }
         if (ret == (int)LEN(_events)) {  // there may be more events
             tm.tv_sec = tm.tv_nsec = 0;
