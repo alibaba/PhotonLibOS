@@ -141,7 +141,9 @@ static void crc_init() {
     auto sw32 = std::make_tuple(crc32c_sw, crc32c_series_sw, crc32c_combine_sw, crc32c_combine_series_sw, crc32c_trim_sw); (void)sw32;
 #if defined(__x86_64__)
     __builtin_cpu_init();
-    tie32       = __builtin_cpu_supports("sse4.2") ? hw32 : sw32;
+    // The three-way CRC32C loop uses PCLMULQDQ to combine partial CRCs.
+    tie32 = (__builtin_cpu_supports("sse4.2") &&
+             __builtin_cpu_supports("pclmul")) ? hw32 : sw32;
     auto avx512 = __builtin_cpu_supports("avx512f")  &&
                   __builtin_cpu_supports("avx512dq") &&
                   __builtin_cpu_supports("avx512vl") &&
