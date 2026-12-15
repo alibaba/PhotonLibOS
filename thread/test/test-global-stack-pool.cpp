@@ -19,6 +19,7 @@ limitations under the License.
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@ limitations under the License.
 #include <photon/thread/thread.h>
 #include <photon/thread/thread11.h>
 #include <photon/thread/workerpool.h>
+#include "../asan.h"
 
 using namespace photon;
 
@@ -278,6 +280,44 @@ TEST(GlobalStackPool, CrossVcpuBounded) {
     EXPECT_LT(s.mapped_bytes, baseline + 64 * M);
 }
 
+TEST(GlobalStackPool, ReuseUnpoisonsAndWipesStaleShadow) {
+    const size_t sz = 128 * K;
+    GlobalStackPoolOptions opt;
+    opt.wipe_bytes = 4 * K;
+    setup_pool(opt);
+
+    void* p1 = global_pooled_stack_alloc(nullptr, sz);
+    ASSERT_NE(p1, nullptr);
+    char* top_region = (char*)p1 + sz - 512;
+    char* mid_region = (char*)p1 + sz / 2;
+    char* low_region = (char*)p1 + PGSZ + 256;
+    ASAN_POISON_STACK(top_region, 128);
+    ASAN_POISON_STACK(low_region, 128);
+#ifdef __SANITIZE_ADDRESS__
+    EXPECT_NE(__asan_address_is_poisoned(top_region), 0);
+    EXPECT_EQ(__asan_address_is_poisoned(mid_region), 0);
+    EXPECT_NE(__asan_address_is_poisoned(low_region), 0);
+#endif
+    // Must unpoison before wipe_bytes memset and poison the whole stack
+    // while idle.
+    global_pooled_stack_dealloc(nullptr, p1, sz);
+#ifdef __SANITIZE_ADDRESS__
+    EXPECT_NE(__asan_address_is_poisoned(top_region), 0);
+    EXPECT_NE(__asan_address_is_poisoned(mid_region), 0);
+    EXPECT_NE(__asan_address_is_poisoned(low_region), 0);
+#endif
+    void* p2 = global_pooled_stack_alloc(nullptr, sz);
+    ASSERT_EQ(p1, p2);
+#ifdef __SANITIZE_ADDRESS__
+    EXPECT_EQ(__asan_region_is_poisoned(p2, sz), nullptr);
+#endif
+    memset(top_region, 0x3c, 128);
+    memset(mid_region, 0x3c, 128);
+    memset(low_region, 0x3c, 128);
+    global_pooled_stack_dealloc(nullptr, p2, sz);
+    global_pooled_stack_trim(0);
+}
+
 // A user-defined allocator: any object with these methods can be installed.
 struct CountingAllocator {
     uint64_t n_alloc = 0, n_dealloc = 0, n_trim = 0;
@@ -350,6 +390,70 @@ TEST(StackAllocatorFacade, LegacyDelegateInterfaceStillWorks) {
     // An allocator with no dealloc must be rejected rather than installed.
     StackAllocator broken;
     EXPECT_EQ(set_photon_thread_stack_allocator(broken), -1);
+}
+
+struct SingleSlotPoolAllocator {
+    void* cached = nullptr;
+    size_t cached_size = 0;
+    uint64_t reuses = 0;
+    ~SingleSlotPoolAllocator() {
+        if (cached)
+            default_photon_thread_stack_dealloc(nullptr, cached, cached_size);
+    }
+    void* alloc(size_t size) {
+        if (cached && cached_size == size) {
+            void* p = cached;
+            cached = nullptr;
+            reuses++;
+            return p;
+        }
+        return default_photon_thread_stack_alloc(nullptr, size);
+    }
+    void dealloc(void* ptr, size_t size) {
+        if (!cached) {
+            cached = ptr;
+            cached_size = size;
+            return;
+        }
+        default_photon_thread_stack_dealloc(nullptr, ptr, size);
+    }
+    size_t trim(size_t) { return 0; }
+    StackPoolStats stats() { return {}; }
+};
+
+TEST(StackAllocatorFacade, CustomPoolDisposeUnpoisonsStack) {
+    SingleSlotPoolAllocator pool;
+    ASSERT_EQ(init(INIT_EVENT_DEFAULT, INIT_IO_NONE), 0);
+    auto saved = get_photon_thread_stack_allocator();
+    DEFER({
+        set_photon_thread_stack_allocator(saved);
+        fini();
+    });
+    ASSERT_EQ(set_photon_thread_stack_allocator(pool), 0);
+
+    const size_t sz = 128 * K;
+    for (int i = 0; i < 16; i++) {
+        auto th = thread_create11(sz, [i] {
+            void* p = stackful_malloc(256);
+            memset(p, i & 0xff, 256);
+            stackful_free(p);
+            // Poison on the real coroutine stack (below die()'s frame, outside
+            // __asan_handle_no_return's range) to verify thread::dispose()
+            // unpoisons the full stack region even for custom pools.
+            ASAN_POISON_STACK(p, 256);
+            if (i & 1) thread_exit(nullptr);
+        });
+        ASSERT_NE(th, nullptr);
+        thread_enable_join(th);
+        thread_join((join_handle*)th);
+#ifdef __SANITIZE_ADDRESS__
+        if (pool.cached) {
+            EXPECT_EQ(__asan_region_is_poisoned(pool.cached, pool.cached_size),
+                      nullptr);
+        }
+#endif
+    }
+    EXPECT_GT(pool.reuses, 0u);
 }
 
 int main(int argc, char** argv) {
