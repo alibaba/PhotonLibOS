@@ -305,7 +305,7 @@ CredentialProvider* new_default_credential_provider() {
     if (id && *id) chain->add(new EnvProvider());
 
     auto disabled = getenv("ALIBABA_CLOUD_ECS_METADATA_DISABLED");
-    if (!disabled || strcasecmp(disabled, "true") != 0)
+    if (!disabled || estring_view(disabled).icmp("true") != 0)
         chain->add(new EcsRamRoleProvider({}));
 
     auto uri = getenv("ALIBABA_CLOUD_CREDENTIALS_URI");

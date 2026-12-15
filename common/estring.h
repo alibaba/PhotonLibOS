@@ -463,6 +463,12 @@ public:
     estring() = default;
     estring(const std::string& v) : std::string(v) {}
     estring(std::string_view sv) : std::string(sv) { }
+    using std::string::operator=;
+    estring& operator=(std::string_view sv)
+    {
+        assign(sv.data(), sv.size());
+        return *this;
+    }
 
     estring_view view() const
     {
@@ -536,6 +542,12 @@ public:
         return cat(make_cat_list(xs...));
     }
 
+    template<typename Escaper>
+    struct escape
+    {
+        std::string_view text;
+    };
+
 protected:
     template<typename...Ts>
     class CatList : public std::tuple<Ts...>
@@ -597,6 +609,8 @@ protected:
                                                                           { return x; }
     template<typename...Ts>
     static const CatList<Ts...>& cat_item_filter(const CatList<Ts...>& x) { return x; }
+    template<typename Escaper>
+    static escape<Escaper>       cat_item_filter(escape<Escaper> x)       { return x; }
     static std::string_view      cat_item_filter(std::string_view x)      { return x; }
     static uint64_t              cat_item_filter(uint64_t x)              { return x; }
 
@@ -650,6 +664,8 @@ protected:
         using Visitor::operator();
         void operator()(const std::string_view& x) { upper_bound += x.size(); }
         void operator()(uint64_t x)                { upper_bound += 24; }
+        template<typename Escaper>
+        void operator()(const escape<Escaper>& x)  { upper_bound += Escaper::escaped_size(x.text); }
     };
     struct Appender : public Visitor<Appender>
     {
@@ -658,6 +674,8 @@ protected:
         using Visitor::operator();
         void operator()(const std::string_view& x) { _this->append(x); }
         void operator()(uint64_t x)                { _this->append(x); }
+        template<typename Escaper>
+        void operator()(const escape<Escaper>& x)  { Escaper::append(*_this, x.text); }
     };
 };
 

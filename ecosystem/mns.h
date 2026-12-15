@@ -57,6 +57,45 @@ struct Message {
     uint32_t dequeue_count = 0;
 };
 
+struct TopicAttributes {
+    uint32_t maximum_message_size = 64 * 1024;  // bytes, [1024, 65536]
+    bool logging_enabled = false;
+};
+
+// Retry policy applied when a subscription's endpoint cannot be reached.
+enum class NotifyStrategy {
+    BACKOFF_RETRY,
+    EXPONENTIAL_DECAY_RETRY,
+};
+
+enum class NotifyContentFormat {
+    XML,
+    JSON,
+    SIMPLIFIED,
+};
+
+struct SubscriptionAttributes {
+    // Delivery target, e.g. an http(s) URL or an existing queue name.
+    std::string endpoint;
+    // Only messages carrying this tag are delivered; empty matches all.
+    // At most 16 characters when non-empty.
+    std::string filter_tag;
+    NotifyStrategy notify_strategy = NotifyStrategy::BACKOFF_RETRY;
+    NotifyContentFormat notify_content_format = NotifyContentFormat::XML;
+};
+
+// Filtering and paging for list_* calls.
+struct ListOptions {
+    std::string_view prefix;  // only names starting with this prefix; empty lists all
+    std::string_view marker;  // resume after a previous result's next_marker
+    uint32_t max_count = 0;   // entries per page; 0 uses the server default
+};
+
+struct ListResult {
+    std::vector<std::string> names;  // resource names (last segment of the URLs)
+    std::string next_marker;         // empty when there are no more pages
+};
+
 class Client : public Object {
 public:
     // `queue` is the queue name, not a URL. Every operation accepts a
@@ -71,6 +110,12 @@ public:
     virtual int get_queue_attributes(std::string_view queue,
                                      QueueAttributes& attrs,
                                      Timeout timeout = {}) = 0;
+    // Replaces the queue's attributes with `attrs`.
+    virtual int set_queue_attributes(std::string_view queue,
+                                     const QueueAttributes& attrs,
+                                     Timeout timeout = {}) = 0;
+    virtual int list_queues(const ListOptions& options, ListResult& result,
+                            Timeout timeout = {}) = 0;
 
     // `body` is the message text; it is sent literally, so callers that need
     // binary payloads should encode them (e.g. Base64) themselves.
@@ -140,6 +185,45 @@ public:
         std::string_view queue,
         const std::vector<std::string_view>& receipt_handles,
         Timeout timeout = {}) = 0;
+
+    // `topic` and `subscription` are names, not URLs; topic calls take the
+    // same per-call `timeout` as queue calls.
+    virtual int create_topic(std::string_view topic,
+                             const TopicAttributes& attrs = {},
+                             Timeout timeout = {}) = 0;
+    virtual int delete_topic(std::string_view topic,
+                             Timeout timeout = {}) = 0;
+    virtual int get_topic_attributes(std::string_view topic,
+                                     TopicAttributes& attrs,
+                                     Timeout timeout = {}) = 0;
+    // Replaces the topic's attributes with `attrs`.
+    virtual int set_topic_attributes(std::string_view topic,
+                                     const TopicAttributes& attrs,
+                                     Timeout timeout = {}) = 0;
+    virtual int list_topics(const ListOptions& options, ListResult& result,
+                            Timeout timeout = {}) = 0;
+
+    // Subscriptions push messages published to a topic to `attrs.endpoint`;
+    // `attrs.filter_tag` narrows delivery to messages carrying that tag.
+    virtual int subscribe(std::string_view topic,
+                          std::string_view subscription,
+                          const SubscriptionAttributes& attrs,
+                          Timeout timeout = {}) = 0;
+    virtual int unsubscribe(std::string_view topic,
+                            std::string_view subscription,
+                            Timeout timeout = {}) = 0;
+    virtual int get_subscription_attributes(
+        std::string_view topic, std::string_view subscription,
+        SubscriptionAttributes& attrs, Timeout timeout = {}) = 0;
+    // Only the retry strategy can be changed; endpoint, filter tag and content
+    // format are fixed when the subscription is created.
+    virtual int set_subscription_attributes(
+        std::string_view topic, std::string_view subscription,
+        NotifyStrategy notify_strategy, Timeout timeout = {}) = 0;
+    virtual int list_subscriptions_by_topic(std::string_view topic,
+                                            const ListOptions& options,
+                                            ListResult& result,
+                                            Timeout timeout = {}) = 0;
 
     // Publishes to a topic; `body` is sent literally like send_message().
     virtual int publish_message(std::string_view topic, std::string_view body,

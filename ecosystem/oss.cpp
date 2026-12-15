@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 #include "oss.h"
+#include "xml_escape.h"
 
 #include <netinet/in.h>
 #include <strings.h>
@@ -900,32 +901,6 @@ int OssClient::do_delete_object(OssUrl& oss_url) {
   return sign_and_call(op, Verb::DELETE, oss_url);
 }
 
-static std::string xml_escape(std::string_view object) {
-  static const std::unordered_map<char, std::string> xml_escape_map = {
-      {'&', "&amp;"},
-      {'<', "&lt;"},
-      {'>', "&gt;"},
-      {'"', "&quot;"},
-      {'\'', "&apos;"},
-      // refer to go sdk to handle belowing charactors in deleting multiple
-      // objects
-      {'\t', "&#x9;"},
-      {'\n', "&#xA;"},
-      {'\r', "&#xD;"},
-  };
-
-  std::string escaped_object;
-  escaped_object.reserve(object.size() * 2);
-  for (auto c : object) {
-    auto it = xml_escape_map.find(c);
-    if (it != xml_escape_map.end())
-      escaped_object += it->second;
-    else
-      escaped_object += c;
-  }
-  return escaped_object;
-}
-
 int OssClient::do_delete_objects(estring_view bucket, estring_view prefix,
                                  const std::vector<std::string_view>& objects,
                                  size_t start, size_t to_delete_size) {
@@ -933,8 +908,8 @@ int OssClient::do_delete_objects(estring_view bucket, estring_view prefix,
   std::string_view req_tail = "</Delete>";
   estring req_list;
   for (size_t i = start; i < start + to_delete_size; ++i) {
-    req_list.appends("<Object><Key>", xml_escape(prefix),
-                     xml_escape(objects[i]), "</Key></Object>");
+    req_list.appends("<Object><Key>", xml_escaped{prefix},
+                     xml_escaped{objects[i]}, "</Key></Object>");
   }
 
   int retry_times = m_oss_options.retry_times;
@@ -1236,7 +1211,7 @@ class ByterangesStream {
 
     for (auto line : block.split_lines()) {
       // "Content-range: bytes <start>-<end>/<object size>"
-      if (line.size() < 14 || strncasecmp(line.data(), "content-range:", 14))
+      if (!line.istarts_with("content-range:"))
         continue;
       auto v = line.substr(14).trim();
       auto space = v.find(' '), dash = v.find('-'), slash = v.find('/');
@@ -1582,7 +1557,7 @@ int OssClient::batch_get_objects(std::vector<GetObjectParameters>& params,
   for (size_t i = 0; i < params.size(); i++) {
     iovector_view view((struct iovec*)params[i].iov, params[i].iovcnt);
     auto cnt = view.sum();
-    req_list.appends("<Object><ObjectName>", xml_escape(params[i].object),
+    req_list.appends("<Object><ObjectName>", xml_escaped{params[i].object},
                      "</ObjectName><Range>bytes=", params[i].offset, "-",
                      params[i].offset + cnt - 1, "</Range><RefId>", i + 1,
                      "</RefId></Object>");

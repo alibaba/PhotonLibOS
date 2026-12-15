@@ -233,11 +233,7 @@ using map_string_key = ordered_map_string_key<T, Pred, Alloc>;
 class Less_CaseInsensitive {
 public:
     bool operator()(std::string_view a, std::string_view b) const {
-        auto len = std::min(a.size(), b.size());
-        auto cmp = strncasecmp(a.begin(), b.begin(), len);
-        if (cmp < 0) return true;
-        if (cmp > 0) return false;
-        return a.size() < b.size();
+        return estring_view(a).icmp(b) < 0;
     }
 };
 
