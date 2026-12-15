@@ -82,7 +82,7 @@ static int http_get(net::http::Client* client, std::string_view url,
     if (len < 0 || len > kMaxResponseSize)
         LOG_ERROR_RETURN(EIO, -1, "invalid credentials response length `", len);
     body.resize(len);
-    if (len > 0 && op.resp.read(body.data(), len) != (ssize_t)len)
+    if (len > 0 && op.resp.read(&body[0], len) != (ssize_t)len)
         LOG_ERROR_RETURN(EIO, -1, "failed to read credentials response");
     return 0;
 }
@@ -143,7 +143,7 @@ protected:
     // service and credentials URI providers, and schedules the next refresh.
     // Parsing may modify `body` in place, but the caller discards it after.
     int update_from_reply(std::string& body, std::string_view source) {
-        auto doc = SimpleDOM::parse(body.data(), body.size(), SimpleDOM::DOC_JSON);
+        auto doc = SimpleDOM::parse(&body[0], body.size(), SimpleDOM::DOC_JSON);
         if (!doc)
             LOG_ERROR_RETURN(EIO, -1, "failed to parse ` credentials", source);
         auto code = doc["Code"].to_string_view();
