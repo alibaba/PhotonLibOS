@@ -716,10 +716,10 @@ private:
         http_date(date, sizeof(date));
         op.req.headers.insert("Date", date);
 
-        if (extra_headers) {
-            auto less = [](const auto& a, const auto& b) { return a.first < b.first; };
-            assert(is_sorted(extra_headers->begin(), extra_headers->end(), less));
-            assert(extra_headers->empty() || extra_headers->back().first < "x-mns-version");
+        if (extra_headers && !extra_headers->empty()) {
+            assert(is_sorted(extra_headers->begin(), extra_headers->end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; }));
+            assert(extra_headers->back().first < "x-mns-version");
             for (auto& h : *extra_headers)
                 op.req.headers.insert(h.first, h.second);
         }
@@ -781,7 +781,7 @@ private:
     net::http::Client* m_http = nullptr;
 };
 
-static bool normalize_endpoint(string_view endpoint, string& ep) {
+static bool normalize_endpoint(string_view endpoint, estring& ep) {
     while (!endpoint.empty() && endpoint.back() == '/')
         endpoint.remove_suffix(1);
     if (endpoint.empty()) {
@@ -801,7 +801,7 @@ Client* new_mns_client(string_view endpoint,
                        CredentialProvider* provider) {
     if (!provider)
         LOG_ERROR_RETURN(EINVAL, nullptr, "null MNS credential provider");
-    string ep;
+    estring ep;
     if (!normalize_endpoint(endpoint, ep))
         LOG_ERROR_RETURN(EINVAL, nullptr, "empty MNS endpoint");
     return new MnsClientImpl(std::move(ep), provider);
@@ -811,7 +811,7 @@ Client* new_mns_client(string_view endpoint,
                        string_view access_key_id,
                        string_view access_key_secret,
                        string_view security_token) {
-    string ep;
+    estring ep;
     if (!normalize_endpoint(endpoint, ep))
         LOG_ERROR_RETURN(EINVAL, nullptr, "empty MNS endpoint");
     auto provider = new_static_credential_provider(

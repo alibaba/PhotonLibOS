@@ -462,11 +462,22 @@ public:
 
     estring() = default;
     estring(const std::string& v) : std::string(v) {}
-    estring(std::string_view sv) : std::string(sv) { }
+    estring(std::string_view sv, size_type pos = 0, size_type count = npos)
+    {
+        auto sub = sv.substr(pos, count);
+        std::string::assign(sub.data(), sub.size());
+    }
     using std::string::operator=;
+    using std::string::assign;
     estring& operator=(std::string_view sv)
     {
-        assign(sv.data(), sv.size());
+        std::string::assign(sv.data(), sv.size());
+        return *this;
+    }
+    estring& assign(std::string_view sv, size_type pos = 0, size_type count = npos)
+    {
+        auto sub = sv.substr(pos, count);
+        std::string::assign(sub.data(), sub.size());
         return *this;
     }
 
@@ -517,7 +528,8 @@ public:
     }
 
     // using std::string::operator+=;
-    template<typename T>
+    template<typename T, typename = typename std::enable_if<!std::is_base_of<
+        std::string_view, typename std::decay<T>::type>::value>::type>
     estring& operator+=(T&& t) {
         return (estring&)std::string::operator+=(std::forward<T>(t));
     }
@@ -526,14 +538,60 @@ public:
         return append(rhs);
     }
     // using std::string::append;
-    template <typename... Args>
-    estring& append(Args&&... t) {
-        return (estring&)std::string::append(std::forward<Args>(t)...);
+    template <typename T, typename... Args,
+              typename = typename std::enable_if<!std::is_base_of<
+                  std::string_view, typename std::decay<T>::type>::value>::type>
+    estring& append(T&& t, Args&&... args) {
+        return (estring&)std::string::append(std::forward<T>(t),
+                                             std::forward<Args>(args)...);
     }
     estring& append(uint64_t x);
-    estring& append(const std::string_view& sv)
+    estring& append(std::string_view sv, size_type pos = 0, size_type count = npos)
     {
-        return append(sv.data(), sv.size());
+        auto sub = sv.substr(pos, count);
+        std::string::append(sub.data(), sub.size());
+        return *this;
+    }
+
+    using std::string::insert;
+    estring& insert(size_type pos, std::string_view sv)
+    {
+        std::string::insert(pos, sv.data(), sv.size());
+        return *this;
+    }
+    estring& insert(size_type pos, std::string_view sv, size_type pos2,
+                    size_type count = npos)
+    {
+        auto sub = sv.substr(pos2, count);
+        return insert(pos, sub);
+    }
+
+    using std::string::replace;
+    estring& replace(size_type pos, size_type count, std::string_view sv)
+    {
+        std::string::replace(pos, count, sv.data(), sv.size());
+        return *this;
+    }
+    estring& replace(size_type pos, size_type count, std::string_view sv,
+                     size_type pos2, size_type count2 = npos)
+    {
+        auto sub = sv.substr(pos2, count2);
+        return replace(pos, count, sub);
+    }
+
+    using std::string::compare;
+    int compare(std::string_view sv) const
+    {
+        return view().compare(sv);
+    }
+    int compare(size_type pos, size_type count, std::string_view sv) const
+    {
+        return view().substr(pos, count).compare(sv);
+    }
+    int compare(size_type pos, size_type count, std::string_view sv,
+                size_type pos2, size_type count2 = npos) const
+    {
+        return view().substr(pos, count).compare(sv.substr(pos2, count2));
     }
 
     template<typename...Ts>
