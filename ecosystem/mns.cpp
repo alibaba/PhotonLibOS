@@ -716,10 +716,10 @@ private:
         http_date(date, sizeof(date));
         op.req.headers.insert("Date", date);
 
-        if (extra_headers) {
-            auto less = [](const auto& a, const auto& b) { return a.first < b.first; };
-            assert(is_sorted(extra_headers->begin(), extra_headers->end(), less));
-            assert(extra_headers->empty() || extra_headers->back().first < "x-mns-version");
+        if (extra_headers && !extra_headers->empty()) {
+            assert(is_sorted(extra_headers->begin(), extra_headers->end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; }));
+            assert(extra_headers->back().first < "x-mns-version");
             for (auto& h : *extra_headers)
                 op.req.headers.insert(h.first, h.second);
         }
