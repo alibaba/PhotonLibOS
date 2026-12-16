@@ -2023,7 +2023,6 @@ class BasicAuthenticator : public Authenticator {
   char m_gmt_date[GMT_DATE_LIMIT];
   char m_gmt_date_iso8601[GMT_DATE_LIMIT];
   time_t m_last_tim = 0;
-  CredentialParameters m_credentials;
   void append_query_params(estring& s, const StringKV& params,
                            bool need_question_mark = true) {
     if (!params.empty()) {
@@ -2146,7 +2145,7 @@ class BasicAuthenticator : public Authenticator {
     auto signature = hex(HMAC_SHA256(
         HMAC_SHA256(
             HMAC_SHA256(
-                HMAC_SHA256(HMAC_SHA256(estring("aliyun_v4").appends(sk),
+                HMAC_SHA256(HMAC_SHA256(estring().appends("aliyun_v4", sk),
                                         estring_view(m_gmt_date_iso8601, 8)),
                             params.region),
                 "oss"),
@@ -2196,15 +2195,8 @@ class BasicAuthenticator : public Authenticator {
   }
 
  public:
-  BasicAuthenticator(CredentialParameters&& credentials)
-      : m_credentials(std::move(credentials)) {}
-
-  void set_credentials(CredentialParameters&& credentials) override {
-    m_credentials = std::move(credentials);
-  }
-
-  int sign(photon::net::http::Headers& headers,
-           const Authenticator::SignParameters& params,
+  int do_sign(photon::net::http::Headers& headers,
+           const SignParameters& params,
            const CredentialParameters& cred) {
     if (params.region.empty()) {
       sign_v1(headers, params, cred);
@@ -2213,23 +2205,33 @@ class BasicAuthenticator : public Authenticator {
     }
     return 0;
   }
+};
+
+class TrueBasicAuthenticator : public BasicAuthenticator {
+  CredentialParameters m_credentials;
+public:
+  TrueBasicAuthenticator(CredentialParameters&& credentials)
+      : m_credentials(std::move(credentials)) {}
+
+  void set_credentials(CredentialParameters&& credentials) override {
+    m_credentials = std::move(credentials);
+  }
 
   int sign(photon::net::http::Headers& headers,
-           const Authenticator::SignParameters& params) override {
-    return sign(headers, params, m_credentials);
+           const SignParameters& params) override {
+    return do_sign(headers, params, m_credentials);
   }
 };
 
+
 class ProviderAuthenticator : public BasicAuthenticator {
  public:
-  explicit ProviderAuthenticator(CredentialProvider* provider)
-      : BasicAuthenticator({}), m_provider(provider) {}
+  explicit ProviderAuthenticator(CredentialProvider* provider) : m_provider(provider) {}
 
-  int sign(photon::net::http::Headers& headers,
-           const Authenticator::SignParameters& params) override {
+  int sign(photon::net::http::Headers& headers, const SignParameters& params) override {
     auto* cred = m_provider->get_credentials();
     if (!cred) return -1;
-    return BasicAuthenticator::sign(headers, params, *cred);
+    return do_sign(headers, params, *cred);
   }
 
   const CredentialParameters* get_credentials() override {
@@ -2348,7 +2350,7 @@ Client* new_oss_client(const ClientOptions& opt, uint32_t cache_ttl_secs,
 }
 
 Authenticator* new_basic_oss_authenticator(CredentialParameters&& credentials) {
-  return new BasicAuthenticator(std::move(credentials));
+  return new TrueBasicAuthenticator(std::move(credentials));
 }
 
 Authenticator* new_cached_oss_authenticator(Authenticator* auth,
