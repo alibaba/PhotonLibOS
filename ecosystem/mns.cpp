@@ -60,10 +60,9 @@ constexpr size_t kMaxBatchSize = 16;
 
 struct Response {
     int status_code = -1;
-    string body;
     string request_id;
+    string body;
 };
-
 
 class MnsClientImpl : public Client {
 public:
@@ -103,8 +102,8 @@ public:
 
     int get_queue_attributes(string_view queue, QueueAttributes& attrs,
                              Timeout timeout) override {
-        auto uri = estring().appends("/queues/", queue);
         string body;
+        auto uri = estring().appends("/queues/", queue);
         int r = call(Verb::GET, uri, "GetQueueAttributes", {}, timeout, &body);
         if (r < 0) return r;
         auto doc = SimpleDOM::parse(&body[0], body.size(), SimpleDOM::DOC_XML);
@@ -345,11 +344,11 @@ public:
         if (receipt_handles.empty() || receipt_handles.size() > kMaxBatchSize)
             LOG_ERROR_RETURN(EINVAL, -1, "invalid batch size `", receipt_handles.size());
 
+        Response resp;
         auto xml = batch_xml_build("<ReceiptHandles xmlns=\"",
             "<ReceiptHandle>", receipt_handles, "</ReceiptHandle>",
             "</ReceiptHandles>");
         auto uri = estring().appends("/queues/", queue, "/messages");
-        Response resp;
         if (perform(Verb::DELETE, uri, "BatchDeleteMessage", xml, timeout, resp) < 0)
             return -1;
         if (resp.status_code >= 200 && resp.status_code < 300)
@@ -393,8 +392,8 @@ public:
 
     int get_topic_attributes(string_view topic, TopicAttributes& attrs,
                              Timeout timeout) override {
-        auto uri = estring().appends("/topics/", topic);
         string body;
+        auto uri = estring().appends("/topics/", topic);
         int r = call(Verb::GET, uri, "GetTopicAttributes", {}, timeout, &body);
         if (r < 0) return r;
         auto doc = SimpleDOM::parse(&body[0], body.size(), SimpleDOM::DOC_XML);
@@ -451,8 +450,8 @@ public:
                                     string_view subscription,
                                     SubscriptionAttributes& attrs,
                                     Timeout timeout) override {
-        auto uri = estring().appends("/topics/", topic, "/subscriptions/", subscription);
         string body;
+        auto uri = estring().appends("/topics/", topic, "/subscriptions/", subscription);
         int r = call(Verb::GET, uri, "GetSubscriptionAttributes", {}, timeout, &body);
         if (r < 0) return r;
         auto doc = SimpleDOM::parse(&body[0], body.size(), SimpleDOM::DOC_XML);
