@@ -788,7 +788,7 @@ static bool normalize_endpoint(string_view endpoint, string& ep) {
         errno = EINVAL;
         return false;
     }
-    ep = endpoint;
+    ep.assign(endpoint.data(), endpoint.size());
     estring_view ev(ep);
     if (!ev.istarts_with("http://") && !ev.istarts_with("https://"))
         ep = estring().appends("https://", ep);
