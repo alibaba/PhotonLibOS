@@ -15,7 +15,6 @@ limitations under the License.
 */
 
 #include "oss.h"
-#include "xml_escape.h"
 
 #include <netinet/in.h>
 #include <strings.h>

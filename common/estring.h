@@ -763,6 +763,15 @@ inline estring toupper_fast(std::string_view in) {
 // compare 2 strings ignoring cases
 int stricmp_fast(std::string_view a, std::string_view b);
 
+// XML escaping rules for estring::escape. Carriage returns and tabs stay as
+// character references, since XML parsers would otherwise normalize them away.
+struct xml_escaper {
+    static size_t escaped_size(std::string_view text);
+    static void append(estring& out, std::string_view text);
+};
+
+using xml_escaped = estring::escape<xml_escaper>;
+
 } // namespace photon
 
 inline int estring_view::icmp(std::string_view x) const {

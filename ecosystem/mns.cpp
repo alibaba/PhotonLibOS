@@ -15,7 +15,6 @@ limitations under the License.
 */
 
 #include "mns.h"
-#include "xml_escape.h"
 
 #include <assert.h>
 #include <errno.h>
