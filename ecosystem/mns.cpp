@@ -32,7 +32,7 @@ limitations under the License.
 #include <photon/common/alog.h>
 #include <photon/common/checksum/digest.h>
 #include <photon/common/estring.h>
-#include <photon/ecosystem/alicloud_credentials.h>
+#include <photon/ecosystem/aliyun_credentials.h>
 #include <photon/ecosystem/simple_dom.h>
 #include <photon/net/http/client.h>
 #include <photon/net/utils.h>
@@ -40,9 +40,7 @@ limitations under the License.
 using namespace std;
 
 namespace photon {
-namespace mns {
-
-using alicloud::CredentialProvider;
+namespace aliyun {
 
 #define make_ccl estring::make_conditional_cat_list
 
@@ -818,11 +816,11 @@ Client* new_mns_client(string_view endpoint,
     string ep;
     if (!normalize_endpoint(endpoint, ep))
         LOG_ERROR_RETURN(EINVAL, nullptr, "empty MNS endpoint");
-    auto provider = alicloud::new_static_credential_provider(
+    auto provider = new_static_credential_provider(
         access_key_id, access_key_secret, security_token);
     if (!provider) return nullptr;
     return new MnsClientImpl(std::move(ep), provider);
 }
 
-}  // namespace mns
+}  // namespace aliyun
 }  // namespace photon

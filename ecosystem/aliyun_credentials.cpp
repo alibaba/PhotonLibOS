@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include "alicloud_credentials.h"
+#include "aliyun_credentials.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -37,7 +37,7 @@ limitations under the License.
 #include <photon/thread/thread.h>
 
 namespace photon {
-namespace alicloud {
+namespace aliyun {
 
 namespace {
 
@@ -89,12 +89,12 @@ static int http_get(net::http::Client* client, std::string_view url,
 
 class StaticProvider : public CredentialProvider {
 public:
-    explicit StaticProvider(Credentials creds) : m_creds(std::move(creds)) {}
+    explicit StaticProvider(CredentialParameters creds) : m_creds(std::move(creds)) {}
 
-    const Credentials* get_credentials() override { return &m_creds; }
+    const CredentialParameters* get_credentials() override { return &m_creds; }
 
 private:
-    Credentials m_creds;
+    CredentialParameters m_creds;
 };
 
 // The environment is read once, when the provider is created.
@@ -109,7 +109,7 @@ public:
         if (token) m_creds.securityToken = token;
     }
 
-    const Credentials* get_credentials() override {
+    const CredentialParameters* get_credentials() override {
         if (m_creds.accessKeyId.empty() || m_creds.accessKeySecret.empty())
             LOG_ERROR_RETURN(ENOENT, nullptr, "ALIBABA_CLOUD_ACCESS_KEY_ID and "
                              "ALIBABA_CLOUD_ACCESS_KEY_SECRET must be set");
@@ -117,7 +117,7 @@ public:
     }
 
 private:
-    Credentials m_creds;
+    CredentialParameters m_creds;
 };
 
 // Base for providers that fetch temporary credentials and refresh them shortly
@@ -129,7 +129,7 @@ public:
     RefreshableProvider() : m_http(net::http::new_http_client()) {}
     ~RefreshableProvider() override { delete m_http; }
 
-    const Credentials* get_credentials() override {
+    const CredentialParameters* get_credentials() override {
         SCOPED_LOCK(m_mutex);
         if (!m_ready || photon::now >= m_refresh_at)
             if (refresh() < 0) return nullptr;
@@ -181,7 +181,7 @@ protected:
 
     net::http::Client* m_http = nullptr;
     photon::mutex m_mutex;
-    Credentials m_creds[2];
+    CredentialParameters m_creds[2];
     uint64_t m_refresh_at = 0;
     uint8_t m_current = 0;
     bool m_ready = false;
@@ -241,7 +241,7 @@ public:
 
     bool empty() const { return m_providers.empty(); }
 
-    const Credentials* get_credentials() override {
+    const CredentialParameters* get_credentials() override {
         auto count = m_providers.size();
         auto last = m_last.load(std::memory_order_relaxed);
         for (size_t i = 0; i < count; i++) {
@@ -319,5 +319,5 @@ CredentialProvider* new_default_credential_provider() {
     return chain;
 }
 
-}  // namespace alicloud
+}  // namespace aliyun
 }  // namespace photon

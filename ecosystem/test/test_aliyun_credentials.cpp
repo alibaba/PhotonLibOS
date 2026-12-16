@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include "../alicloud_credentials.h"
+#include "../aliyun_credentials.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -29,7 +29,7 @@ limitations under the License.
 #include "../../test/gtest.h"
 
 using namespace photon;
-using namespace photon::alicloud;
+using namespace photon::aliyun;
 using namespace photon::net;
 using namespace photon::net::http;
 

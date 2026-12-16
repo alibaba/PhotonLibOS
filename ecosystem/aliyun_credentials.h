@@ -21,10 +21,10 @@ limitations under the License.
 #include <string>
 
 namespace photon {
-namespace alicloud {
+namespace aliyun {
 
 // A long-term AK/SK pair, or an STS pair plus a security token.
-struct Credentials {
+struct CredentialParameters {
     std::string accessKeyId;
     std::string accessKeySecret;
     std::string securityToken;  // empty for long-term credentials
@@ -38,7 +38,7 @@ public:
     // credentials are provider-owned and stay valid until the provider
     // refreshes them; callers must copy what they need immediately and must
     // not keep the pointer across calls.
-    virtual const Credentials* get_credentials() = 0;
+    virtual const CredentialParameters* get_credentials() = 0;
 };
 
 // Explicit credentials, long-term or STS. Returns nullptr/EINVAL if either the
@@ -69,5 +69,5 @@ CredentialProvider* new_uri_credential_provider(std::string_view uri = {});
 // first on the next call. Returns nullptr/ENOENT if none is configured.
 CredentialProvider* new_default_credential_provider();
 
-}  // namespace alicloud
+}  // namespace aliyun
 }  // namespace photon

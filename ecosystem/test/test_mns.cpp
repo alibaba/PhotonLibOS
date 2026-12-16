@@ -33,7 +33,7 @@ limitations under the License.
 #include "../../test/gtest.h"
 
 using namespace photon;
-using namespace photon::mns;
+using namespace photon::aliyun;
 using namespace photon::net;
 using photon::net::http::HTTPHandler;
 using photon::net::http::HTTPServer;

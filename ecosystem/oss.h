@@ -22,7 +22,7 @@ limitations under the License.
 #include <photon/common/ordered_span.h>
 #include <photon/common/stream.h>
 #include <photon/common/string_view.h>
-#include <photon/ecosystem/alicloud_credentials.h>
+#include <photon/ecosystem/aliyun_credentials.h>
 #include <photon/net/http/headers.h>
 #include <photon/net/http/verb.h>
 #include <sys/uio.h>
@@ -32,7 +32,7 @@ limitations under the License.
 #include <vector>
 
 namespace photon {
-namespace objstore {
+namespace aliyun {
 
 using StringKV = ordered_string_kv;
 
@@ -202,10 +202,7 @@ struct ListObjectsCBParameters {
 
 using ListObjectsCallback = Delegate<int, const ListObjectsCBParameters&>;
 
-// Shared with other Alibaba Cloud clients; see alicloud_credentials.h.
-using CredentialParameters = alicloud::Credentials;
-
-class Authenticator : public alicloud::CredentialProvider {
+class Authenticator : public CredentialProvider {
  public:
   struct SignParameters {
     std::string_view region, endpoint, bucket, object;
@@ -538,7 +535,7 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
 // wrapping it in a cached authenticator unless the cache lifetime is shorter
 // than the provider's credential lifetime.
 Authenticator* new_provider_oss_authenticator(
-    alicloud::CredentialProvider* provider);
+    CredentialProvider* provider);
 
 // one typical CustomAutheticator example
 /*class CustomAuthenticator : public Authenticator {
@@ -563,5 +560,7 @@ Authenticator* new_provider_oss_authenticator(
     auth_->set_credentials(std::move(credentials));
   }
 };*/
-}  // namespace objstore
+}  // namespace aliyun
+
+namespace objstore = aliyun;
 }  // namespace photon

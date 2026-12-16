@@ -38,7 +38,7 @@ limitations under the License.
 #include <unordered_map>
 
 namespace photon {
-namespace objstore {
+namespace aliyun {
 
 // unused constants will trigger compile error in photon,
 // unless they are defined in a header file
@@ -2222,7 +2222,7 @@ class BasicAuthenticator : public Authenticator {
 
 class ProviderAuthenticator : public BasicAuthenticator {
  public:
-  explicit ProviderAuthenticator(alicloud::CredentialProvider* provider)
+  explicit ProviderAuthenticator(CredentialProvider* provider)
       : BasicAuthenticator({}), m_provider(provider) {}
 
   int sign(photon::net::http::Headers& headers,
@@ -2242,7 +2242,7 @@ class ProviderAuthenticator : public BasicAuthenticator {
   }
 
  private:
-  std::unique_ptr<alicloud::CredentialProvider> m_provider;
+  std::unique_ptr<CredentialProvider> m_provider;
 };
 
 class CachedAuthenticator : public Authenticator {
@@ -2358,11 +2358,11 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
 }
 
 Authenticator* new_provider_oss_authenticator(
-    alicloud::CredentialProvider* provider) {
+    CredentialProvider* provider) {
   if (!provider)
     LOG_ERROR_RETURN(EINVAL, nullptr, "null OSS credential provider");
   return new ProviderAuthenticator(provider);
 }
 
-}  // namespace objstore
+}  // namespace aliyun
 }  // namespace photon

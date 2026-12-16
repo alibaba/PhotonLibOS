@@ -25,11 +25,8 @@ limitations under the License.
 
 namespace photon {
 
-namespace alicloud {
+namespace aliyun {
 class CredentialProvider;
-}
-
-namespace mns {
 
 // Durations carry their unit in the field name: `_s` for seconds, as the MNS
 // API defines them, and `_ms` for milliseconds.
@@ -231,11 +228,11 @@ public:
                                 Timeout timeout = {}) = 0;
 };
 
-// Credential providers live in <photon/ecosystem/alicloud_credentials.h> and
+// Credential providers live in <photon/ecosystem/aliyun_credentials.h> and
 // are shared with other Alibaba Cloud clients. On success the returned client
 // owns `provider`.
 Client* new_mns_client(std::string_view endpoint,
-                       alicloud::CredentialProvider* provider);
+                       CredentialProvider* provider);
 
 // `endpoint` is the MNS access point, e.g.
 // "https://<account-id>.mns.cn-hangzhou.aliyuncs.com".
@@ -244,5 +241,5 @@ Client* new_mns_client(std::string_view endpoint,
                        std::string_view access_key_secret,
                        std::string_view security_token = {});
 
-}  // namespace mns
+}  // namespace aliyun
 }  // namespace photon
