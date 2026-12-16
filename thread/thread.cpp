@@ -1924,12 +1924,6 @@ R"(
         while (vcpu->state != states::DONE) {
             while (resume_threads() > 0 || !AtomicRunQ(rq).single()) {
                 thread_yield();
-<<<<<<< HEAD
-                if (unlikely(sat_sub(now, last_idle) >= 1000UL)) {
-                    last_idle = now;
-                    vcpu->master_event_engine->wait_and_fire_events(0);
-                }
-=======
                 if (vcpu->state == states::DONE)
                     break;
                 if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
@@ -1943,7 +1937,6 @@ R"(
                     interval = max_interval;
                 last_poll_switch = vcpu->switch_count;
                 last_idle = now;
->>>>>>> 461bb21 ([Backport][0.10 to 0.9] | perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803) (#1806))
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -1954,13 +1947,10 @@ R"(
             auto& sleepq = vcpu->sleepq;
             if (!sleepq.empty()) usec = min(usec,
                 sat_sub(sleepq.front()->ts_wakeup, now));
-            last_idle = now;
-<<<<<<< HEAD
             vcpu->master_event_engine->wait_and_fire_events(usec);
-=======
+            last_idle = now;
             interval = initial_interval;
             last_poll_switch = vcpu->switch_count;
->>>>>>> 461bb21 ([Backport][0.10 to 0.9] | perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803) (#1806))
         }
         return nullptr;
     }
