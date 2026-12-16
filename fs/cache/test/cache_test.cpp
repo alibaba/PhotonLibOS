@@ -17,7 +17,7 @@ limitations under the License.
 
 #include "../../../test/gtest.h"
 
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -1530,7 +1530,7 @@ TEST(CachePool, DISABLED_test_mem_usage) {
   EXPECT_EQ(fileNum - activeNum, T::inactive_size(pool) + T::idle_size(pool));
 
   photon::thread_sleep(10);
-#ifdef __linux__
+#if defined(__linux__) && defined(__GLIBC__)
   malloc_trim(0);
 #endif
   photon::thread_sleep(10);

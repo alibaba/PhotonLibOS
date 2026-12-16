@@ -28,7 +28,13 @@ limitations under the License.
 #include <photon/common/iovector.h>
 #include "cache_pool.h"
 
-
+// Alpine 3.14's musl 1.2.2 lacks these; they are stable kernel ABI.
+#ifndef SEEK_DATA
+#define SEEK_DATA 3
+#endif
+#ifndef SEEK_HOLE
+#define SEEK_HOLE 4
+#endif
 
 namespace photon {
 namespace fs {

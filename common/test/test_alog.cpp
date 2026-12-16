@@ -402,7 +402,9 @@ TEST(ALog, ALog)
     puts(_log_buf);
 
     LOG_DEBUG("Negative: ", -1, foobarasdf(), ERRNO(24));
-    EXPECT_EQ(log_output_test.log_start(), string("Negative: -1(0x12345678)errno=24(Too many open files)"));
+    // strerror text differs between glibc and musl; compare the runtime one.
+    EXPECT_EQ(log_output_test.log_start(),
+              string("Negative: -1(0x12345678)errno=24(").append(strerror(24)).append(")"));
     puts(_log_buf);
 
     LOG_DEBUG("My name is `, and my nickname is `.", "Huiba Li", "Lu7", " This is a test of standard formatting.");

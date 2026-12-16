@@ -16,7 +16,9 @@ limitations under the License.
 
 #ifndef _WIN32
 #include <sys/utsname.h>
+#ifdef PHOTON_HAVE_BACKTRACE
 #include <execinfo.h>
+#endif
 #endif
 #include "utility.h"
 #include "estring.h"
@@ -67,7 +69,7 @@ int kernel_version_compare(std::string_view dst, int& result) {
 }
 
 void print_stacktrace() {
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(PHOTON_HAVE_BACKTRACE)
     int size = 16;
     void * array[16];
     int stack_num = backtrace(array, size);
