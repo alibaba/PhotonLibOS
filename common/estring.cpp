@@ -260,7 +260,7 @@ void xml_escaper::append(estring& out, std::string_view text) {
         auto e = entity(text[i]);
         if (likely(e.empty())) continue;
         if (i > start) out.append(text.data() + start, i - start);
-        out.append(e.data(), e.size());
+        out.append(e);
         start = i + 1;
     }
     if (likely(start < text.size()))
