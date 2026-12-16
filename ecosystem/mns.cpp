@@ -781,14 +781,14 @@ private:
     net::http::Client* m_http = nullptr;
 };
 
-static bool normalize_endpoint(string_view endpoint, string& ep) {
+static bool normalize_endpoint(string_view endpoint, estring& ep) {
     while (!endpoint.empty() && endpoint.back() == '/')
         endpoint.remove_suffix(1);
     if (endpoint.empty()) {
         errno = EINVAL;
         return false;
     }
-    ep.assign(endpoint.data(), endpoint.size());
+    ep = endpoint;
     estring_view ev(ep);
     if (!ev.istarts_with("http://") && !ev.istarts_with("https://"))
         ep = estring().appends("https://", ep);
@@ -801,7 +801,7 @@ Client* new_mns_client(string_view endpoint,
                        CredentialProvider* provider) {
     if (!provider)
         LOG_ERROR_RETURN(EINVAL, nullptr, "null MNS credential provider");
-    string ep;
+    estring ep;
     if (!normalize_endpoint(endpoint, ep))
         LOG_ERROR_RETURN(EINVAL, nullptr, "empty MNS endpoint");
     return new MnsClientImpl(std::move(ep), provider);
@@ -811,7 +811,7 @@ Client* new_mns_client(string_view endpoint,
                        string_view access_key_id,
                        string_view access_key_secret,
                        string_view security_token) {
-    string ep;
+    estring ep;
     if (!normalize_endpoint(endpoint, ep))
         LOG_ERROR_RETURN(EINVAL, nullptr, "empty MNS endpoint");
     auto provider = new_static_credential_provider(
