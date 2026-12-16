@@ -231,4 +231,40 @@ int stricmp_fast(std::string_view a, std::string_view b) {
     return spaceship(a.size() - b.size());
 }
 
+static std::string_view entity(char c) {
+    switch (c) {
+        case '&':  return "&amp;";
+        case '<':  return "&lt;";
+        case '>':  return "&gt;";
+        case '\'': return "&apos;";
+        case '"':  return "&quot;";
+        case '\t': return "&#x9;";
+        case '\n': return "&#xA;";
+        case '\r': return "&#xD;";
+        default:   return {};
+    }
+}
+
+size_t xml_escaper::escaped_size(std::string_view text) {
+    size_t size = text.size();
+    for (char c : text) {
+        auto e = entity(c);
+        if (!e.empty()) size += e.size() - 1;
+    }
+    return size;
+}
+
+void xml_escaper::append(estring& out, std::string_view text) {
+    size_t start = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        auto e = entity(text[i]);
+        if (likely(e.empty())) continue;
+        if (i > start) out.append(text.data() + start, i - start);
+        out.append(e);
+        start = i + 1;
+    }
+    if (likely(start < text.size()))
+        out.append(text.data() + start, text.size() - start);
+}
+
 }

@@ -37,7 +37,7 @@ limitations under the License.
 #include <unordered_map>
 
 namespace photon {
-namespace objstore {
+namespace aliyun {
 
 // unused constants will trigger compile error in photon,
 // unless they are defined in a header file
@@ -241,7 +241,7 @@ static int do_http_call(HTTP_STACK_OP& op, const ClientOptions& options,
 
   bool throttled = false;
   DEFER(if (trace) fill_request_trace(op, *trace, throttled));
-  
+
 __retry:
   if (trace) trace->attempts++;
   int __saved_errno = errno;
@@ -311,7 +311,7 @@ __retry:
       }
     }
     if (op.status_code == -1) {
-        LOG_ERROR("operation on [`] failed!, http connection error `", 
+        LOG_ERROR("operation on [`] failed!, http connection error `",
                   object, ERRNO(__saved_errno));
         errno = __saved_errno;
         if (errno != ETIMEDOUT) errno = EIO;
@@ -900,32 +900,6 @@ int OssClient::do_delete_object(OssUrl& oss_url) {
   return sign_and_call(op, Verb::DELETE, oss_url);
 }
 
-static std::string xml_escape(std::string_view object) {
-  static const std::unordered_map<char, std::string> xml_escape_map = {
-      {'&', "&amp;"},
-      {'<', "&lt;"},
-      {'>', "&gt;"},
-      {'"', "&quot;"},
-      {'\'', "&apos;"},
-      // refer to go sdk to handle belowing charactors in deleting multiple
-      // objects
-      {'\t', "&#x9;"},
-      {'\n', "&#xA;"},
-      {'\r', "&#xD;"},
-  };
-
-  std::string escaped_object;
-  escaped_object.reserve(object.size() * 2);
-  for (auto c : object) {
-    auto it = xml_escape_map.find(c);
-    if (it != xml_escape_map.end())
-      escaped_object += it->second;
-    else
-      escaped_object += c;
-  }
-  return escaped_object;
-}
-
 int OssClient::do_delete_objects(estring_view bucket, estring_view prefix,
                                  const std::vector<std::string_view>& objects,
                                  size_t start, size_t to_delete_size) {
@@ -933,8 +907,8 @@ int OssClient::do_delete_objects(estring_view bucket, estring_view prefix,
   std::string_view req_tail = "</Delete>";
   estring req_list;
   for (size_t i = start; i < start + to_delete_size; ++i) {
-    req_list.appends("<Object><Key>", xml_escape(prefix),
-                     xml_escape(objects[i]), "</Key></Object>");
+    req_list.appends("<Object><Key>", xml_escaped{prefix},
+                     xml_escaped{objects[i]}, "</Key></Object>");
   }
 
   int retry_times = m_oss_options.retry_times;
@@ -1236,7 +1210,7 @@ class ByterangesStream {
 
     for (auto line : block.split_lines()) {
       // "Content-range: bytes <start>-<end>/<object size>"
-      if (line.size() < 14 || strncasecmp(line.data(), "content-range:", 14))
+      if (!line.istarts_with("content-range:"))
         continue;
       auto v = line.substr(14).trim();
       auto space = v.find(' '), dash = v.find('-'), slash = v.find('/');
@@ -1582,7 +1556,7 @@ int OssClient::batch_get_objects(std::vector<GetObjectParameters>& params,
   for (size_t i = 0; i < params.size(); i++) {
     iovector_view view((struct iovec*)params[i].iov, params[i].iovcnt);
     auto cnt = view.sum();
-    req_list.appends("<Object><ObjectName>", xml_escape(params[i].object),
+    req_list.appends("<Object><ObjectName>", xml_escaped{params[i].object},
                      "</ObjectName><Range>bytes=", params[i].offset, "-",
                      params[i].offset + cnt - 1, "</Range><RefId>", i + 1,
                      "</RefId></Object>");
@@ -2048,7 +2022,6 @@ class BasicAuthenticator : public Authenticator {
   char m_gmt_date[GMT_DATE_LIMIT];
   char m_gmt_date_iso8601[GMT_DATE_LIMIT];
   time_t m_last_tim = 0;
-  CredentialParameters m_credentials;
   void append_query_params(estring& s, const StringKV& params,
                            bool need_question_mark = true) {
     if (!params.empty()) {
@@ -2171,7 +2144,7 @@ class BasicAuthenticator : public Authenticator {
     auto signature = hex(HMAC_SHA256(
         HMAC_SHA256(
             HMAC_SHA256(
-                HMAC_SHA256(HMAC_SHA256(estring("aliyun_v4").appends(sk),
+                HMAC_SHA256(HMAC_SHA256(estring().appends("aliyun_v4", sk),
                                         estring_view(m_gmt_date_iso8601, 8)),
                             params.region),
                 "oss"),
@@ -2221,22 +2194,56 @@ class BasicAuthenticator : public Authenticator {
   }
 
  public:
-  BasicAuthenticator(CredentialParameters&& credentials)
+  int do_sign(photon::net::http::Headers& headers,
+           const SignParameters& params,
+           const CredentialParameters& cred) {
+    if (params.region.empty()) {
+      sign_v1(headers, params, cred);
+    } else {
+      sign_v4(headers, params, cred);
+    }
+    return 0;
+  }
+};
+
+class TrueBasicAuthenticator : public BasicAuthenticator {
+  CredentialParameters m_credentials;
+public:
+  TrueBasicAuthenticator(CredentialParameters&& credentials)
       : m_credentials(std::move(credentials)) {}
 
-  void set_credentials(CredentialParameters&& credentials) {
+  void set_credentials(CredentialParameters&& credentials) override {
     m_credentials = std::move(credentials);
   }
 
   int sign(photon::net::http::Headers& headers,
-           const Authenticator::SignParameters& params) {
-    if (params.region.empty()) {
-      sign_v1(headers, params, m_credentials);
-    } else {
-      sign_v4(headers, params, m_credentials);
-    }
-    return 0;
+           const SignParameters& params) override {
+    return do_sign(headers, params, m_credentials);
   }
+};
+
+
+class ProviderAuthenticator : public BasicAuthenticator {
+ public:
+  explicit ProviderAuthenticator(CredentialProvider* provider) : m_provider(provider) {}
+
+  int sign(photon::net::http::Headers& headers, const SignParameters& params) override {
+    auto* cred = m_provider->get_credentials();
+    if (!cred) return -1;
+    return do_sign(headers, params, *cred);
+  }
+
+  const CredentialParameters* get_credentials() override {
+    return m_provider->get_credentials();
+  }
+
+  // Credentials always come from the provider; there is nothing to replace.
+  void set_credentials(CredentialParameters&&) override {
+    LOG_ERROR_RETURN(ENOSYS, , "unable to set credentials to provider");
+  }
+
+ private:
+  std::unique_ptr<CredentialProvider> m_provider;
 };
 
 class CachedAuthenticator : public Authenticator {
@@ -2342,7 +2349,7 @@ Client* new_oss_client(const ClientOptions& opt, uint32_t cache_ttl_secs,
 }
 
 Authenticator* new_basic_oss_authenticator(CredentialParameters&& credentials) {
-  return new BasicAuthenticator(std::move(credentials));
+  return new TrueBasicAuthenticator(std::move(credentials));
 }
 
 Authenticator* new_cached_oss_authenticator(Authenticator* auth,
@@ -2351,5 +2358,12 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
   return auth;
 }
 
-}  // namespace objstore
+Authenticator* new_provider_oss_authenticator(
+    CredentialProvider* provider) {
+  if (!provider)
+    LOG_ERROR_RETURN(EINVAL, nullptr, "null OSS credential provider");
+  return new ProviderAuthenticator(provider);
+}
+
+}  // namespace aliyun
 }  // namespace photon
