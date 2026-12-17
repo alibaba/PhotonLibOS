@@ -127,13 +127,9 @@ __attribute__((constructor))
 static void crc_init() {
 #if defined(__x86_64__)
     __builtin_cpu_init();
-<<<<<<< HEAD
-    crc32c_auto = __builtin_cpu_supports("sse4.2") ? crc32c_hw : crc32c_sw;
-=======
     // The three-way CRC32C loop uses PCLMULQDQ to combine partial CRCs.
-    tie32 = (__builtin_cpu_supports("sse4.2") &&
-             __builtin_cpu_supports("pclmul")) ? hw32 : sw32;
->>>>>>> 2d9f4fd (fix(checksum): require PCLMULQDQ for x86 CRC32C acceleration (#1817) (#1820))
+    crc32c_auto = (__builtin_cpu_supports("sse4.2") &&
+                   __builtin_cpu_supports("pclmul")) ? crc32c_hw : crc32c_sw;
     auto avx512 = __builtin_cpu_supports("avx512f")  &&
                   __builtin_cpu_supports("avx512dq") &&
                   __builtin_cpu_supports("avx512vl") &&
