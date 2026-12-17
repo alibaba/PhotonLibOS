@@ -27,6 +27,8 @@ limitations under the License.
 
 #include <vector>
 
+#include "asan.h"
+
 namespace photon {
 
 template <size_t MIN_ALLOCATION_SIZE = 4ULL * 1024,
@@ -63,6 +65,7 @@ protected:
     }
 
     static void __dealloc(void* ptr, size_t size) {
+        ASAN_UNPOISON_STACK(ptr, size);
         mprotect(ptr, PAGE_SIZE, PROT_READ | PROT_WRITE);
         madvise(ptr, size, MADV_DONTNEED);
         free(ptr);
@@ -108,6 +111,7 @@ public:
         // got from pool
         if (ptr) {
             in_pool_size -= slots[idx].slotsize;
+            ASAN_UNPOISON_STACK(ptr, slots[idx].slotsize);
             return ptr;
         }
         return __alloc(slots[idx].slotsize);
@@ -121,6 +125,7 @@ public:
             return 0;
         }
         // Collect into pool
+        ASAN_POISON_STACK(ptr, slots[idx].slotsize);
         in_pool_size += slots[idx].slotsize;
         slots[idx].put(ptr);
         return 0;
@@ -186,6 +191,7 @@ void* default_photon_thread_stack_alloc(void*, size_t stack_size) {
 }
 
 void default_photon_thread_stack_dealloc(void*, void* ptr, size_t size) {
+    ASAN_UNPOISON_STACK(ptr, size);
     mprotect(ptr, PAGE_SIZE, PROT_READ | PROT_WRITE);
 #if !defined(_WIN64) && !defined(__aarch64__)
     madvise(ptr, size, MADV_DONTNEED);

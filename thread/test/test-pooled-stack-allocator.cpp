@@ -15,11 +15,14 @@ limitations under the License.
 */
 
 #include "../../test/gtest.h"
+#include <string.h>
 #include <photon/common/alog.h>
 #include <photon/photon.h>
 #include <photon/thread/stack-allocator.h>
 #include <photon/thread/thread-pool.h>
+#include <photon/thread/thread11.h>
 #include <photon/thread/workerpool.h>
+#include "../asan.h"
 
 using namespace photon;
 
@@ -57,6 +60,50 @@ TEST(PooledAllocator, BypassThreadPool) {
     opt.use_pooled_stack_allocator = true;
     opt.bypass_threadpool = true;
     do_test(64, opt);
+}
+
+TEST(PooledAllocator, ReuseUnpoisonsStaleShadow) {
+    PhotonOptions opt;
+    opt.use_pooled_stack_allocator = STACK_ALLOCATOR_POOLED;
+    ASSERT_EQ(init(INIT_EVENT_DEFAULT, INIT_IO_NONE, opt), 0);
+    DEFER(fini());
+
+    const size_t sz = 64 * 1024;
+    void* p1 = pooled_stack_alloc(nullptr, sz);
+    ASSERT_NE(p1, nullptr);
+    char* top_region = (char*)p1 + sz - 512;
+    char* mid_region = (char*)p1 + sz / 2;
+    ASAN_POISON_STACK(top_region, 128);
+#ifdef __SANITIZE_ADDRESS__
+    EXPECT_NE(__asan_address_is_poisoned(top_region), 0);
+    EXPECT_EQ(__asan_address_is_poisoned(mid_region), 0);
+#endif
+    pooled_stack_dealloc(nullptr, p1, sz);
+#ifdef __SANITIZE_ADDRESS__
+    EXPECT_NE(__asan_address_is_poisoned(top_region), 0);
+    EXPECT_NE(__asan_address_is_poisoned(mid_region), 0);
+#endif
+    void* p2 = pooled_stack_alloc(nullptr, sz);
+    ASSERT_EQ(p1, p2);
+#ifdef __SANITIZE_ADDRESS__
+    EXPECT_EQ(__asan_region_is_poisoned(p2, sz), nullptr);
+#endif
+    memset(top_region, 0x5a, 128);
+    memset(mid_region, 0x5a, 128);
+    pooled_stack_dealloc(nullptr, p2, sz);
+
+    // Coroutine reuse across normal return and thread_exit.
+    for (int i = 0; i < 32; i++) {
+        auto th = thread_create11(sz, [i] {
+            char buf[256];
+            memset(buf, i & 0xff, sizeof(buf));
+            if (i & 1) thread_exit(nullptr);
+        });
+        ASSERT_NE(th, nullptr);
+        thread_enable_join(th);
+        thread_join((join_handle*)th);
+    }
+    pooled_stack_trim_current_vcpu(0);
 }
 
 int main(int argc, char** arg) {

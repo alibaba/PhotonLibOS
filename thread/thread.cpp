@@ -45,6 +45,7 @@ limitations under the License.
 #include <photon/common/alog-functionptr.h>
 #include <photon/thread/thread-key.h>
 #include <photon/thread/arch.h>
+#include "asan.h"
 
 /* notes on the scheduler:
 
@@ -296,7 +297,7 @@ namespace photon
 #endif
         }
 
-        void die() __attribute__((always_inline));
+        void die() __attribute__((always_inline, noreturn));
         void dequeue_ready_atomic(states newstat = states::READY);
         vcpu_t* get_vcpu() {
             return (vcpu_t*)vcpu;
@@ -308,27 +309,12 @@ namespace photon
             assert(state == states::DONE);
             // `buf` and `stack_size` will always store on register
             // when calling deallocating.
+            ASAN_UNPOISON_STACK(buf, stack_size);
             photon_thread_dealloc(buf, stack_size);
         }
     };
 
-#if defined(__has_feature)
-#   if __has_feature(address_sanitizer) // for clang
-#       ifndef __SANITIZE_ADDRESS__
-#           define __SANITIZE_ADDRESS__ // GCC already sets this
-#       endif
-#   endif
-#endif
-
 #ifdef __SANITIZE_ADDRESS__
-    extern "C" {
-    // Check out sanitizer/asan-interface.h in compiler-rt for documentation.
-    void __sanitizer_start_switch_fiber(void** fake_stack_save, const void* bottom,
-                                        size_t size);
-    void __sanitizer_finish_switch_fiber(void* fake_stack_save,
-                                         const void** bottom_old, size_t* size_old);
-    }
-
     static void asan_start(void** save, thread* to) {
         void* bottom = to->buf ? to->buf : to->stackful_alloc_top;
         __sanitizer_start_switch_fiber(save, bottom,
