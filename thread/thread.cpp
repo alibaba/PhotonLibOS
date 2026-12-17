@@ -63,8 +63,8 @@ limitations under the License.
 
 5. for thread_interrupt()s that crosses vcpus, threads are pushed
    to standbyq (with locking, of course) of target vcpu, setting to
-   state READY; they will be moved to runq (and popped from sleepq)
-   by target vcpu in resume_thread(), when its runq becomes empty;
+   state STANDBY. The owner drains this queue and removes sleepers
+   from its own sleepq in resume_threads_inlined().
 */
 
 // Define assembly section header for clang and gcc
@@ -533,6 +533,24 @@ namespace photon
         }
     };
 
+    // Keep the intrusive list at offset zero for photongdb. Only the
+    // unlocked empty check uses pending. The queue lock protects waiting
+    // and the final empty check before entering the event engine.
+    struct StandbyQueue : public intrusive_list<thread> {
+        spinlock lock;
+        std::atomic<bool> pending{false};
+        bool waiting = false;
+
+        thread* eject_whole_atomic() {
+            if (!pending.load(std::memory_order_acquire)) return nullptr;
+            SCOPED_LOCK(lock);
+            auto head = node;
+            node = nullptr;
+            pending.store(false, std::memory_order_relaxed);
+            return head;
+        }
+    };
+
     struct vcpu_t0 : public vcpu_base {
 // offset 16B
         SleepQueue sleepq;  // sizeof(sleepq) should be 24: ptr, size and capcity
@@ -545,7 +563,7 @@ namespace photon
         thread* idle_worker = nullptr;
         // threads scheduled by other vCPUs are added to standbyq by those vCPUs,
         // then moved to runq later by this vCPU at some proper occasion.
-        thread_list standbyq;
+        StandbyQueue standbyq;
     };
     // the should locate in a same cache line, to
     // ensure consistent access from another vcpu
@@ -554,30 +572,37 @@ namespace photon
     struct vcpu_t : public vcpu_t0, intrusive_list_node<vcpu_t> {
 // offset 64B
         // vcpu_t *prev, *next;  // embedded in intrusive_list_node
-        template<typename T>
-        void move_to_standbyq_atomic(T x)
-        {
-            _move_to_standbyq_atomic(x);
-            master_event_engine->cancel_wait();
-        }
-        void _move_to_standbyq_atomic(thread_list* lst)
-        {
-            SCOPED_LOCK(standbyq.lock);
-            auto head = lst->front();
-            auto tail = lst->back();
-            standbyq.push_back(std::move(*lst));
-            for (auto th = head; th != tail; th = th->next()) {
-                assert(this == th->vcpu);
-                th->lock.unlock();
-            }
-            assert(this == tail->vcpu);
-            tail->lock.unlock();
-        }
-        void _move_to_standbyq_atomic(thread* th)
-        {
+        void move_to_standbyq_atomic(thread* th) {
             assert(this == th->vcpu);
+            bool notify;
+            {
+                SCOPED_LOCK(standbyq.lock);
+                standbyq.push_back(th);
+                standbyq.pending.store(true, std::memory_order_release);
+                notify = standbyq.waiting;
+            }
+            if (notify) master_event_engine->cancel_wait();
+        }
+
+        // False means we did not enter the engine. Preserve the I/O probe
+        // budget when remote work wins the race with going idle.
+        bool wait_for_work(uint64_t usec) {
+            if (!usec) {
+                master_event_engine->wait_and_fire_events(0);
+                return true;
+            }
+            {
+                SCOPED_LOCK(standbyq.lock);
+                // An earlier enqueue prevents sleep. A later one sees
+                // waiting and cancels immediately, even if another sender
+                // is preempted between enqueue and cancel_wait().
+                if (!standbyq.empty()) return false;
+                standbyq.waiting = true;
+            }
+            master_event_engine->wait_and_fire_events(usec);
             SCOPED_LOCK(standbyq.lock);
-            standbyq.push_back(th);
+            standbyq.waiting = false;
+            return true;
         }
 
         NullEventEngine _default_event_engine;
@@ -1319,7 +1344,8 @@ R"(
     }
 
     inline __attribute__((always_inline))
-    int resume_threads_inlined(vcpu_t* vcpu, const RunQ& runq)
+    int resume_threads_inlined(vcpu_t* vcpu, const RunQ& runq,
+                               bool* remote_handoff = nullptr)
     {
         int count = 0;
         thread_list list;
@@ -1327,6 +1353,8 @@ R"(
         auto& sleepq = vcpu->sleepq;
         // threads interrupted by other vcpus were not popped from sleepq
         if ((list.node = standbyq.eject_whole_atomic())) {
+            if (remote_handoff)
+                *remote_handoff = list.node->error_number == -1;
             for (auto th: list) {
                 assert(th->state == states::STANDBY);
                 th->state = states::READY;
@@ -2104,8 +2132,9 @@ insert_list:
     inline __attribute__((always_inline))
     thread* ws_scan_standbyq(vcpu_t* v, vcpu_t* u) {
         auto& q = u->standbyq;
-        if (q.empty()) return nullptr;
+        if (!q.pending.load(std::memory_order_acquire)) return nullptr;
         SCOPED_LOCK(q.lock);
+        DEFER(if (q.empty()) q.pending.store(false, std::memory_order_relaxed));
         if (q.empty()) return nullptr;
         if (!q.front()->stealable())
             return ws_scan_q(v, q.front(), false);
@@ -2153,6 +2182,29 @@ insert_list:
         }
         return false;
     }
+    // Charge hits too. A chain of fast handoffs must eventually park even
+    // when every probe succeeds. Only a gap between eligible probes refills
+    // the budget, so a continuous stream cannot keep restarting it.
+    struct HandoffBudget {
+        static constexpr uint32_t max_checks = 128;
+        static constexpr uint64_t quiet_us = 1000;
+        uint64_t last = 0;
+        uint32_t remaining = max_checks;
+
+        bool probe(const std::atomic<bool>& pending, uint64_t timestamp) {
+            if (timestamp > last) {
+                if (timestamp - last >= quiet_us) remaining = max_checks;
+                last = timestamp;
+            }
+            while (remaining) {
+                --remaining;
+                if (pending.load(std::memory_order_acquire)) return true;
+                spin_wait();
+            }
+            return false;
+        }
+    };
+
     static void* idler(void*) {
         RunQ rq;
         auto last_idle = now;
@@ -2162,8 +2214,10 @@ insert_list:
         uint32_t interval = initial_interval;
         auto vcpu = rq.current->get_vcpu();
         uint64_t last_poll_switch = vcpu->switch_count;
+        bool remote_handoff = false;
+        HandoffBudget handoff;
         while (vcpu->state != states::DONE) {
-            while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
+            while (unlikely(resume_threads_inlined(vcpu, rq, &remote_handoff) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
                    likely(try_work_stealing(vcpu))) {
                 thread_yield();
@@ -2171,6 +2225,7 @@ insert_list:
                     break;
                 if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
                     sat_sub(now, last_idle) < 1000ULL) continue;
+                remote_handoff = false;
                 auto n = vcpu->master_event_engine->wait_and_fire_events(0);
                 if (n > 0)
                     interval = initial_interval;
@@ -2183,14 +2238,17 @@ insert_list:
             }
             if (vcpu->state == states::DONE)
                 break;
-            // only idle stub aliving
-            // other threads must be sleeping
-            // fall in actual sleep
-            auto usec = 10 * 1024 * 1024; // max
             auto& sleepq = vcpu->sleepq;
+            if (remote_handoff) {
+                remote_handoff = false;
+                if (!sleepq.empty() && sleepq.front()->ts_wakeup == UINT64_MAX &&
+                    handoff.probe(vcpu->standbyq.pending, now))
+                    continue;
+            }
+            auto usec = 10 * 1024 * 1024; // max
             if (!sleepq.empty()) usec = min(usec,
                 sat_sub(sleepq.front()->ts_wakeup, now));
-            vcpu->master_event_engine->wait_and_fire_events(usec);
+            if (!vcpu->wait_for_work(usec)) continue;
             last_idle = now;
             interval = initial_interval;
             last_poll_switch = vcpu->switch_count;
@@ -2204,7 +2262,7 @@ insert_list:
     static int wait_all(RunQ rq, vcpu_t* vcpu) {
         auto &sleepq = vcpu->sleepq;
         auto &standbyq = vcpu->standbyq;
-        while (!AtomicRunQ(rq).size_1or2() || !sleepq.empty() || !standbyq.empty()) {
+        while (!AtomicRunQ(rq).size_1or2() || !sleepq.empty() || standbyq.pending.load(std::memory_order_acquire)) {
             if (!sleepq.empty()) {
                 // sleep till all sleeping threads ends
                 thread_usleep(1000ULL);
