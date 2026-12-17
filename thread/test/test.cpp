@@ -2687,6 +2687,20 @@ TEST(WorkStealing, vcpu_churn_with_active_stealer) {
     }
 }
 
+TEST(future, timeout_then_retry) {
+    Future<int> fut;
+    EXPECT_EQ(-1, fut.wait_for(1000));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    fut.get_promise().set_value(42);
+    EXPECT_EQ(42, fut.get());
+
+    Awaiter<StdContext> waiter;
+    EXPECT_EQ(-1, waiter.suspend(0));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    waiter.resume();
+    EXPECT_EQ(0, waiter.suspend(0));
+}
+
 TEST(future, test1) {
     Future<int> fut;
     auto th = thread_create(promise_worker, &fut);

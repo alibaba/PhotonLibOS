@@ -67,7 +67,7 @@ public:
     }
     int wait(Timeout timeout = {}) {
         if (_got) return 0; // already got
-        if (_awaiter.suspend() == 0) {
+        if (_awaiter.suspend(timeout) == 0) {
             _got = true;
             return 0;
         }
