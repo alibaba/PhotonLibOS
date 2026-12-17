@@ -286,7 +286,9 @@ class lock_guard : public photon::locker<Mutex> {
     using base = photon::locker<Mutex>;
 public:
     using mutex_type = Mutex;
-    using base::base;
+    // GCC 14 can crash during C++23 deduction from inherited constructors.
+    explicit lock_guard(Mutex& m, uint64_t do_lock = 2) : base(m, do_lock) {}
+    explicit lock_guard(Mutex* m, uint64_t do_lock = 2) : base(m, do_lock) {}
     lock_guard(Mutex& m, adopt_lock_t) : base(m, 0) { this->m_locked = true; }
     int try_lock() {
         auto result = this->m_mutex->try_lock();
