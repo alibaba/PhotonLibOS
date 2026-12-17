@@ -774,6 +774,201 @@ TEST(Semaphore, interrupted_head_releases_available_permits) {
     EXPECT_EQ(0u, sem.count());
 }
 
+TEST(Semaphore, poll_cannot_claim_a_later_signal) {
+    semaphore sem;
+    bool ran = false;
+    auto sender = thread_enable_join(thread_create11([&] {
+        ran = true;
+        sem.signal(1);
+    }));
+    EXPECT_EQ(-1, sem.wait(1, 0));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    EXPECT_FALSE(ran);
+    thread_join(sender);
+    EXPECT_EQ(0, sem.wait(1, 0));
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, grant_precedes_wakeup) {
+    semaphore sem;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(1, 1000000));
+    });
+    auto join = thread_enable_join(th);
+    thread_yield_to(th);
+    EXPECT_EQ(SLEEPING, thread_stat(th));
+    sem.signal(1);
+    EXPECT_EQ(READY, thread_stat(th));
+    EXPECT_EQ(0u, sem.count());
+    thread_interrupt(th, EINTR);
+    EXPECT_EQ(-1, sem.wait(1, 0));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    thread_join(join);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, remote_batch_debits_only_completed_requests) {
+    semaphore sem;
+    auto first = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+    });
+    auto second = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(3, 1000000));
+    });
+    auto last = thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(4, 1000000));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto a = thread_enable_join(first);
+    auto b = thread_enable_join(second);
+    auto c = thread_enable_join(last);
+    thread_yield();
+    std::thread([&] { sem.signal(6); }).join();
+    EXPECT_EQ(STANDBY, thread_stat(first));
+    EXPECT_EQ(STANDBY, thread_stat(second));
+    EXPECT_EQ(SLEEPING, thread_stat(last));
+    EXPECT_EQ(1u, sem.count());
+    thread_interrupt(last, EINTR);
+    sem.signal(3);
+    thread_join(a);
+    thread_join(b);
+    thread_join(c);
+    EXPECT_EQ(4u, sem.count());
+}
+
+TEST(Semaphore, timeout_releases_eligible_follower) {
+    semaphore sem;
+    auto first = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(3, 1000));
+        EXPECT_EQ(ETIMEDOUT, errno);
+    }));
+    auto second = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+    }));
+    thread_yield();
+    sem.signal(2);
+    thread_join(first);
+    thread_join(second);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, arrivals_respect_queued_demand) {
+    for (bool ordered : {true, false}) {
+        semaphore sem(1, ordered);
+        auto head = thread_create11([&] {
+            EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+        });
+        auto join = thread_enable_join(head);
+        thread_yield_to(head);
+        ASSERT_EQ(SLEEPING, thread_stat(head));
+        EXPECT_EQ(1u, sem.count());
+        if (ordered) {
+            EXPECT_EQ(-1, sem.wait(1, 0));
+            EXPECT_EQ(ETIMEDOUT, errno);
+        } else {
+            EXPECT_EQ(0, sem.wait(1, 0));
+            sem.signal(1);
+        }
+        EXPECT_EQ(1u, sem.count());
+        sem.signal(1);
+        EXPECT_EQ(0u, sem.count());
+        thread_join(join);
+    }
+}
+
+TEST(Semaphore, concurrent_completions_publish_results) {
+    for (bool early : {true, false}) {
+        semaphore sem;
+        int result[128] = {};
+        auto waiter = thread_create11([&] {
+            EXPECT_EQ(0, sem.wait(128, 1000000));
+            for (int i = 0; i < 128; ++i)
+                EXPECT_EQ(i + 1, result[i]);
+        });
+        auto join = thread_enable_join(waiter);
+        if (!early) thread_yield_to(waiter);
+        std::thread workers[4];
+        for (int i = 0; i < 4; ++i) {
+            workers[i] = std::thread([&, i] {
+                for (int j = i; j < 128; j += 4) {
+                    result[j] = j + 1;
+                    sem.signal(1);
+                }
+            });
+        }
+        if (!early) thread_join(join);
+        for (auto& w : workers) w.join();
+        if (early) thread_join(join);
+        EXPECT_EQ(0u, sem.count());
+    }
+}
+
+TEST(Semaphore, partial_batch_racing_interrupt) {
+    semaphore sem(1);
+    auto first = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2));
+    });
+    auto second = thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(3));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto a = thread_enable_join(first);
+    auto b = thread_enable_join(second);
+    thread_yield();
+    // Hold the same lock as an interrupt arriving during a signal.
+    // The sender can pin the first request but must retry the second.
+    second->lock.lock();
+    std::thread sender([&] { sem.signal(4); });
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!first->lock.locked() && std::chrono::steady_clock::now() < until)
+        spin_wait();
+    EXPECT_TRUE(first->lock.locked());
+    prelocked_thread_interrupt(second, EINTR);
+    second->lock.unlock();
+    sender.join();
+    thread_join(a);
+    thread_join(b);
+    EXPECT_EQ(3u, sem.count());
+}
+
+TEST(Semaphore, full_width_balance) {
+    semaphore sem(UINT64_MAX);
+    EXPECT_EQ(0, sem.wait(UINT64_MAX));
+    auto join = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, sem.wait(UINT64_MAX, 1000000));
+    }));
+    thread_yield();
+    sem.signal(UINT64_MAX - 1);
+    EXPECT_EQ(UINT64_MAX - 1, sem.count());
+    sem.signal(1);
+    EXPECT_EQ(0u, sem.count());
+    thread_join(join);
+}
+
+TEST(Semaphore, mixed_counts_keep_resume_policy) {
+    for (bool ordered : {true, false}) {
+        semaphore sem(1, ordered);
+        ASSERT_EQ(0, sem.wait(1));
+        auto big = thread_create11([&] {
+            EXPECT_EQ(-1, sem.wait_interruptible(2));
+            EXPECT_EQ(EINTR, errno);
+        });
+        auto first = thread_enable_join(big);
+        thread_yield_to(big);
+        auto small = thread_create11([&] { EXPECT_EQ(0, sem.wait(1)); });
+        auto second = thread_enable_join(small);
+        thread_yield_to(small);
+        sem.signal(1);
+        EXPECT_EQ(SLEEPING, thread_stat(big));
+        EXPECT_EQ(ordered ? SLEEPING : READY, thread_stat(small));
+        EXPECT_EQ(ordered ? 1u : 0u, sem.count());
+        thread_interrupt(big, EINTR);
+        thread_join(first);
+        thread_join(second);
+        EXPECT_EQ(0u, sem.count());
+    }
+}
+
 TEST(Semaphore, basic) {
     int step = 0;
     semaphore sem(0);

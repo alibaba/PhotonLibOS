@@ -520,12 +520,16 @@ namespace photon
          */
         int signal(uint64_t count) {
             if (count == 0) return 0;
-            SCOPED_LOCK(splock);
-            auto cnt = m_count.fetch_add(count) + count;
-            try_resume(cnt);
+            locker<spinlock> guard(q.lock);
+            if (q.th)
+                grant_waiters(count, guard);
+            else
+                m_count.store(m_count.load(std::memory_order_relaxed) + count,
+                              std::memory_order_relaxed);
             return 0;
         }
 
+        // Unassigned permits. An ordered queue may be saving them for its head.
         uint64_t count() const {
             return m_count.load(std::memory_order_relaxed);
         }
@@ -535,9 +539,7 @@ namespace photon
         int wait_impl(uint64_t count, Timeout timeout);
         std::atomic<uint64_t> m_count;
         bool m_ooo_resume;
-        spinlock splock;
-        bool try_subtract(uint64_t count);
-        void try_resume(uint64_t count);
+        void grant_waiters(uint64_t added, locker<spinlock>& guard);
     };
 
     // one-shot semaphore

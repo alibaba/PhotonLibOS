@@ -86,9 +86,9 @@ public:
 ```cpp
 class semaphore {
 public:
-    explicit semaphore(uint64_t count = 0);
+    explicit semaphore(uint64_t count = 0, bool in_order_resume = true);
     /**
-     * @brief A wrapper of wait that cannot be interrupted
+     * @brief Retry interrupts except ESHUTDOWN and ETIMEDOUT, keeping the deadline.
      */
     int wait(uint64_t count, Timeout timeout = {});
     /**
@@ -188,10 +188,33 @@ first. If the selector cannot lock that thread, it drops the queue lock
 before retrying. A condition variable waiter still reacquires its original
 lock before returning.
 
-A semaphore uses the available count to select waiters. The default stops
-at a request that exceeds the available count. Out-of-order selection can
-pass that request. The count is debited when a waiter runs, so another
-caller can consume a permit before that waiter resumes.
+A semaphore remembers early signals. A single waiter can call
+`wait(n)` to collect `n` completions, including signals from native
+threads. The queue lock protects both the balance and admission. An
+immediate wait subtracts under that lock. For a queued request, the
+sender deducts the permits and releases the lock before publishing the
+wakeup. The recipient can return without competing for the permits again.
+
+By default, queued requests receive grants in FIFO order. A new request
+cannot spend the balance while the head waits for a larger amount.
+`count()` reports unassigned permits, so a positive value does not
+guarantee a successful `wait(1, 0)`. Grants in flight are already excluded.
+A zero or expired timeout checks once without queuing or yielding.
+The scheduler may run recipients in a different order. With few permits,
+the selected vCPU's scheduling latency can limit throughput.
+
+A request that can never be satisfied can hold up the entire queue. Use
+`semaphore(initial, false)` if smaller requests must be able to pass it.
+In that mode both queued and newly arriving requests can use the balance
+and a large request can starve.
+
+If an interrupt or timeout removes a waiter first, it consumes nothing.
+An ordered waiter leaving the queue rechecks its followers. A completed
+grant survives a later interrupt or a delay past the deadline. A plain
+`thread_interrupt(th, -1)` gives no grant and makes the waiter retry.
+
+The public signatures are unchanged. Rebuild the library and all callers
+together because the inline signal path and internal locking have changed.
 
 ### Remote wakeups
 
