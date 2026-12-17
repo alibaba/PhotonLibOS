@@ -52,7 +52,9 @@ void example() {
 
 Blocking lock acquisition, future waits and sleeps retry an ordinary
 `EINTR` with the original deadline. A timed lock returns false on timeout.
-A nonpositive duration requests one immediate try. The Photon-specific
+A nonpositive lock duration requests one immediate try. A nonpositive
+`sleep_for()` or an expired `sleep_until()` yields once to other coroutines.
+The Photon-specific
 `lock(Timeout)` overload retains the native interruptible behavior and
 integer return convention.
 

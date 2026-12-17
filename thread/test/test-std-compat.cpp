@@ -422,6 +422,20 @@ TEST(std, eintr_deadline) {
     photon::thread_join(join);
 }
 
+TEST(std, nonpositive_sleep_yields) {
+    auto check = [](auto sleep) {
+        bool ran = false;
+        auto th = photon::thread_create11([&] { ran = true; });
+        auto join = photon::thread_enable_join(th);
+        sleep();
+        EXPECT_TRUE(ran);
+        photon::thread_join(join);
+    };
+    check([] { photon_std::this_thread::sleep_for(0us); });
+    check([] { photon_std::this_thread::sleep_for(-1us); });
+    check([] { photon_std::this_thread::sleep_until(std::chrono::steady_clock::now() - 1s); });
+}
+
 TEST(std, eintr_sleep_and_future) {
     interrupt_waiter([] {
         auto start = std::chrono::steady_clock::now();

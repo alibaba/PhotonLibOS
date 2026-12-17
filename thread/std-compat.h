@@ -391,7 +391,8 @@ inline thread::id get_id() noexcept {
 template<class Rep, class Period>
 inline void sleep_for(const ::std::chrono::duration<Rep, Period>& d) {
     auto timeout = __duration_to_microseconds(d);
-    if (timeout) detail::retry_eintr(detail::after(timeout), [](photon::Timeout deadline) {
+    if (!timeout) return yield();
+    detail::retry_eintr(detail::after(timeout), [](photon::Timeout deadline) {
         return photon::thread_usleep(deadline);
     });
 }
