@@ -46,6 +46,9 @@ limitations under the License.
 #include <photon/thread/thread-key.h>
 #include <photon/thread/arch.h>
 #include "asan.h"
+#ifdef PHOTON_URING
+#include "../io/iouring-socket.h"
+#endif
 
 /* notes on the scheduler:
 
@@ -2270,6 +2273,18 @@ insert_list:
         vcpu->move_to_standbyq_atomic(th);
         return 0;
     }
+
+#ifdef PHOTON_URING
+    // The runnable count normally includes the caller and the idler.
+    // A cross-vCPU wakeup can still be on sleepq until the idler drains
+    // standbyq, so this is only a scheduling hint.
+    bool thread_has_pending_work() {
+        auto vcpu = CURRENT->get_vcpu();
+        auto& sleepers = vcpu->sleepq;
+        return get_info(INFO_RUNNABLE_THREAD_NUM, vcpu) > 2 ||
+               (!sleepers.empty() && sleepers.front()->ts_wakeup <= now);
+    }
+#endif
 
     static std::atomic<uint32_t> _n_vcpu{0};
     uint64_t get_info(uint64_t type, vcpu_base* v) {
