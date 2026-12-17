@@ -192,7 +192,7 @@ namespace photon
         std::atomic<int> idx{-1};
         std::atomic<int> error_number{0};
         thread_list* waitq = nullptr;       /* the q if WAITING in a queue */
-        uint32_t flags = 0;
+        std::atomic<uint32_t> flags{0};
         std::atomic<uint16_t> state{states::READY};
         spinlock lock, _;                   // Current usage of thread.lock:
                                             //  interrupt()
@@ -227,16 +227,16 @@ namespace photon
             shutting_down = 3,              // the thread should cancel what is doing, and quit
         };                                  // current job ASAP; not allowed to sleep or block more
                                             // than 10ms, otherwise -1 will be returned and errno == EPERM
-        bool is_bit(int i) { return flags & (1<<i); }
-        void clear_bit(int i) { flags &= ~(1<<i); }
-        void set_bit(int i) { flags |= (1<<i); }
+        bool is_bit(int i) { return flags.load(std::memory_order_relaxed) & (1u<<i); }
+        void clear_bit(int i) { flags.fetch_and(~(1u<<i), std::memory_order_relaxed); }
+        void set_bit(int i) { flags.fetch_or(1u<<i, std::memory_order_relaxed); }
         void set_bit(int i, bool flag) { if (likely(flag)) set_bit(i); else clear_bit(i); }
         bool is_joinable() { return is_bit(shift::joinable); }
         void set_joinable(bool flag = true) { set_bit(shift::joinable, flag); }
         bool is_shutting_down() { return is_bit(shift::shutting_down); }
         void set_shutting_down(bool flag = true) { set_bit(shift::shutting_down, flag); }
         bool allow_work_stealing() { return is_bit(shift::enable_work_stealing) &&
-                                          !(flags & THREAD_PAUSE_WORK_STEALING); }
+                                          !is_bit(shift::pause_work_stealing); }
         // threads still present in a sleepq (idx != -1) must only be resumed
         // by their own vCPU, so they can not be stolen
         bool stealable() { return allow_work_stealing() && idx.load(std::memory_order_relaxed) == -1; }
@@ -1452,11 +1452,17 @@ insert_list:
 
     __attribute__((always_inline)) inline
     Switch prepare_usleep(Timeout timeout, thread_list* waitq, RunQ rq = {},
-                          bool waitq_locked = false)
+                          bool waitq_locked = false, bool cancel_on_shutdown = false)
     {
         spinlock* waitq_lock = waitq ? &waitq->lock : nullptr;
         SCOPED_LOCK(waitq_lock, (waitq && !waitq_locked) * 2);
         SCOPED_LOCK(rq.current->lock);
+        // Pair with thread_shutdown under the thread lock. A shutdown that
+        // arrives after this check will find the thread in SLEEPING.
+        if (cancel_on_shutdown && unlikely(rq.current->is_shutting_down())) {
+            errno = EPERM;
+            return {nullptr, nullptr};
+        }
         assert(!AtomicRunQ(rq).single());
         // A READY interrupt may have raced the return from the last yield.
         // The thread lock excludes it from this new sleep.
@@ -1489,30 +1495,42 @@ insert_list:
         return r.from->set_error_number();
     }
 
-    static int thread_usleep_defer(Timeout timeout,
-        thread_list* waitq, defer_func defer, void* defer_arg)
-    {
-        auto r = prepare_usleep(timeout, waitq);
+    static inline int sleep_with_defer(Switch r, defer_func defer, void* defer_arg) {
         switch_context_defer(r.from, r.to, defer, defer_arg);
         assert(r.from->waitq == nullptr);
         return r.from->set_error_number();
     }
 
-    __attribute__((noinline))
-    static int do_thread_usleep_defer(Timeout timeout,
-            defer_func defer, void* defer_arg, RunQ rq) {
-        auto r = prepare_usleep(timeout, nullptr, rq);
-        switch_context_defer(r.from, r.to, defer, defer_arg);
-        assert(r.from->waitq == nullptr);
-        return r.from->set_error_number();
+    static int thread_usleep_defer(Timeout timeout,
+        thread_list* waitq, defer_func defer, void* defer_arg)
+    {
+        auto r = prepare_usleep(timeout, waitq);
+        return sleep_with_defer(r, defer, defer_arg);
     }
-    static int do_shutdown_usleep_defer(Timeout timeout,
-                defer_func defer, void* defer_arg, RunQ rq) {
-        timeout.timeout_at_most(10 * 1000);
-        int ret = do_thread_usleep_defer(timeout, defer, defer_arg, rq);
-        if (ret >= 0)
+
+    template<bool Deferred>
+    __attribute__((noinline))
+    static int do_thread_usleep(Timeout timeout, RunQ rq,
+                                defer_func defer = nullptr, void* arg = nullptr) {
+        // Check shutdown under the same lock that publishes SLEEPING.
+        // A cancelled sleep still has to switch and run its defer callback.
+        auto r = prepare_usleep(timeout, nullptr, rq, false, true);
+        bool shutdown = !r.from;
+        if (unlikely(shutdown)) {
+            timeout.timeout_at_most(10 * 1000);
+            r = prepare_usleep(timeout, nullptr, rq);
+        }
+        if (Deferred)
+            switch_context_defer(r.from, r.to, defer, arg);
+        else
+            switch_context(r.from, r.to);
+        assert(r.from->waitq == nullptr);
+        int ret = r.from->set_error_number();
+        if (unlikely(shutdown && ret == 0)) {
             errno = EPERM;
-        return -1;
+            return -1;
+        }
+        return ret;
     }
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
@@ -1524,35 +1542,17 @@ insert_list:
             thread_create((thread_entry&)defer, defer_arg);
             return thread_usleep(timeout);
         }
-        if (unlikely(rq.current->is_shutting_down()))
-            return do_shutdown_usleep_defer(timeout, defer, defer_arg, rq);
-        return do_thread_usleep_defer(timeout, defer, defer_arg, rq);
+        return do_thread_usleep<true>(timeout, rq, defer, defer_arg);
     }
 #pragma GCC diagnostic pop
 
-    __attribute__((noinline))
-    static int do_thread_usleep(Timeout timeout, RunQ rq) {
-        auto r = prepare_usleep(timeout, nullptr, rq);
-        switch_context(r.from, r.to);
-        assert(r.from->waitq == nullptr);
-        return r.from->set_error_number();
-    }
-    static int do_shutdown_usleep(Timeout timeout, RunQ rq) {
-        timeout.timeout_at_most(10 * 1000);
-        int ret = do_thread_usleep(timeout, rq);
-        if (ret >= 0)
-            errno = EPERM;
-        return -1;
-    }
     int thread_usleep(Timeout timeout) {
         RunQ rq;
         if (unlikely(!rq.current))
             LOG_ERROR_RETURN(ENOSYS, -1, "Photon not initialized in this thread");
         if (unlikely(timeout.expired()))
             return yield_as_sleep();
-        if (unlikely(rq.current->is_shutting_down()))
-            return do_shutdown_usleep(timeout, rq);
-        return do_thread_usleep(timeout, rq);
+        return do_thread_usleep<false>(timeout, rq);
     }
 
     static void prelocked_thread_interrupt(thread* th, int error_number)
@@ -1652,9 +1652,10 @@ insert_list:
         if (!th)
             LOG_ERROR_RETURN(EINVAL, -1, "invalid thread");
 
+        SCOPED_LOCK(th->lock);
         th->set_shutting_down(flag);
-        if (th->state == states::SLEEPING)
-            thread_interrupt(th, EPERM);
+        if (flag && th->state == states::SLEEPING)
+            prelocked_thread_interrupt(th, EPERM);
         return 0;
     }
 
@@ -1894,10 +1895,18 @@ insert_list:
         splock->unlock();
     }
     int mutex::lock(Timeout timeout) {
+        return lock_impl<false>(timeout);
+    }
+    template<bool CancelOnShutdown>
+    int mutex::lock_impl(Timeout timeout) {
         if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) return 0;
         for (auto re = retries; re; --re) {
             int ret = thread_yield();
             if (unlikely(ret)) { errno = ret; return -1; }
+            if (CancelOnShutdown && unlikely(timeout.expired())) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
             // Failed retries should not take exclusive cache ownership.
             if (!owner.load(std::memory_order_relaxed) && try_lock() == 0)
                 return 0;
@@ -1913,10 +1922,11 @@ insert_list:
             errno = ETIMEDOUT;
             return -1;
         }
-        auto r = prepare_usleep(timeout, (thread_list*)&q, {}, true);
+        auto r = prepare_usleep(timeout, (thread_list*)&q, {}, true, CancelOnShutdown);
         // As in waitq::wait, the sleeper is already off the runq and
         // pinned to this vCPU by its sleepq entry until we switch.
         q.lock.unlock();
+        if (CancelOnShutdown && !r.from) return -1;
         switch_context(r.from, r.to);
         assert(!r.from->waitq);
         int ret = r.from->set_error_number();
@@ -1975,12 +1985,19 @@ insert_list:
     }
 
     int recursive_mutex::lock(Timeout timeout) {
-        if (owner == CURRENT || mutex::lock(timeout) == 0) {
+        return lock_impl<false>(timeout);
+    }
+    template<bool CancelOnShutdown>
+    int recursive_mutex::lock_impl(Timeout timeout) {
+        if (owner == CURRENT || mutex::lock_impl<CancelOnShutdown>(timeout) == 0) {
             recursive_count++;
             return 0;
         }
         return -1;
     }
+
+    template int mutex::lock_impl<true>(Timeout);
+    template int recursive_mutex::lock_impl<true>(Timeout);
 
     int recursive_mutex::try_lock() {
         if (owner == CURRENT || mutex::try_lock() == 0) {
@@ -2009,15 +2026,18 @@ insert_list:
     int spinlock_lock(void* arg) {
         return ((spinlock*)arg)->lock();
     }
-    static int cvar_do_wait(thread_list* q, void* m, Timeout timeout, int(*lock)(void*), void(*unlock)(void*)) {
+    static int cvar_do_wait(thread_list* q, void* m, Timeout timeout, int(*lock)(void*), void(*unlock)(void*), bool cancel_on_shutdown = false) {
         assert(m);
         if (!m)
             LOG_ERROR_RETURN(EINVAL, -1, "there must be a lock");
-        int ret = thread_usleep_defer(timeout, q, unlock, m);
+        auto r = prepare_usleep(timeout, q, {}, false, cancel_on_shutdown);
+        if (!r.from) return -1;  // Still holding m.
+        int ret = sleep_with_defer(r, unlock, m);
         auto en = ret < 0 ? errno : 0;
         while (true) {
             int lock_ret = lock(m);
             if (lock_ret == 0) break;
+            if (cancel_on_shutdown && errno == EINTR) continue;
             LOG_ERROR("failed to get mutex lock, ` `, try again", VALUE(ret), ERRNO());
             thread_usleep(1000, nullptr);
         }
@@ -2029,12 +2049,24 @@ insert_list:
     {
         return cvar_do_wait((thread_list*)&q, m, timeout, mutex_lock, mutex_unlock);
     }
+    int condition_variable::wait_interruptible(mutex* m, Timeout timeout) {
+        int ret = cvar_do_wait((thread_list*)&q, m, timeout, mutex_lock, mutex_unlock, true);
+        // Shutdown can also interrupt the mandatory relock after a notify.
+        if (unlikely(CURRENT->is_shutting_down())) {
+            errno = EPERM;
+            return -1;
+        }
+        return ret;
+    }
     int condition_variable::wait(spinlock* m, Timeout timeout)
     {
         return cvar_do_wait((thread_list*)&q, m, timeout, spinlock_lock, spinlock_unlock);
     }
-    int semaphore::wait_interruptible(uint64_t count, Timeout timeout)
-    {
+    int semaphore::wait_interruptible(uint64_t count, Timeout timeout) {
+        return wait_impl<false>(count, timeout);
+    }
+    template<bool CancelOnShutdown>
+    int semaphore::wait_impl(uint64_t count, Timeout timeout) {
         if (count == 0) return 0;
         splock.lock();
         DEFER(splock.unlock());
@@ -2042,7 +2074,13 @@ insert_list:
         counter = count;
         DEFER(counter = 0);
         while (!try_subtract(count)) {
-            int ret = waitq::wait_defer(timeout, spinlock_unlock, &splock);
+            if (CancelOnShutdown && timeout.expired()) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            auto r = prepare_usleep(timeout, (thread_list*)&q, {}, false, CancelOnShutdown);
+            if (CancelOnShutdown && !r.from) return -1;
+            int ret = waitq_translate_errno(sleep_with_defer(r, spinlock_unlock, &splock));
             splock.lock();  // assuming errno NOT changed
             if (unlikely(ret < 0)) {    // got interrupted
                 uint64_t cnt;
@@ -2056,6 +2094,8 @@ insert_list:
         }
         return 0;
     }
+    template int semaphore::wait_impl<true>(uint64_t, Timeout);
+
     void semaphore::try_resume(uint64_t cnt) {
         // splock stabilizes requests and the available count. Select a
         // batch in one traversal, but leave subtraction to the waiters.
@@ -2184,6 +2224,7 @@ insert_list:
         resume_pinned(granted, -1);
         return 0;
     }
+    template<bool CancelOnShutdown>
     int qrwlock::lock_slow(int mode, Timeout timeout) {
         auto& cv = mode == WLOCK ? cv_unique : cv_shared;
         auto q = (thread_list*)&cv.q;
@@ -2199,8 +2240,9 @@ insert_list:
                 q->lock.unlock();
                 return 0;
             }
-            auto r = prepare_usleep(timeout, q, {}, true);
+            auto r = prepare_usleep(timeout, q, {}, true, CancelOnShutdown);
             q->lock.unlock();
+            if (CancelOnShutdown && !r.from) return -1;
             switch_context(r.from, r.to);
             assert(!r.from->waitq);
             int ret = waitq_translate_errno(r.from->set_error_number());
@@ -2210,6 +2252,11 @@ insert_list:
             q->lock.lock();
         }
     }
+
+    int qrwlock::lock_slow(int mode, Timeout timeout) {
+        return lock_slow<false>(mode, timeout);
+    }
+    template int qrwlock::lock_slow<true>(int, Timeout);
 
     void qrwlock::wake_waiters(uint64_t owners) {
         // At saturation readers can proceed while a writer still cannot.

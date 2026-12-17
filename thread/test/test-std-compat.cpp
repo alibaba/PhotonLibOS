@@ -244,6 +244,389 @@ TEST(std, promise_future) {
     new_work_thread.join();
 }
 
+namespace {
+using namespace std::chrono_literals;
+using Mutex = photon_std::mutex;
+using Lock = photon_std::unique_lock<Mutex>;
+
+template<class F>
+void interrupt_waiter(F fn, bool shutdown = true) {
+    auto th = photon::thread_create11(fn);
+    auto join = photon::thread_enable_join(th);
+    // Allow the default mutex to exhaust its 100 yield retries.
+    for (int i = 0; i < 110 && photon::thread_stat(th) == photon::READY; ++i)
+        photon::thread_yield_to(th);
+    EXPECT_EQ(photon::SLEEPING, photon::thread_stat(th));
+    if (shutdown)
+        photon::thread_shutdown(th);
+    else
+        photon::thread_interrupt(th, EINTR);
+    photon::thread_join(join);
+}
+
+template<class F>
+void expect_error(int code, F fn) {
+    try {
+        fn();
+        ADD_FAILURE() << "expected system_error " << code;
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(code, e.code().value());
+    }
+}
+
+TEST(std, migration) {
+    Mutex mu;
+    photon_std::condition_variable cv;
+    bool ready = false;
+    // Existing RAII types can stay in place when changing the primitives.
+    std::unique_lock<Mutex> lock(mu);
+    photon_std::thread other([&] {
+        std::lock_guard<Mutex> guard(mu);
+        ready = true;
+        cv.notify_one();
+    });
+    EXPECT_TRUE(cv.wait_for(lock, 1s, [&] { return ready; }));
+    lock.unlock();
+    other.join();
+    expect_error(EINVAL, [&] { other.join(); });
+
+    struct BasicLockable {
+        bool held = false;
+        void lock() { held = true; }
+        void unlock() { held = false; }
+    } basic;
+    {
+        photon_std::lock_guard<BasicLockable> guard(basic);
+        EXPECT_TRUE(basic.held);
+    }
+    EXPECT_FALSE(basic.held);
+    Mutex second;
+    {
+        Lock a(mu, photon_std::defer_lock);
+        Lock b(second, photon_std::defer_lock);
+        photon_std::lock(a, b);
+        EXPECT_TRUE(a.owns_lock() && b.owns_lock());
+    }
+#if __cplusplus >= 201703L
+    {
+        photon_std::unique_lock a(mu);
+        photon_std::lock_guard b(second);
+        EXPECT_TRUE(a.owns_lock());
+    }
+    photon_std::scoped_lock both(mu, second);
+    EXPECT_TRUE(mu.locked() && second.locked());
+#endif
+}
+
+TEST(std, shutdown_during_cv_relock) {
+    Mutex mu;
+    photon_std::condition_variable cv;
+    auto th = photon::thread_create11([&] {
+        Lock lock(mu);
+        expect_error(EPERM, [&] { cv.wait(lock); });
+        EXPECT_TRUE(lock.owns_lock());
+        EXPECT_TRUE(mu.locked());
+    });
+    auto join = photon::thread_enable_join(th);
+    photon::thread_yield_to(th);
+    ASSERT_EQ(photon::SLEEPING, photon::thread_stat(th));
+    {
+        Lock holder(mu);
+        cv.notify_one();
+        // Wait until the notified thread is queued for the mutex.
+        for (int i = 0; i < 110 && photon::thread_stat(th) == photon::READY; ++i)
+            photon::thread_yield_to(th);
+        EXPECT_EQ(photon::SLEEPING, photon::thread_stat(th));
+        photon::thread_shutdown(th);
+    }
+    photon::thread_join(join);
+    EXPECT_FALSE(mu.locked());
+}
+
+TEST(std, interrupted_ownership) {
+    Mutex mu;
+    Lock owner(mu);
+    photon_std::condition_variable cv;
+    interrupt_waiter([&] {
+        expect_error(EPERM, [&] {
+            Lock lock(mu);
+            ADD_FAILURE() << "entered critical section without ownership";
+            cv.wait_for(lock, 1ms);
+        });
+    });
+    interrupt_waiter([&] {
+        expect_error(EPERM, [&] { photon_std::lock_guard<Mutex> guard(mu); });
+    });
+    EXPECT_TRUE(mu.locked());
+    photon_std::thread third([&] {
+        Lock lock(mu, std::try_to_lock);
+        EXPECT_FALSE(lock.owns_lock());
+    });
+    third.join();
+}
+
+// Drive the waiter past the mutex yield retries and back into the wait
+// queue after each interrupt. Only the final release can complete the wait.
+template<class Wait, class Release>
+void retry_interrupted(Wait wait, Release release) {
+    auto th = photon::thread_create11([&] { EXPECT_NO_THROW(wait()); });
+    auto join = photon::thread_enable_join(th);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 110 && photon::thread_stat(th) == photon::READY; ++j)
+            photon::thread_yield_to(th);
+        if (photon::thread_stat(th) != photon::SLEEPING) {
+            ADD_FAILURE() << "wait ended before release";
+            break;
+        }
+        if (i < 2) photon::thread_interrupt(th, EINTR);
+    }
+    release();
+    photon::thread_join(join);
+}
+
+TEST(std, eintr_retries) {
+    Mutex mu;
+    Lock owner(mu);
+    retry_interrupted([&] {
+        std::lock_guard<Mutex> guard(mu);
+        EXPECT_FALSE(owner.owns_lock());
+    }, [&] { owner.unlock(); });
+
+    photon_std::recursive_mutex recursive;
+    std::unique_lock<decltype(recursive)> hold(recursive);
+    retry_interrupted([&] {
+        std::unique_lock<decltype(recursive)> lock(recursive, 1s);
+        EXPECT_TRUE(lock.owns_lock());
+    }, [&] { hold.unlock(); });
+
+    photon_std::promise<int> p;
+    auto future = p.get_future();
+    retry_interrupted([&] { EXPECT_EQ(42, future.get()); }, [&] { p.set_value(42); });
+}
+
+TEST(std, eintr_deadline) {
+    Mutex mu;
+    Lock owner(mu);
+    auto th = photon::thread_create11([&] {
+        Lock lock(mu, std::defer_lock);
+        EXPECT_NO_THROW(EXPECT_FALSE(lock.try_lock_for(10ms)));
+    });
+    auto join = photon::thread_enable_join(th);
+    // Interrupt a yield, then defer resumption until the original deadline
+    // has passed. A retry with a fresh timeout would acquire the free lock.
+    photon::thread_yield_to(th);
+    photon::thread_interrupt(th, EINTR);
+    auto end = std::chrono::steady_clock::now() + 12ms;
+    while (std::chrono::steady_clock::now() < end) photon::spin_wait();
+    owner.unlock();
+    photon::thread_join(join);
+}
+
+TEST(std, eintr_sleep_and_future) {
+    interrupt_waiter([] {
+        auto start = std::chrono::steady_clock::now();
+        photon_std::this_thread::sleep_for(3ms);
+        EXPECT_GE(std::chrono::steady_clock::now() - start, 2ms);
+    }, false);
+    photon_std::promise<void> p;
+    auto f = p.get_future();
+    interrupt_waiter([&] {
+        EXPECT_NO_THROW(EXPECT_EQ(std::future_status::timeout, f.wait_for(3ms)));
+    }, false);
+    p.set_value();
+    f.get();
+}
+
+TEST(std, shutdown_before_park) {
+    Mutex mu;
+    Lock owner(mu);
+    auto th = photon::thread_create11([&] {
+        Lock lock(mu, std::defer_lock);
+        expect_error(EPERM, [&] { lock.try_lock_for(1s); });
+        EXPECT_FALSE(lock.owns_lock());
+        photon::thread_shutdown(photon::CURRENT, false);
+        EXPECT_FALSE(lock.try_lock_for(1ms));
+    });
+    auto join = photon::thread_enable_join(th);
+    photon::thread_yield_to(th);
+    ASSERT_EQ(photon::READY, photon::thread_stat(th));
+    photon::thread_shutdown(th);
+    photon::thread_join(join);
+}
+
+TEST(std, expired_absolute_deadline) {
+    auto past = std::chrono::steady_clock::time_point::min();
+    photon_std::promise<void> p;
+    auto f = p.get_future();
+    auto sender = photon::thread_enable_join(photon::thread_create11([&] { p.set_value(); }));
+    EXPECT_EQ(std::future_status::timeout, f.wait_until(past));
+    photon::thread_join(sender);
+    EXPECT_EQ(std::future_status::ready, f.wait_until(past));
+    Mutex mu;
+    Lock lock(mu, past);
+    EXPECT_TRUE(lock.owns_lock());
+}
+
+TEST(std, zero_timeout_and_adopt) {
+    Mutex mu;
+    bool returned = false;
+    mu.lock();
+    {
+        photon_std::lock_guard<Mutex> owner(mu, std::adopt_lock);
+        photon_std::thread other([&] {
+            Lock lock(mu, std::defer_lock);
+            EXPECT_FALSE(lock.try_lock_for(0us));
+            EXPECT_FALSE(lock.try_lock_until(std::chrono::steady_clock::now() - 1s));
+            returned = true;
+        });
+        photon::thread_yield();
+        EXPECT_TRUE(returned);
+        other.join();
+    }
+    {
+        photon_std::lock_guard<Mutex> guard(mu, 0);
+        EXPECT_EQ(0, guard.try_lock());
+        EXPECT_TRUE(guard.locked());
+    }
+    EXPECT_FALSE(mu.locked());
+    EXPECT_EQ(2u, photon_std::__duration_to_microseconds(1001ns));
+}
+
+TEST(std, recursive_shutdown) {
+    photon_std::recursive_timed_mutex mu;
+    photon_std::unique_lock<decltype(mu)> owner(mu);
+    ASSERT_TRUE(mu.try_lock_for(0us));
+    mu.unlock();
+    interrupt_waiter([&] { expect_error(EPERM, [&] { mu.lock(); }); });
+}
+
+TEST(std, cv_shutdown_and_interrupt) {
+    Mutex mu;
+    photon_std::condition_variable cv;
+    Lock deferred(mu, std::defer_lock);
+    expect_error(EPERM, [&] { cv.wait(deferred); });
+    expect_error(EPERM, [&] { cv.wait_for(deferred, 1ms); });
+    interrupt_waiter([&] {
+        Lock lock(mu);
+        expect_error(EPERM, [&] { cv.wait(lock, [] { return false; }); });
+        EXPECT_TRUE(lock.owns_lock());
+        EXPECT_TRUE(mu.locked());
+        // A second wait while shutting down must leave ownership intact.
+        expect_error(EPERM, [&] { cv.wait_for(lock, 1s); });
+        EXPECT_TRUE(mu.locked());
+    });
+    interrupt_waiter([&] {
+        Lock lock(mu);
+        EXPECT_EQ(std::cv_status::no_timeout, cv.wait_for(lock, 1s));
+        EXPECT_TRUE(lock.owns_lock());
+    }, false);
+    EXPECT_FALSE(mu.locked());
+}
+
+TEST(std, shared_mutex) {
+    photon_std::shared_timed_mutex mu;
+    using Reader = photon_std::shared_lock<decltype(mu)>;
+    using Writer = photon_std::unique_lock<decltype(mu)>;
+    {
+        Reader first(mu);
+        photon_std::thread other([&] {
+            Writer writer(mu, std::defer_lock);
+            EXPECT_FALSE(writer.try_lock_for(0us));
+            EXPECT_FALSE(writer.try_lock_for(1ms));
+            Reader second(mu, std::try_to_lock);
+            EXPECT_TRUE(second.owns_lock());
+        });
+        other.join();
+        interrupt_waiter([&] { expect_error(EPERM, [&] { Writer writer(mu); }); });
+    }
+    {
+        Writer writer(mu);
+        retry_interrupted([&] {
+            Reader reader(mu, std::defer_lock);
+            EXPECT_FALSE(reader.try_lock_for(0us));
+            reader.lock();
+            EXPECT_TRUE(reader.owns_lock());
+        }, [&] { writer.unlock(); });
+    }
+    Reader reader(mu, std::chrono::steady_clock::now() + 1s);
+    EXPECT_TRUE(reader.owns_lock());
+}
+
+TEST(std, future_timeout_and_consumption) {
+    photon_std::promise<std::unique_ptr<int>> p;
+    auto f = p.get_future();
+    EXPECT_THROW(p.get_future(), std::future_error);
+    EXPECT_EQ(std::future_status::timeout, f.wait_for(0us));
+    EXPECT_EQ(std::future_status::timeout, f.wait_for(1ms));
+    interrupt_waiter([&] { expect_error(EPERM, [&] { f.wait(); }); });
+    EXPECT_TRUE(f.valid());
+    photon_std::thread producer([&] { p.set_value(std::make_unique<int>(42)); });
+    EXPECT_EQ(std::future_status::ready, f.wait_for(1s));
+    EXPECT_EQ(std::future_status::ready, f.wait_for(0us));
+    EXPECT_EQ(42, *f.get());
+    EXPECT_FALSE(f.valid());
+    EXPECT_THROW(f.get(), std::future_error);
+    producer.join();
+}
+
+TEST(std, future_abandon_and_exception) {
+    photon_std::promise<void> p;
+    auto f = p.get_future();
+    photon_std::thread producer([&] { p = photon_std::promise<void>(); });
+    EXPECT_THROW(f.get(), std::future_error);
+    EXPECT_FALSE(f.valid());
+    producer.join();
+    auto next = p.get_future();
+    p.set_exception(std::make_exception_ptr(std::runtime_error("failed")));
+    EXPECT_THROW(next.get(), std::runtime_error);
+    EXPECT_FALSE(next.valid());
+}
+
+TEST(std, future_retry_and_references) {
+    struct Value {
+        int n;
+        explicit Value(int v) : n(v) {
+            if (!v) throw std::runtime_error("invalid");
+        }
+    };
+    photon_std::promise<Value> p;
+    auto f = p.get_future();
+    EXPECT_THROW(p.set_value(0), std::runtime_error);
+    EXPECT_EQ(std::future_status::timeout, f.wait_for(0us));
+    p.set_value(42);
+    EXPECT_THROW(p.set_value(1), std::future_error);
+    EXPECT_EQ(42, f.get().n);
+
+    photon_std::promise<int&> ref;
+    auto result = ref.get_future();
+    int n = 1;
+    ref.set_value(n);
+    EXPECT_EQ(&n, &result.get());
+}
+
+TEST(std, future_cross_context) {
+    photon_std::promise<int> p;
+    auto f = p.get_future();
+    std::thread producer([&] { p.set_value(42); });
+    EXPECT_EQ(42, f.get());
+    producer.join();
+
+    photon_std::promise<void> done;
+    auto result = done.get_future();
+    photon::semaphore timed_out;
+    std::thread consumer([&] {
+        EXPECT_EQ(std::future_status::timeout, result.wait_for(1ms));
+        timed_out.signal(1);
+        result.get();
+        EXPECT_FALSE(result.valid());
+    });
+    EXPECT_EQ(0, timed_out.wait(1));
+    done.set_value();
+    consumer.join();
+}
+
+} // namespace
+
 int main(int argc, char** arg) {
     photon::init(photon::INIT_EVENT_DEFAULT, 0);
     DEFER(photon::fini());

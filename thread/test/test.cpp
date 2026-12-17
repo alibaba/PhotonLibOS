@@ -1537,6 +1537,26 @@ TEST(smp, semaphore)
     EXPECT_EQ(args.sem.m_count, n*n*n*n*n + n/2ULL);
 }
 
+TEST(sleep_defer, shutdown_caps_sleep_and_preserves_callback) {
+    int calls = 0;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, thread_usleep_defer(1000000, [&] { ++calls; }));
+        EXPECT_EQ(EPERM, errno);
+        EXPECT_EQ(-1, thread_usleep(1000000));
+        EXPECT_EQ(EPERM, errno);
+    });
+    auto join = thread_enable_join(th);
+    thread_shutdown(th);
+    for (int i = 0; i < 2; ++i) {
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        EXPECT_LE(th->ts_wakeup, photon::now + 10000);
+        thread_resume(th);
+    }
+    thread_join(join);
+    EXPECT_EQ(1, calls);
+}
+
 TEST(sleep_defer, basic) {
     for (int i = 0; i < 1000; i++) {
         auto start = photon::now;
