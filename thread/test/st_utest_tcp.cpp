@@ -5,6 +5,7 @@
 
 // #include <st.h>
 #include <assert.h>
+#include <poll.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -73,6 +74,22 @@ void* tcp_client(void* /*arg*/)
     ST_ASSERT_ERROR(r0, r0, "Connect to server");
 
     return NULL;
+}
+
+TEST(TcpTest, PollZeroTimeout)
+{
+    pollfd pds[32];
+    for (auto& p : pds) {
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        p = {fds[0], POLLIN, 0};
+        ::close(fds[1]);
+    }
+    EXPECT_EQ(32, st_poll(pds, 32, 0));
+    for (auto& p : pds) {
+        EXPECT_TRUE(p.revents & (POLLIN | POLLHUP));
+        ::close(p.fd);
+    }
 }
 
 TEST(TcpTest, TcpConnection)
