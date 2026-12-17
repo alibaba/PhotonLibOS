@@ -280,26 +280,20 @@ struct JHandler : public BaseReaderHandler<UTF8<>, JHandler> {
     }
 };
 
-// As the text is not guaranteed to be null-terminated, we locate the
-// last trailer (followed by white spaces only) to bound the parsers.
-static char* find_trail(estring_view text, char header, char trailer) {
-    auto i = text.rfind(trailer);
-    if (i == estring_view::npos)
+// As the text is not guaranteed to be null-terminated, locate the root's
+// closing delimiter (followed by white spaces only) to bound the XML parser.
+// XML permits '>' inside text and attribute values, so counting angle brackets
+// would reject valid documents.
+static char* find_trail(estring_view text, char trailer) {
+    size_t i = text.size();
+    while (i > 0 && isspace((unsigned char)text[i - 1]))
+        --i;
+    if (i == 0 || text[i - 1] != trailer)
         LOG_ERROR_RETURN(EINVAL, nullptr, "no trailer found");
-    for (char c: text.substr(i+1))
-        if (!isspace(c))
-            LOG_ERROR_RETURN(EINVAL, nullptr, "illegal character after trailer");
-    size_t k = 0;
-    for (char c: text.substr(0, i+1)) {
+    for (char c: text)
         if (!c)
             LOG_ERROR_RETURN(EINVAL, nullptr, "unexpected '\\0'");
-        if (c == header) ++k;
-        else if (c == trailer)
-                if (k-- == 0) goto failed;
-    }
-    if (k != 0) failed:
-        LOG_ERROR_RETURN(EINVAL, nullptr, "unbalanced header/trailer");
-    return (char*)&text[i];
+    return (char*)&text[i - 1];
 }
 
 static NodeImpl* parse_json(char* text, size_t size, int flags) {
@@ -362,7 +356,7 @@ public:
 };
 
 static NodeImpl* parse_xml(char* text, size_t size, int flags) {
-    auto trail = find_trail({text, size}, '<', '>');
+    auto trail = find_trail({text, size}, '>');
     if (!trail) return nullptr;
     // rapidxml requires the text to be null-terminated, so we shift the '>'
     // of the root's closing tag left by one char, overwriting the last char

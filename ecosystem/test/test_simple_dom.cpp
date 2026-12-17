@@ -241,6 +241,27 @@ TEST(simple_dom, json_string_braces) {
     EXPECT_EQ(doc["}"], "{");
 }
 
+TEST(simple_dom, xml_text_with_greater_than) {
+    const std::vector<std::string> texts = {
+        R"(<root>1 > 0</root>)",
+        R"(<root value="1 > 0"></root>)",
+        R"(<root><child>left > right</child></root>)",
+        R"(<root><!-- left < right -->ok</root>)",
+        R"(<root><![CDATA[left < right]]></root>)",
+    };
+    for (const auto& text : texts) {
+        SCOPED_TRACE(text);
+        auto doc = parse_copy(text.data(), text.size(), DOC_XML);
+        ASSERT_TRUE(doc);
+    }
+
+    const auto text = std::string(R"(<root value="1 > 0">1 > 0</root>)");
+    auto doc = parse_copy(text.data(), text.size(), DOC_XML);
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc["root"].value(), "1 > 0");
+    EXPECT_EQ(doc["root"].get_attributes()["value"], "1 > 0");
+}
+
 TEST(simple_dom, illegal_formats) {
     auto ck_parse_copy = [](const std::vector<string>& formats, int type) {
         for (const auto& s : formats) {
