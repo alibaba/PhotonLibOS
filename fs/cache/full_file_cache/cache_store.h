@@ -100,8 +100,6 @@ protected:
     // Guards filledRanges_. Held only across in-memory std::map ops.
     photon::spinlock filledRangesLock_;
 
-    // Sizes the media file on the first write, then writes under the range lock;
-    // the caller updates the LRU and accounts the on-disk size.
     ssize_t do_pwritev(const struct iovec *iov, int iovcnt, off_t offset);
 
     void addFilledRange(off_t offset, size_t size);

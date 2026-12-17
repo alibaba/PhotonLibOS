@@ -59,10 +59,10 @@ ICacheStore::try_preadv_result FileCacheStore::try_preadv2(const struct iovec *i
   auto seq = evict_seq_.load(std::memory_order_acquire);
   auto rst = this->ICacheStore::try_preadv2(iov, iovcnt, offset, flags);
   if (rst.refill_size == 0) {
-    // A truncation overlapping the preadv may have zeroed the data: report a miss.
     std::atomic_thread_fence(std::memory_order_acquire);
     auto seq_end = evict_seq_.load(std::memory_order_relaxed);
     if ((seq & 1) || seq_end != seq) {
+      // The truncation may have zeroed the pages preadv was reading: report a miss.
       rst.refill_size = (size_t)-1;
       rst.refill_offset = -1;
     }
@@ -98,10 +98,14 @@ ssize_t FileCacheStore::do_pwritev(const struct iovec *iov, int iovcnt, off_t of
     ScopedRangeLock lock(rangeLock_, 0, -1ULL);
     if (!lruEntry->truncate_done) {
       // actual_size_ may have been lowered below the file size, so this can zero pages.
-      EvictSeqGuard evicting(evict_seq_);
+      EvictSeqGuard mutating(evict_seq_);
       ret = localFile_->ftruncate(actual_size_);
-      if (ret)
+      if (ret) {
         LOG_ERRNO_RETURN(0, -1, "failed to truncate media file: ", VALUE(ret));
+      }
+      if (!fiemapSupported_) {
+        removeFilledRange(actual_size_, static_cast<size_t>(-1));
+      }
       lruEntry->truncate_done = true;
     }
   }
@@ -109,9 +113,7 @@ ssize_t FileCacheStore::do_pwritev(const struct iovec *iov, int iovcnt, off_t of
     ScopedRangeLock lock(rangeLock_, offset, view.sum());
     SCOPE_AUDIT_THRESHOLD(10ULL * 1000, "file:write", AU_FILEOP("", offset, ret));
     ret = localFile_->pwritev(iov, iovcnt, offset);
-  }
-  if (ret > 0) {
-    if (!fiemapSupported_) addFilledRange(offset, ret);
+    if (ret > 0 && !fiemapSupported_) addFilledRange(offset, ret);
   }
   return ret;
 }
