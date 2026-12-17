@@ -3008,6 +3008,55 @@ TEST(qrwlock, BargingAndInterruptedRetry) {
     EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
+TEST(qrwlock, ReleaseFinishesQueueAccessBeforeReacquisition) {
+    qrwlock mtx;
+    photon::semaphore held, release;
+    auto owner = spawn_vcpu(0, [&] {
+        EXPECT_EQ(0, mtx.lock(WLOCK));
+        held.signal(1);
+        release.wait(1);
+        EXPECT_EQ(0, mtx.unlock());
+    });
+    held.wait(1);
+    {
+        // Suspend a slow writer between registration and its retry. The
+        // owner cannot finish checking the queue until this guard drops.
+        SCOPED_LOCK(mtx.cv_unique.q.lock);
+        mtx.lock_state.fetch_add(qrwlock::WAITER);
+        release.signal(1);
+        while ((mtx.lock_state.load() & qrwlock::OWNER_MASK) == qrwlock::WRITE_LOCKED)
+            spin_wait();
+        EXPECT_EQ(-1, mtx.try_lock(WLOCK));
+        EXPECT_EQ(-1, mtx.try_lock(RLOCK));
+        mtx.lock_state.fetch_sub(qrwlock::WAITER);
+    }
+    owner.join();
+    EXPECT_EQ(0, mtx.try_lock(WLOCK));
+    EXPECT_EQ(0, mtx.unlock());
+}
+
+TEST(qrwlock, ExpiredRetryDoesNotRequeue) {
+    for (int mode : {RLOCK, WLOCK}) {
+        qrwlock mtx;
+        ASSERT_EQ(0, mtx.lock(WLOCK));
+        auto th = thread_create11([&] {
+            EXPECT_EQ(-1, mtx.lock(mode, 10000));
+            EXPECT_EQ(ETIMEDOUT, errno);
+        });
+        auto join = thread_enable_join(th);
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        // Remove the waiter from the timer heap before its deadline.
+        // It then loses the retry after the original deadline has passed.
+        thread_interrupt(th, -1);
+        while (photon::__update_now() < th->ts_wakeup) spin_wait();
+        thread_yield_to(th);
+        EXPECT_EQ(DONE, thread_stat(th));
+        thread_join(join);
+        EXPECT_EQ(0, mtx.unlock());
+    }
+}
+
 TEST(qrwlock, ReaderSlotReopensBeforeLastUnlock) {
     qrwlock mtx;
     constexpr auto limit = qrwlock::MAX_SHARED_LOCK_COUNT;

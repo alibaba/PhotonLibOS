@@ -168,11 +168,15 @@ the woken waiter must compete again.
 
 One atomic word holds the owner state and the number of registered slow
 paths. An uncontended unlock skips both wait queues. A contender registers
-under its queue lock and retries before sleeping. Unlock either precedes
-registration, making the released state visible to the retry, or observes
-the registration and checks for waiters. A registration survives retries
-and ends on acquisition, timeout or interruption. The original deadline
-applies across retries.
+and retries under its queue lock before sleeping. Each failed retry checks
+the original deadline before rejoining the queue.
+
+When a release can wake registered waiters, the owner temporarily sets
+`RELEASING`. It selects and pins the waiters, drops the queue locks and
+then publishes the new owner count. A contender that encounters this
+transition releases its queue lock and retries. Once the new owner count
+is visible, the releaser accesses only the detached waiters. A subsequent
+owner can safely unlock and destroy the lock once all other users are done.
 
 At the limit of 65,536 concurrent read acquisitions, the first release
 reopens capacity for readers even if other readers still hold the lock.

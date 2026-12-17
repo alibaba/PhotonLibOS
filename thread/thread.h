@@ -626,11 +626,12 @@ namespace photon
     protected:
         static constexpr uint64_t MAX_SHARED_LOCK_COUNT = 1ULL << 16;
         static constexpr uint64_t WRITE_LOCKED = MAX_SHARED_LOCK_COUNT + 1;
+        static constexpr uint64_t RELEASING = WRITE_LOCKED + 1;
         static constexpr uint64_t WAITER = 1ULL << 17;
         static constexpr uint64_t OWNER_MASK = WAITER - 1;
 
-        // Low bits hold the reader count or WRITE_LOCKED. Upper bits count
-        // registered slow paths. A waiter never blocks a fast acquisition.
+        // Low bits hold the reader count, WRITE_LOCKED or RELEASING.
+        // Registered slow paths in the upper bits do not prevent barging.
         std::atomic<uint64_t> lock_state{0};
         photon::condition_variable cv_shared;
         photon::condition_variable cv_unique;
@@ -639,7 +640,7 @@ namespace photon
         int lock_slow(int mode, Timeout timeout);
         template<bool CancelOnShutdown>
         int lock_slow(int mode, Timeout timeout);
-        void wake_waiters(uint64_t owners);
+        void unlock_slow(uint64_t remaining);
         int unlock_error();
 
     public:
@@ -665,18 +666,26 @@ namespace photon
         }
 
         int unlock() {
-            auto owners = lock_state.load(std::memory_order_relaxed) & OWNER_MASK;
-            if (owners == 0) return unlock_error();
-            // The caller's ownership keeps the mode stable. Only the RMW
-            // can tell whether this is the last reader or a waiter arrived.
-            auto decrement = owners == WRITE_LOCKED ? WRITE_LOCKED : 1;
-            auto prev = lock_state.fetch_sub(decrement, std::memory_order_release);
-            if (prev >= WAITER) {
-                owners = prev & OWNER_MASK;
-                if (owners == 1 || owners >= MAX_SHARED_LOCK_COUNT)
-                    wake_waiters(owners);
+            auto state = lock_state.load(std::memory_order_relaxed);
+            while (true) {
+                auto owners = state & OWNER_MASK;
+                if (unlikely(owners == 0)) return unlock_error();
+                if (unlikely(owners == RELEASING)) {
+                    // Another reader is reopening a saturated reader set.
+                    spin_wait();
+                    state = lock_state.load(std::memory_order_relaxed);
+                    continue;
+                }
+                auto remaining = owners == WRITE_LOCKED ? 0 : owners - 1;
+                bool wake = state >= WAITER &&
+                            (!remaining || owners == MAX_SHARED_LOCK_COUNT);
+                auto next = state - owners + (wake ? RELEASING : remaining);
+                if (lock_state.compare_exchange_weak(state, next,
+                        std::memory_order_release, std::memory_order_relaxed)) {
+                    if (wake) unlock_slow(remaining);
+                    return 0;
+                }
             }
-            return 0;
         }
     };
 

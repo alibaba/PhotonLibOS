@@ -2222,28 +2222,33 @@ insert_list:
     int qrwlock::lock_slow(int mode, Timeout timeout) {
         auto& cv = mode == WLOCK ? cv_unique : cv_shared;
         auto q = (thread_list*)&cv.q;
-        // Register under the same queue lock used by notify. If unlock
-        // precedes this RMW, the retry observes the release or a later
-        // owner. Otherwise the releaser sees our registration and must
-        // take the queue lock before it can pass the new sleeper.
-        q->lock.lock();
+        // Register before checking ownership. A concurrent release either
+        // precedes this RMW or sees our registration and checks the queues.
         lock_state.fetch_add(WAITER, std::memory_order_relaxed);
         DEFER(lock_state.fetch_sub(WAITER, std::memory_order_relaxed));
         while (true) {
-            if (try_lock(mode) == 0) {
-                q->lock.unlock();
-                return 0;
+            locker<spinlock> guard(q->lock);
+            // A releaser may already have scanned this queue. Drop the
+            // queue lock so it can finish before retrying admission.
+            auto owners = lock_state.load(std::memory_order_relaxed) & OWNER_MASK;
+            if (try_lock(mode) == 0) return 0;
+            if (timeout.expiration() != UINT64_MAX &&
+                __update_now() >= timeout.expiration()) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (unlikely(owners == RELEASING)) {
+                guard.unlock();
+                spin_wait();
+                continue;
             }
             auto r = prepare_usleep(timeout, q, {}, true, CancelOnShutdown);
-            q->lock.unlock();
+            guard.unlock();
             if (CancelOnShutdown && !r.from) return -1;
             switch_context(r.from, r.to);
             assert(!r.from->waitq);
             int ret = waitq_translate_errno(r.from->set_error_number());
-            // A wakeup offers another attempt, never ownership. Keep the
-            // registration across retries and use the original deadline.
             if (ret < 0 || try_lock(mode) == 0) return ret;
-            q->lock.lock();
         }
     }
 
@@ -2252,11 +2257,30 @@ insert_list:
     }
     template int qrwlock::lock_slow<true>(int, Timeout);
 
-    void qrwlock::wake_waiters(uint64_t owners) {
-        // At saturation readers can proceed while a writer still cannot.
-        // Several slots may have opened before we reach the queue.
-        if (owners == MAX_SHARED_LOCK_COUNT || !cv_unique.notify_one())
-            cv_shared.notify_all();
+    void qrwlock::unlock_slow(uint64_t remaining) {
+        thread_list ready;
+        auto select = [&](thread_list* queue, bool one) {
+            while (true) {
+                locker<spinlock> guard(queue->lock);
+                while (auto th = queue->front()) {
+                    if (!take_waiter(queue, th)) break;
+                    ready.push_back(th);
+                    if (one) return;
+                }
+                if (queue->empty()) return;
+                guard.unlock();
+                spin_wait();
+            }
+        };
+        // Only readers can use a reopened slot at the reader limit.
+        if (!remaining) select((thread_list*)&cv_unique.q, true);
+        if (ready.empty()) select((thread_list*)&cv_shared.q, false);
+
+        // The next owner may immediately unlock and destroy this object.
+        // Preserve concurrent registrations and touch only pinned threads
+        // after publishing the new owner count.
+        lock_state.fetch_sub(RELEASING - remaining, std::memory_order_release);
+        if (!ready.empty()) resume_pinned(ready, -1);
     }
 
     int qrwlock::unlock_error() {
