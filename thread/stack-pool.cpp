@@ -34,6 +34,7 @@ limitations under the License.
 #include <photon/thread/arch.h>
 #include <photon/thread/stack-allocator.h>
 #include <photon/thread/thread.h>
+#include "asan.h"
 
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
@@ -209,6 +210,9 @@ public:
         auto m = meta_of(stack_ptr, size);
         void* base = m->mmap_base;
         size_t len = m->mmap_len;
+        // Clear any ASan poison before munmap: older ASan runtimes do not
+        // intercept munmap, so stale shadow bytes would leak to later mmaps.
+        ASAN_UNPOISON_STACK(stack_ptr, size);
         munmap(base, len);
         total_mapped.fetch_sub(len, std::memory_order_relaxed);
     }
@@ -408,6 +412,7 @@ public:
         auto& c = classes[ci];
         note_live(size, -1, ci);
         if (opt.wipe_bytes) wipe(stack_ptr, size);
+        ASAN_POISON_STACK(stack_ptr, size);
         if (opt.paranoid) mprotect((char*)stack_ptr + PAGE_SIZE,
                                    size - PAGE_SIZE, PROT_NONE);
         // Free path runs in the die-defer context: never allocate here. Use an
@@ -499,6 +504,7 @@ public:
         if (opt.paranoid)
             mprotect((char*)stack_ptr + PAGE_SIZE, size - PAGE_SIZE,
                      PROT_READ | PROT_WRITE);
+        ASAN_UNPOISON_STACK(stack_ptr, size);
         note_live(size, +1, ci);
         return stack_ptr;
     }
@@ -507,7 +513,9 @@ public:
         size_t w = opt.wipe_bytes;
         if (w > size - PAGE_SIZE) w = size - PAGE_SIZE;
         // Top of the stack (high addresses) holds the most sensitive state.
-        memset((char*)stack_ptr + size - w, 0, w);
+        char* top = (char*)stack_ptr + size - w;
+        ASAN_UNPOISON_STACK(top, w);
+        memset(top, 0, w);
     }
 
     void note_live(size_t size, int delta, uint32_t ci) {
