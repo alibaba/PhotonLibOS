@@ -56,15 +56,32 @@ FileCacheStore::~FileCacheStore() {
 
 ICacheStore::try_preadv_result FileCacheStore::try_preadv2(const struct iovec *iov, int iovcnt,
                                                            off_t offset, int flags) {
-  photon::scoped_rwlock rl(rw_lock_, photon::RLOCK);
-  return this->ICacheStore::try_preadv2(iov, iovcnt, offset, flags);
+  auto seq = evict_seq_.load(std::memory_order_acquire);
+  auto rst = this->ICacheStore::try_preadv2(iov, iovcnt, offset, flags);
+  if (rst.refill_size == 0) {
+    // A truncation overlapping the preadv may have zeroed the data: report a miss.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    auto seq_end = evict_seq_.load(std::memory_order_relaxed);
+    if ((seq & 1) || seq_end != seq) {
+      rst.refill_size = (size_t)-1;
+      rst.refill_offset = -1;
+    }
+  }
+  return rst;
 }
 
 ssize_t FileCacheStore::do_preadv2(const struct iovec *iov, int iovcnt, off_t offset, int flags) {
   // TODO(suoshi.yf): maybe a new interface for updating lru is better for avoiding
   // multiple cacheStore preadvs but cacheFile preadv only once
   ssize_t ret = 0;
-  cachePool_->updateLru(iterator_);
+  auto now = photon::now;
+  auto prev = last_lru_touch_.load(std::memory_order_relaxed);
+  if (!prev || now >= prev + kReadTouchLruIntervalUs) {
+    // Only one reader per interval takes the pool lock.
+    if (last_lru_touch_.compare_exchange_strong(prev, now)) {
+      cachePool_->updateLru(iterator_);
+    }
+  }
   SCOPE_AUDIT_THRESHOLD(1ULL * 1000, "file:read", AU_FILEOP("", offset, ret));
   ret = localFile_->preadv(iov, iovcnt, offset);
   return ret;
@@ -78,15 +95,16 @@ ssize_t FileCacheStore::do_pwritev(const struct iovec *iov, int iovcnt, off_t of
   if (!lruEntry->truncate_done) {
     // Must not interleave with writes: a concurrent first writer could otherwise
     // truncate the file after another writer has written, discarding that data.
-    photon::scoped_rwlock wl(rw_lock_, photon::WLOCK);
+    ScopedRangeLock lock(rangeLock_, 0, -1ULL);
     if (!lruEntry->truncate_done) {
+      // actual_size_ may have been lowered below the file size, so this can zero pages.
+      EvictSeqGuard evicting(evict_seq_);
       ret = localFile_->ftruncate(actual_size_);
       if (ret)
         LOG_ERRNO_RETURN(0, -1, "failed to truncate media file: ", VALUE(ret));
       lruEntry->truncate_done = true;
     }
   }
-  photon::scoped_rwlock rl(rw_lock_, photon::RLOCK);
   {
     ScopedRangeLock lock(rangeLock_, offset, view.sum());
     SCOPE_AUDIT_THRESHOLD(10ULL * 1000, "file:write", AU_FILEOP("", offset, ret));
@@ -94,8 +112,6 @@ ssize_t FileCacheStore::do_pwritev(const struct iovec *iov, int iovcnt, off_t of
   }
   if (ret > 0) {
     if (!fiemapSupported_) addFilledRange(offset, ret);
-    cachePool_->updateLru(iterator_);
-    cachePool_->updateSpace(iterator_, localFile_);
   }
   return ret;
 }
@@ -107,6 +123,12 @@ ssize_t FileCacheStore::do_pwritev2(const struct iovec *iov, int iovcnt, off_t o
   }
 
   auto ret = do_pwritev(iov, iovcnt, offset);
+  // Account before recycling: eviction relies on totalUsed_, and must not pick
+  // the file just written as its victim.
+  if (ret > 0) {
+    cachePool_->updateLru(iterator_);
+    cachePool_->updateSpace(iterator_, localFile_);
+  }
   if ((ret < 0 && ENOSPC == errno) || cacheIsFull()) {
     cachePool_->forceRecycle();
   }
@@ -186,6 +208,9 @@ int FileCacheStore::stat(CacheStat* stat) {
 
 int FileCacheStore::evict(off_t offset, size_t count, int flags) {
   int ret;
+  // Exclude in-flight fiemap queries and writes on the range from the removal.
+  ScopedRangeLock lock(rangeLock_, offset, count);
+  EvictSeqGuard evicting(evict_seq_);
   if (static_cast<size_t>(-1) == count) {
     ret = localFile_->ftruncate(offset);
   } else {
