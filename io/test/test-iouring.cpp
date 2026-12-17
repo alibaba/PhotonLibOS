@@ -17,9 +17,11 @@ limitations under the License.
 #include <sys/time.h>
 #include <sys/eventfd.h>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <memory>
 #include <unordered_map>
 #include <gflags/gflags.h>
 #include <photon/io/fd-events.h>
@@ -33,10 +35,12 @@ limitations under the License.
 #include <photon/thread/thread11.h>
 #include <photon/thread/workerpool.h>
 #include <photon/io/iouring-wrapper.h>
+#include <photon/net/socket.h>
 #include <photon/common/alog.h>
 #include <photon/photon.h>
 #include "../../test/gtest.h"
 #include "../../test/ci-tools.h"
+#include "../reset_handle.h"
 
 #ifdef PHOTON_URING
 // Compile only the internal engine in this translation unit. Its anonymous
@@ -669,6 +673,99 @@ TEST(uring_cmd, cmd_len_bound) {
     errno = 0;
     EXPECT_EQ(-1, iouring_uring_cmd(fd, 0, cmd, 17, {}, nullptr));
     EXPECT_EQ(EINVAL, errno);
+}
+
+TEST(iouring_socket, ready_and_pending_io) {
+    // Install the ring after init so the CI engine override cannot replace it.
+    ASSERT_EQ(0, photon::init(INIT_EVENT_NONE, INIT_IO_NONE));
+    DEFER(photon::fini());
+    ASSERT_EQ(0, fd_events_init(new_iouring_master_engine()));
+
+    using namespace photon::net;
+    std::unique_ptr<ISocketServer> server(new_tcp_socket_server());
+    std::unique_ptr<ISocketClient> client(new_iouring_tcp_client());
+    ASSERT_NE(nullptr, server);
+    ASSERT_NE(nullptr, client);
+    ASSERT_EQ(0, server->bind_v4localhost());
+    ASSERT_EQ(0, server->listen());
+    client->timeout(2000000);
+    std::unique_ptr<ISocketStream> sock(client->connect(server->getsockname()));
+    ASSERT_NE(nullptr, sock);
+    std::unique_ptr<ISocketStream> peer(server->accept());
+    ASSERT_NE(nullptr, peer);
+    peer->timeout(2000000);
+
+    char buf[4] = {};
+    iovec iov[] = {{buf + 1, 1}, {nullptr, 0}, {buf + 2, 1}};
+    ASSERT_EQ(-1, sock->recv(buf, 1, MSG_DONTWAIT));
+    ASSERT_EQ(EAGAIN, errno);
+
+    ASSERT_EQ(3, peer->write("abc", 3));
+    ASSERT_EQ(1, sock->recv(buf, 1, MSG_PEEK));
+    ASSERT_EQ('a', buf[0]);
+
+    auto switches = get_vcpu()->switch_count;
+    ASSERT_EQ(1, sock->recv(buf, 1));
+    ASSERT_EQ(2, sock->readv(iov, 3));
+    EXPECT_EQ(switches, get_vcpu()->switch_count);
+    ASSERT_EQ(1, sock->send(buf, 1));
+    ASSERT_EQ(2, sock->writev(iov, 3));
+    ASSERT_EQ(3, peer->read(buf, 3));
+    EXPECT_STREQ("abc", buf);
+
+    // Work done without yielding before recv must not use up its timeout
+    // when the non-blocking attempt falls back to the ring.
+    using namespace std::chrono;
+    sock->timeout(10000);
+    auto start = steady_clock::now();
+    while (steady_clock::now() - start < milliseconds(10)) {}
+    start = steady_clock::now();
+    ASSERT_EQ(-1, sock->recv(buf, 1));
+    ASSERT_EQ(ETIMEDOUT, errno);
+    EXPECT_GE(duration_cast<microseconds>(steady_clock::now() - start).count(), 10000);
+    sock->timeout(client->timeout());
+
+    // A pending receive must not block a write on the same stream.
+    char reply = 0;
+    auto reader = thread_create11([&] { EXPECT_EQ(1, sock->recv(&reply, 1)); });
+    ASSERT_NE(nullptr, reader);
+    auto join = thread_enable_join(reader);
+    EXPECT_EQ(0, thread_yield_to(reader));
+    EXPECT_EQ(SLEEPING, thread_stat(reader));
+    EXPECT_EQ(1, sock->write("x", 1));
+    EXPECT_EQ(1, peer->read(buf, 1));
+    EXPECT_EQ('x', buf[0]);
+    EXPECT_EQ(1, peer->write("y", 1));
+    thread_join(join);
+    EXPECT_EQ('y', reply);
+
+    ASSERT_EQ(1, peer->write("m", 1));
+    auto writer = thread_create11([&] { EXPECT_EQ(1, peer->write("n", 1)); });
+    ASSERT_NE(nullptr, writer);
+    join = thread_enable_join(writer);
+    EXPECT_EQ(2, sock->recv(buf, 2, MSG_WAITALL));
+    thread_join(join);
+    EXPECT_EQ('m', buf[0]);
+    EXPECT_EQ('n', buf[1]);
+
+    // Even a fully buffered stream must give a runnable peer a turn.
+    ASSERT_EQ(1, peer->write("p", 1));
+    bool ran = false;
+    auto other = thread_create11([&] { ran = true; });
+    ASSERT_NE(nullptr, other);
+    join = thread_enable_join(other);
+    EXPECT_EQ(1, sock->recv(buf, 1));
+    EXPECT_TRUE(ran);
+    thread_join(join);
+    ASSERT_EQ(0, peer->shutdown(ShutdownHow::Write));
+    EXPECT_EQ(0, sock->recv(buf, 1));
+
+    // After a reset the OS fd still works, but its fixed slot is gone.
+    if (iouring_register_files_enabled()) {
+        reset_all_handle();
+        EXPECT_EQ(-1, sock->recv(buf, 1));
+        EXPECT_EQ(EBADF, errno);
+    }
 }
 
 // Drives every iouring_* entry point that reaches a ring through get_ring, and
