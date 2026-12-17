@@ -120,7 +120,7 @@ void print_heap(SleepQueue& sleepq)
     LOG_INFO("    ");
     int i = 0, k = 1;
     for (auto it : sleepq.q) {
-        printf("%llu(%d)", (unsigned long long)it->ts_wakeup, it->idx);
+        printf("%llu(%d)", (unsigned long long)it->ts_wakeup, it->idx.load());
         i++;
         if (i == k) {
             printf("\n");
@@ -1173,6 +1173,31 @@ TEST(smp, interrupt_between_arm_and_wait) {
     }
 }
 
+TEST(smp, notification_during_sleep) {
+    auto cpu = CURRENT->get_vcpu();
+    CountingEngine engine;
+    auto saved = cpu->master_event_engine;
+    cpu->master_event_engine = &engine;
+    DEFER(cpu->master_event_engine = saved);
+
+    photon::condition_variable cv;
+    std::vector<join_handle*> joins;
+    for (int i = 0; i < 8; ++i) {
+        joins.push_back(thread_enable_join(thread_create11([&] {
+            EXPECT_EQ(0, cv.wait_no_lock(1000000));
+        })));
+    }
+    thread_yield();
+    std::thread sender([&] {
+        EXPECT_TRUE(engine.wait_until_armed());
+        EXPECT_EQ(8, cv.notify_all());
+    });
+    EXPECT_TRUE(cpu->wait_for_work(1000000));
+    sender.join();
+    EXPECT_EQ(1, engine.cancels.load());
+    for (auto join : joins) thread_join(join);
+}
+
 TEST(smp, waitq)
 {
     smp_args args;
@@ -1397,6 +1422,26 @@ TEST(smp, semaphore)
     std_threads_create_join(n, &photon_do,
         n*n, &test_smp_semaphore, &args);
     EXPECT_EQ(args.sem.m_count, n*n*n*n*n + n/2ULL);
+}
+
+TEST(sleep_defer, shutdown_caps_sleep_and_preserves_callback) {
+    int calls = 0;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, thread_usleep_defer(1000000, [&] { ++calls; }));
+        EXPECT_EQ(EPERM, errno);
+        EXPECT_EQ(-1, thread_usleep(1000000));
+        EXPECT_EQ(EPERM, errno);
+    });
+    auto join = thread_enable_join(th);
+    thread_shutdown(th);
+    for (int i = 0; i < 2; ++i) {
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        EXPECT_LE(th->ts_wakeup, photon::now + 10000);
+        thread_resume(th);
+    }
+    thread_join(join);
+    EXPECT_EQ(1, calls);
 }
 
 TEST(sleep_defer, basic) {
@@ -1872,6 +1917,78 @@ TEST(intrusive_list, split) {
     }
     EXPECT_EQ(3, cnt);
 
+}
+
+TEST(condition_variable, notify_as_soon_as_sleeping) {
+    photon::condition_variable cv;
+    auto waiter = CURRENT;
+    std::atomic<bool> stop{false};
+    // Once SLEEPING is visible, the notifier must find the first waiter
+    // even if the vCPU has not finished switching stacks.
+    std::thread notifier([&] {
+        for (int i = 0; !stop.load(); ++i) {
+            while (thread_stat(waiter) != SLEEPING) {
+                if (stop.load()) return;
+                spin_wait();
+            }
+            if (i % 2) {
+                ASSERT_EQ(1, cv.notify_all());
+            } else {
+                ASSERT_EQ(waiter, cv.notify_one());
+            }
+        }
+    });
+    DEFER({ stop = true; notifier.join(); });
+    for (int i = 0; i < 128; ++i) {
+        ASSERT_EQ(0, cv.wait_no_lock(1000000));
+        EXPECT_EQ(nullptr, cv.notify_one());
+        EXPECT_EQ(0, cv.notify_all());
+    }
+}
+
+TEST(condition_variable, notify_and_interrupt_reacquire_mutex) {
+    photon::condition_variable cv;
+    photon::mutex m(0);
+    int finished = 0;
+    auto waiter = [&](int reason) {
+        SCOPED_LOCK(m);
+        int ret = cv.wait(m);
+        int err = errno;
+        EXPECT_EQ(reason ? -1 : 0, ret);
+        if (reason) { EXPECT_EQ(reason, err); }
+        EXPECT_EQ(CURRENT, m.owner.load());
+        ++finished;
+    };
+    auto a = thread_create11(waiter, 0);
+    auto b = thread_create11(waiter, EINTR);
+    auto first = thread_enable_join(a);
+    auto second = thread_enable_join(b);
+    thread_yield();
+    {
+        SCOPED_LOCK(m);
+        EXPECT_EQ(a, cv.notify_one());
+        thread_interrupt(b, EINTR);
+        thread_yield();
+        EXPECT_EQ(0, finished);
+    }
+    thread_join(first);
+    thread_join(second);
+    EXPECT_EQ(2, finished);
+}
+
+TEST(interrupt, ready_preserves_first_reason) {
+    auto victim = thread_create11([] {
+        EXPECT_EQ(EINTR, thread_yield());
+        EXPECT_EQ(0, thread_yield());
+    });
+    auto join = thread_enable_join(victim);
+    thread_yield_to(victim);
+    ASSERT_EQ(states::READY, thread_stat(victim));
+    std::thread([&] {
+        thread_interrupt(victim, EINTR);
+        thread_interrupt(victim, ESHUTDOWN);
+    }).join();
+    thread_join(join);
 }
 
 TEST(interrupt, mutex) {

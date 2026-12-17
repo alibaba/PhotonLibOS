@@ -145,6 +145,46 @@ public:
 
 `thread_usleep_defer(timeout, defer, arg)` executes the `defer` callback immediately after the context switch. This is what lets `mutex::unlock()` release its internal spinlock while the thread is going to sleep — without an extra round-trip through the scheduler.
 
+### Notifications
+
+A condition variable notification can return immediately if the atomic
+queue head is null. A waiter joins the queue before publishing `SLEEPING`.
+For a nonempty queue the notifier rereads the head under the queue lock
+before accessing the waiter.
+
+Condition variable broadcasts and semaphore signals select eligible
+waiters under the queue lock. An interrupt or timeout can claim a waiter
+first. If the selector cannot lock that thread, it drops the queue lock
+before retrying. A condition variable waiter still reacquires its original
+lock before returning.
+
+### Remote wakeups
+
+Consecutive selected waiters on the same vCPU share one queue insertion
+critical section. No delivery waits for a future notification. The idler
+checks the standby queue and marks entry to its event engine under the
+same queue lock. If a remote wakeup arrives first, the idler skips the
+blocking wait. Otherwise the sender sees the armed engine and calls
+`cancel_wait()` after releasing the queue lock. An explicit interrupt of
+a remote sleeper and a migration use the same handshake. A zero-timeout
+I/O probe never arms the engine. Skipping a blocking wait leaves the I/O
+probe budget intact.
+
+If a remote batch starts with a synchronization wake (reason `-1`) and
+the vCPU goes idle before its next I/O probe, the idler checks for a quick
+handoff back. It does so only with sleepers and no finite timer. Each
+vCPU shares 128 checks across a burst, including successful checks. Once
+the budget runs out, the idler goes directly to the normal blocking wait
+protocol. A gap of at least 1 ms between eligible attempts restores the
+budget. This limits busy waiting during sustained traffic. A short burst
+can still delay the next I/O poll by up to 128 pause instructions and
+their associated checks.
+
+An interrupt of a READY thread preserves an existing nonzero wake reason.
+The interrupt and the next sleep serialize on the thread lock. Each yield
+clears the previous reason before publishing READY. Applications must
+finish remote notifications before tearing down the target event engine.
+
 ### Asymmetric spinlock
 
 The spinlock used inside the scheduler is optimized for the foreground vCPU accessing its own run queue (single atomic store) versus a background vCPU trying to migrate threads in (must check both flags).
