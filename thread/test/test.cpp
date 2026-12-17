@@ -3008,7 +3008,7 @@ TEST(qrwlock, BargingAndInterruptedRetry) {
     EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
-TEST(qrwlock, ReleaseFinishesQueueAccessBeforeReacquisition) {
+TEST(qrwlock, WakeReferenceSurvivesReacquisition) {
     qrwlock mtx;
     photon::semaphore held, release;
     auto owner = spawn_vcpu(0, [&] {
@@ -3022,15 +3022,17 @@ TEST(qrwlock, ReleaseFinishesQueueAccessBeforeReacquisition) {
         // Suspend a slow writer between registration and its retry. The
         // owner cannot finish checking the queue until this guard drops.
         SCOPED_LOCK(mtx.cv_unique.q.lock);
-        mtx.lock_state.fetch_add(qrwlock::WAITER);
+        mtx.register_waiter(true);
         release.signal(1);
-        while ((mtx.lock_state.load() & qrwlock::OWNER_MASK) == qrwlock::WRITE_LOCKED)
-            spin_wait();
-        EXPECT_EQ(-1, mtx.try_lock(WLOCK));
-        EXPECT_EQ(-1, mtx.try_lock(RLOCK));
-        mtx.lock_state.fetch_sub(qrwlock::WAITER);
+        while (mtx.lock_state.load() & qrwlock::OWNER_MASK) spin_wait();
+        EXPECT_EQ(0, mtx.try_lock(WLOCK));
+        mtx.register_waiter(false);
+        EXPECT_EQ(0, mtx.unlock());
+        // The earlier unlock still protects the queues from destruction.
+        EXPECT_EQ(1u, mtx.lock_state.load() / qrwlock::WAKE_REF);
     }
     owner.join();
+    EXPECT_EQ(0u, mtx.lock_state.load());
     EXPECT_EQ(0, mtx.try_lock(WLOCK));
     EXPECT_EQ(0, mtx.unlock());
 }
@@ -3055,6 +3057,29 @@ TEST(qrwlock, ExpiredRetryDoesNotRequeue) {
         thread_join(join);
         EXPECT_EQ(0, mtx.unlock());
     }
+}
+
+TEST(qrwlock, CancellationAtReaderLimitDisarmsBothWakeups) {
+    qrwlock mtx;
+    constexpr auto limit = qrwlock::MAX_SHARED_LOCK_COUNT;
+    for (uint64_t i = 0; i < limit; ++i)
+        ASSERT_EQ(0, mtx.try_lock(RLOCK));
+
+    // A reader can wake when a slot opens and a writer on final release.
+    // Cancelling the last waiter must disarm both future wakeups.
+    auto reader = thread_create11([&] {
+        EXPECT_EQ(-1, mtx.lock(RLOCK));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto join = thread_enable_join(reader);
+    thread_yield_to(reader);
+    EXPECT_EQ(2u, mtx.lock_state.load() / qrwlock::WAKE_REF);
+    thread_interrupt(reader, EINTR);
+    thread_join(join);
+    EXPECT_EQ(limit, mtx.lock_state.load());
+    for (uint64_t i = 0; i < limit; ++i)
+        ASSERT_EQ(0, mtx.unlock());
+    EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
 TEST(qrwlock, ReaderSlotReopensBeforeLastUnlock) {

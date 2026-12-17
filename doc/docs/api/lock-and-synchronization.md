@@ -166,20 +166,20 @@ the woken waiter must compete again.
 
 ### qrwlock
 
-One atomic word holds the owner state and the number of registered slow
-paths. An uncontended unlock skips both wait queues. A contender registers
-and retries under its queue lock before sleeping. Each failed retry checks
-the original deadline before rejoining the queue.
+One atomic word tracks ownership, registered waiters and references to
+the wait queues. A contender registers before retrying under its queue
+lock. It checks the original deadline before each new sleep.
 
-When a release can wake registered waiters, the owner temporarily sets
-`RELEASING`. It selects and pins the waiters, drops the queue locks and
-then publishes the new owner count. A contender that encounters this
-transition releases its queue lock and retries. Once the new owner count
-is visible, the releaser accesses only the detached waiters. A subsequent
-owner can safely unlock and destroy the lock once all other users are done.
+With both owners and waiters present, the lock reserves a reference for
+the final unlock. At the limit of 65,536 readers it reserves one more
+for the first reader slot to reopen. The last waiter to leave cancels
+only reservations for releases that have yet to happen.
 
-At the limit of 65,536 concurrent read acquisitions, the first release
-reopens capacity for readers even if other readers still hold the lock.
+An unlock that needs to wake waiters keeps its reference while selecting
+and pinning them. New owners can acquire the lock during selection.
+Destruction waits for outstanding references. The releaser drops its
+reference before notifying the detached waiters, so destruction never
+has to wait for an event engine call.
 
 The state encoding changed. Rebuild the library and all code sharing a
 `qrwlock` together, including callers using the inline fast paths.

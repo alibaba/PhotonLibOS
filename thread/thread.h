@@ -626,12 +626,16 @@ namespace photon
     protected:
         static constexpr uint64_t MAX_SHARED_LOCK_COUNT = 1ULL << 16;
         static constexpr uint64_t WRITE_LOCKED = MAX_SHARED_LOCK_COUNT + 1;
-        static constexpr uint64_t RELEASING = WRITE_LOCKED + 1;
         static constexpr uint64_t WAITER = 1ULL << 17;
         static constexpr uint64_t OWNER_MASK = WAITER - 1;
 
-        // Low bits hold the reader count, WRITE_LOCKED or RELEASING.
-        // Registered slow paths in the upper bits do not prevent barging.
+        static constexpr uint64_t WAKE_REF = 1ULL << 44;
+        static constexpr uint64_t WAITER_MASK = (WAKE_REF - 1) & ~OWNER_MASK;
+
+        // 17 owner bits, 27 waiter bits and 20 wake references. With
+        // waiters present, reserve one reference for the final unlock
+        // and another for the first release of a saturated reader set.
+        // An unlock keeps its reference until it finishes queue access.
         std::atomic<uint64_t> lock_state{0};
         photon::condition_variable cv_shared;
         photon::condition_variable cv_unique;
@@ -640,11 +644,17 @@ namespace photon
         int lock_slow(int mode, Timeout timeout);
         template<bool CancelOnShutdown>
         int lock_slow(int mode, Timeout timeout);
-        void unlock_slow(uint64_t remaining);
+        void register_waiter(bool add);
+        void unlock_slow(bool saturated);
         int unlock_error();
 
     public:
         qrwlock() = default;
+        ~qrwlock() {
+            // A previous owner can still be selecting wake targets.
+            while (lock_state.load(std::memory_order_acquire) >= WAKE_REF)
+                spin_wait();
+        }
         qrwlock(const qrwlock&) = delete;
         qrwlock& operator=(const qrwlock&) = delete;
 
@@ -653,7 +663,13 @@ namespace photon
             auto increment = mode == WLOCK ? WRITE_LOCKED : 1;
             auto state = lock_state.load(std::memory_order_relaxed);
             while ((state & OWNER_MASK) < limit) {
-                if (lock_state.compare_exchange_weak(state, state + increment,
+                auto next = state + increment;
+                if (state & WAITER_MASK) {
+                    auto owners = state & OWNER_MASK;
+                    if (!owners || owners == MAX_SHARED_LOCK_COUNT - 1)
+                        next += WAKE_REF;
+                }
+                if (lock_state.compare_exchange_weak(state, next,
                                                      std::memory_order_acquire,
                                                      std::memory_order_relaxed))
                     return 0;
@@ -666,26 +682,16 @@ namespace photon
         }
 
         int unlock() {
-            auto state = lock_state.load(std::memory_order_relaxed);
-            while (true) {
-                auto owners = state & OWNER_MASK;
-                if (unlikely(owners == 0)) return unlock_error();
-                if (unlikely(owners == RELEASING)) {
-                    // Another reader is reopening a saturated reader set.
-                    spin_wait();
-                    state = lock_state.load(std::memory_order_relaxed);
-                    continue;
-                }
-                auto remaining = owners == WRITE_LOCKED ? 0 : owners - 1;
-                bool wake = state >= WAITER &&
-                            (!remaining || owners == MAX_SHARED_LOCK_COUNT);
-                auto next = state - owners + (wake ? RELEASING : remaining);
-                if (lock_state.compare_exchange_weak(state, next,
-                        std::memory_order_release, std::memory_order_relaxed)) {
-                    if (wake) unlock_slow(remaining);
-                    return 0;
-                }
+            auto owners = lock_state.load(std::memory_order_relaxed) & OWNER_MASK;
+            if (owners == 0) return unlock_error();
+            auto decrement = owners == WRITE_LOCKED ? WRITE_LOCKED : 1;
+            auto prev = lock_state.fetch_sub(decrement, std::memory_order_release);
+            if (prev & WAITER_MASK) {
+                owners = prev & OWNER_MASK;
+                if (owners == 1 || owners >= MAX_SHARED_LOCK_COUNT)
+                    unlock_slow(owners == MAX_SHARED_LOCK_COUNT);
             }
+            return 0;
         }
     };
 
