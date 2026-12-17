@@ -154,9 +154,11 @@ lose that race. Use `rwlock` when both sides need starvation prevention.
 
 ### mutex
 
-`mutex::lock()` checks the owner before attempting a CAS, including on
-retries after yielding. The final attempt and queue insertion share the
-same lock with successor selection. Once the waiter is on both the wait
+`mutex::lock()` checks the owner before the first CAS and during the
+first half of its yield retries. In the remaining retries it attempts
+the CAS directly to catch short releases under contention. The default
+budget is still 100 yields. The final attempt and queue insertion share
+the same lock with successor selection. Once the waiter is on both the wait
 queue and its vCPU's sleep queue, it can release the queue lock before
 switching stacks. The sleep queue keeps it on the original vCPU.
 
@@ -185,6 +187,11 @@ The state encoding changed. Rebuild the library and all code sharing a
 `qrwlock` together, including callers using the inline fast paths.
 
 ### Notifications and permits
+
+A condition variable notification can return immediately if the atomic
+queue head is null. A waiter joins the queue before publishing `SLEEPING`.
+For a nonempty queue the notifier rereads the head under the queue lock
+before accessing the waiter.
 
 A condition variable broadcast and a semaphore signal select eligible
 waiters under the queue lock. An interrupt or timeout can claim a waiter

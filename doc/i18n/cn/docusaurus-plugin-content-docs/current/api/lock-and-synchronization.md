@@ -128,7 +128,7 @@ public:
 |------|------|
 | `spinlock` | 指数退避 |
 | `ticket_spinlock` | FIFO 顺序，无饥饿 |
-| `mutex` | 两阶段：CAS → yield 重试 → 配合 `thread_usleep_defer` 的等待队列 |
+| `mutex` | CAS、有限次 yield 重试、等待队列 |
 | `recursive_mutex` | 可重入 mutex |
 | `seq_mutex` | FIFO mutex |
 | `condition_variable` | 扩展 `waitq`，支持基于谓词的等待 |
@@ -141,15 +141,13 @@ public:
 
 ### mutex
 
-`photon::mutex` 使用两阶段协议：
+`mutex::lock()` 首次尝试和前半段 yield 重试会先检查锁的持有者，后半段重试直接执行 CAS，以便在竞争时抓住短暂的释放机会。默认最多 yield 100 次。最后一次尝试、入队与解锁时选择下一位持有者使用同一把队列锁。等待者加入等待队列和本 vCPU 的睡眠队列后，在切换协程前释放队列锁。
 
-1. 快路径：尝试 `CAS` 获取锁，不让出。
-2. 竞争路径：多次 `thread_yield()` 重试。
-3. 仍竞争：把当前协程推入等待队列，调用 `thread_usleep_defer()`，在不需要额外上下文切换的情况下释放内部 spinlock。
+默认情况下，解锁方先将所有权交给队首等待者，再将其唤醒。设置 `contending=true` 时，解锁方清空持有者，唤醒的协程需要重新竞争。
 
-### 基于 defer 的睡眠时解锁
+### 条件变量
 
-`thread_usleep_defer(timeout, defer, arg)` 在上下文切换后立即执行 `defer` 回调。这正是 `mutex::unlock()` 能在协程进入睡眠时释放内部 spinlock 的原因 —— 不需要经过调度器的额外往返。
+等待者先入队，再发布 `SLEEPING` 状态。通知方原子读取队头，队列为空时可直接返回。若队列非空，通知方获取队列锁并重新读取队头后，才能访问等待者。
 
 ### 非对称 spinlock
 
