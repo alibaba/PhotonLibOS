@@ -2036,7 +2036,11 @@ insert_list:
         while (true) {
             int lock_ret = lock(m);
             if (lock_ret == 0) break;
-            if (cancel_on_shutdown && errno == EINTR) continue;
+            // The std wrapper must restore ownership before reporting
+            // shutdown. Its native relock can retry immediately.
+            if (cancel_on_shutdown &&
+                (errno == EINTR || (errno == EPERM && CURRENT->is_shutting_down())))
+                continue;
             LOG_ERROR("failed to get mutex lock, ` `, try again", VALUE(ret), ERRNO());
             thread_usleep(1000, nullptr);
         }

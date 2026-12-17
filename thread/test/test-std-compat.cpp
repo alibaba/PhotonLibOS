@@ -339,6 +339,10 @@ TEST(std, shutdown_during_cv_relock) {
         EXPECT_EQ(photon::SLEEPING, photon::thread_stat(th));
         photon::thread_shutdown(th);
     }
+    // The mutex is available. A shutdown interrupt during relock should
+    // finish on the next turn without parking for a retry timer.
+    photon::thread_yield_to(th);
+    EXPECT_EQ(photon::DONE, photon::thread_stat(th));
     photon::thread_join(join);
     EXPECT_FALSE(mu.locked());
 }
