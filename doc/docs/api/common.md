@@ -183,6 +183,17 @@ Member functions are dispatched with vtable-aware handling on x86_64 and aarch64
 
 `<photon/common/throttle.h>` — token bucket rate limiter with priority levels.
 
+Priority checks control admission. Normally callers retry on each refill
+timeout. A request that times out twice as many times as the number of
+slices needed to fund it from empty can keep its turn across subsequent
+refills. Priority delays do not count toward that threshold. New consumers
+then queue behind it, and `try_consume()` can return `ETIMEDOUT` despite
+a positive balance. Interrupting the holder releases the turn. If an
+update shrinks the bucket below a pending request, that request yields
+its turn at the next refill timeout and waits for the limit to rise.
+This limits repeated bypass at the cost of delaying later requests, including higher
+priorities. It does not guarantee a bandwidth share per flow.
+
 ### SingleFlight
 
 `<photon/common/singleflight.h>` — request coalescing to prevent cache stampedes.
