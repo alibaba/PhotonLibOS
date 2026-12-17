@@ -21,6 +21,7 @@ limitations under the License.
 #include <mutex>
 #include <shared_mutex>
 #include <future>
+#include <thread>
 #include <memory>
 #include <condition_variable>
 #include <system_error>
@@ -484,24 +485,39 @@ public:
     }
 };
 
+[[noreturn]] void throw_future_error(std::future_errc error);
+
 template<class T>
 struct future_state : future_signal, future_result<T> {
     std::atomic<bool> retrieved{false};
-    // Reserve the single setter before invoking user copy/move code.
-    // Only publish() makes its result visible to a consumer.
-    std::atomic<bool> satisfied{false};
+    enum class setter { empty, constructing, done };
+    std::atomic<setter> result{setter::empty};
     std::exception_ptr error;
+
+    bool satisfied() const {
+        return result.load(std::memory_order_relaxed) == setter::done;
+    }
 
     template<class F>
     void fulfill(F store) {
-        if (satisfied.exchange(true, std::memory_order_relaxed))
-            throw std::future_error(std::future_errc::promise_already_satisfied);
+        // A throwing constructor leaves the promise available to another
+        // setter. It may yield to that setter on the same vCPU.
+        auto expected = setter::empty;
+        while (!result.compare_exchange_strong(expected, setter::constructing,
+                                               std::memory_order_acquire)) {
+            if (expected == setter::done)
+                throw_future_error(std::future_errc::promise_already_satisfied);
+            if (photon::CURRENT) photon::thread_yield();
+            else std::this_thread::yield();
+            expected = setter::empty;
+        }
         try {
             store();
         } catch (...) {
-            satisfied.store(false, std::memory_order_relaxed);
+            result.store(setter::empty, std::memory_order_release);
             throw;
         }
+        result.store(setter::done, std::memory_order_release);
         publish();
     }
 };
@@ -527,14 +543,14 @@ public:
         if (wait() != std::future_status::ready)
             __throw_system_error(ETIMEDOUT, "future interrupted before publication");
         auto s = std::move(state);
-        if (!s->satisfied.load(std::memory_order_relaxed))
-            throw std::future_error(std::future_errc::broken_promise);
+        if (!s->satisfied())
+            detail::throw_future_error(std::future_errc::broken_promise);
         if (s->error) std::rethrow_exception(s->error);
         return s->take();
     }
 
     std::future_status wait(uint64_t timeout = UINT64_MAX) const {
-        if (!valid()) throw std::future_error(std::future_errc::no_state);
+        if (!valid()) detail::throw_future_error(std::future_errc::no_state);
         return state->wait(timeout);
     }
 
@@ -555,7 +571,7 @@ class promise {
     std::shared_ptr<State> state = std::make_shared<State>();
 
     State& checked() {
-        if (!state) throw std::future_error(std::future_errc::no_state);
+        if (!state) detail::throw_future_error(std::future_errc::no_state);
         return *state;
     }
 
@@ -568,13 +584,13 @@ public:
     }
 
     ~promise() {
-        if (state && !state->satisfied.load(std::memory_order_relaxed))
+        if (state && !state->satisfied())
             state->publish();
     }
 
     future<T> get_future() {
         if (checked().retrieved.exchange(true, std::memory_order_relaxed))
-            throw std::future_error(std::future_errc::future_already_retrieved);
+            detail::throw_future_error(std::future_errc::future_already_retrieved);
         return future<T>(state);
     }
     void swap(promise& other) noexcept { state.swap(other.state); }

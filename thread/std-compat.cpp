@@ -37,6 +37,16 @@ void __throw_system_error(int err_num, const char* msg) {
     throw_system_error(err_num, msg);
 }
 
+[[noreturn]] void detail::throw_future_error(std::future_errc error) {
+#if defined(_LIBCPP_VERSION) && __cplusplus < 201703L
+    // libc++ keeps the error_code constructor private and only exposes
+    // the future_errc constructor in C++17 and later.
+    std::__throw_future_error(error);
+#else
+    throw std::future_error(error);
+#endif
+}
+
 void thread::do_migrate() {
     if (g_work_pool) {
         g_work_pool->thread_migrate(m_th);

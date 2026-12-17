@@ -618,6 +618,34 @@ TEST(std, future_retry_and_references) {
     EXPECT_EQ(&n, &result.get());
 }
 
+TEST(std, concurrent_setter_after_exception) {
+    struct Value {
+        int n;
+        explicit Value(int v) : n(v) {
+            if (v) return;
+            photon::thread_yield();
+            throw std::runtime_error("invalid");
+        }
+    };
+    photon_std::promise<Value> p;
+    auto f = p.get_future();
+    auto first = photon::thread_create11([&] {
+        EXPECT_THROW(p.set_value(0), std::runtime_error);
+    });
+    auto join = photon::thread_enable_join(first);
+    photon::thread_yield_to(first);
+    EXPECT_NO_THROW(p.set_value(42));
+    photon::thread_join(join);
+    ASSERT_EQ(std::future_status::ready, f.wait_for(0us));
+    EXPECT_EQ(42, f.get().n);
+    try {
+        p.set_exception(std::make_exception_ptr(std::runtime_error("late")));
+        FAIL() << "duplicate setter succeeded";
+    } catch (const std::future_error& e) {
+        EXPECT_EQ(std::make_error_code(std::future_errc::promise_already_satisfied), e.code());
+    }
+}
+
 TEST(std, future_cross_context) {
     photon_std::promise<int> p;
     auto f = p.get_future();
