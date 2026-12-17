@@ -136,9 +136,10 @@ public:
 
     template<class Rep, class Period>
     bool try_lock_for(const std::chrono::duration<Rep, Period>& d) {
+        // Avoid a clock read when there is no wait.
+        if (try_lock()) return true;
         auto us = __duration_to_microseconds(d);
-        if (!us) return try_lock();
-        return timed_result(acquire(after(us)));
+        return us && timed_result(acquire(after(us)));
     }
 
     template<class Clock, class Duration>
@@ -236,8 +237,7 @@ using timed_mutex = mutex;
 using recursive_timed_mutex = recursive_mutex;
 
 class shared_mutex : private photon::qrwlock {
-    int acquire(int mode, photon::Timeout timeout) {
-        if (qrwlock::try_lock(mode) == 0) return 0;
+    int acquire_slow(int mode, photon::Timeout timeout) {
         return detail::retry_eintr(timeout, [this, mode](photon::Timeout deadline) {
             return lock_slow<true>(mode, deadline);
         });
@@ -245,19 +245,21 @@ class shared_mutex : private photon::qrwlock {
 
     template<class Rep, class Period>
     bool timed_acquire(int mode, const std::chrono::duration<Rep, Period>& d) {
+        if (qrwlock::try_lock(mode) == 0) return true;
         auto us = __duration_to_microseconds(d);
-        if (!us) return qrwlock::try_lock(mode) == 0;
-        return detail::timed_result(acquire(mode, detail::after(us)));
+        return us && detail::timed_result(acquire_slow(mode, detail::after(us)));
     }
 
 public:
     int lock() {
-        detail::check_result(acquire(photon::WLOCK, {}));
+        if (!try_lock()) detail::check_result(acquire_slow(photon::WLOCK, {}));
         return 0;
     }
     bool try_lock() { return qrwlock::try_lock(photon::WLOCK) == 0; }
     void unlock() { qrwlock::unlock(); }
-    void lock_shared() { detail::check_result(acquire(photon::RLOCK, {})); }
+    void lock_shared() {
+        if (!try_lock_shared()) detail::check_result(acquire_slow(photon::RLOCK, {}));
+    }
     bool try_lock_shared() { return qrwlock::try_lock(photon::RLOCK) == 0; }
     void unlock_shared() { qrwlock::unlock(); }
 
@@ -292,6 +294,7 @@ public:
     explicit lock_guard(Mutex* m, uint64_t do_lock = 2) : base(m, do_lock) {}
     lock_guard(Mutex& m, adopt_lock_t) : base(m, 0) { this->m_locked = true; }
     int try_lock() {
+        if (this->m_locked) return 0;
         auto result = this->m_mutex->try_lock();
         this->m_locked = acquired(result);
         return this->m_locked ? 0 : -1;

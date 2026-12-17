@@ -1880,6 +1880,13 @@ insert_list:
         auto splock = (spinlock*)s_;
         splock->unlock();
     }
+    // A context switch need not update the cached timestamp. Only timed
+    // retries need a fresh clock read.
+    static inline bool deadline_reached(Timeout timeout) {
+        return timeout.expiration() != UINT64_MAX &&
+               __update_now() >= timeout.expiration();
+    }
+
     int mutex::lock(Timeout timeout) {
         return lock_impl<false>(timeout);
     }
@@ -1889,7 +1896,7 @@ insert_list:
         for (auto re = retries; re; --re) {
             int ret = thread_yield();
             if (unlikely(ret)) { errno = ret; return -1; }
-            if (CancelOnShutdown && unlikely(timeout.expired())) {
+            if (CancelOnShutdown && unlikely(deadline_reached(timeout))) {
                 errno = ETIMEDOUT;
                 return -1;
             }
@@ -1899,11 +1906,17 @@ insert_list:
         }
     again:
         q.lock.lock();
+        // A wake without ownership still has to meet the original deadline.
+        if (CancelOnShutdown && unlikely(deadline_reached(timeout))) {
+            q.lock.unlock();
+            errno = ETIMEDOUT;
+            return -1;
+        }
         if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) {
             q.lock.unlock();
             return 0;
         }
-        if (timeout.expired()) {
+        if (!CancelOnShutdown && timeout.expired()) {
             q.lock.unlock();
             errno = ETIMEDOUT;
             return -1;
@@ -2242,19 +2255,26 @@ insert_list:
         DEFER(register_waiter(false));
         while (true) {
             locker<spinlock> guard(q->lock);
-            if (try_lock(mode) == 0) return 0;
-            if (timeout.expiration() != UINT64_MAX &&
-                __update_now() >= timeout.expiration()) {
+            if (unlikely(deadline_reached(timeout))) {
+                guard.unlock();
+                // Unlock selects just one writer without granting it the
+                // lock. Pass its wakeup on if the lock is still free.
+                if (mode == WLOCK && !(lock_state.load(std::memory_order_acquire) & OWNER_MASK)
+                    && !cv_unique.notify_one())
+                    cv_shared.notify_all();
                 errno = ETIMEDOUT;
                 return -1;
             }
+            if (try_lock(mode) == 0) return 0;
             auto r = prepare_usleep(timeout, q, {}, true, CancelOnShutdown);
             guard.unlock();
             if (CancelOnShutdown && !r.from) return -1;
             switch_context(r.from, r.to);
             assert(!r.from->waitq);
             int ret = waitq_translate_errno(r.from->set_error_number());
-            if (ret < 0 || try_lock(mode) == 0) return ret;
+            if (ret < 0) return ret;
+            // Timed waiters check the deadline under the queue lock above.
+            if (timeout.expiration() == UINT64_MAX && try_lock(mode) == 0) return 0;
         }
     }
 

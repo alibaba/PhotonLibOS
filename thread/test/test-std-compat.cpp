@@ -422,6 +422,32 @@ TEST(std, eintr_deadline) {
     photon::thread_join(join);
 }
 
+TEST(std, timed_mutex_retry_and_handoff) {
+    enum { yielding, notified, granted };
+    for (auto mode : {yielding, notified, granted}) {
+        Mutex mu;
+        Lock owner(mu);
+        auto th = photon::thread_create11([&] {
+            Lock lock(mu, std::defer_lock);
+            EXPECT_EQ(mode == granted, lock.try_lock_for(20ms));
+        });
+        auto join = photon::thread_enable_join(th);
+        photon::thread_yield_to(th);
+        if (mode != yielding) {
+            for (int i = 0; i < 110 && photon::thread_stat(th) == photon::READY; ++i)
+                photon::thread_yield_to(th);
+            EXPECT_EQ(photon::SLEEPING, photon::thread_stat(th));
+            if (mode == notified) photon::thread_interrupt(th, -1);
+        }
+        // Only an actual handoff before the deadline survives late resumption.
+        owner.unlock();
+        auto end = std::chrono::steady_clock::now() + 22ms;
+        while (std::chrono::steady_clock::now() < end) photon::spin_wait();
+        photon::thread_join(join);
+        EXPECT_FALSE(mu.locked());
+    }
+}
+
 TEST(std, nonpositive_sleep_yields) {
     auto check = [](auto sleep) {
         bool ran = false;
@@ -500,10 +526,24 @@ TEST(std, zero_timeout_and_adopt) {
     {
         photon_std::lock_guard<Mutex> guard(mu, 0);
         EXPECT_EQ(0, guard.try_lock());
+        EXPECT_EQ(0, guard.try_lock());
         EXPECT_TRUE(guard.locked());
     }
     EXPECT_FALSE(mu.locked());
     EXPECT_EQ(2u, photon_std::__duration_to_microseconds(1001ns));
+}
+
+TEST(std, owning_recursive_guard) {
+    photon_std::recursive_mutex mu;
+    {
+        photon_std::lock_guard<decltype(mu)> guard(mu);
+        EXPECT_EQ(0, guard.try_lock());
+    }
+    photon_std::thread other([&] {
+        photon_std::unique_lock<decltype(mu)> lock(mu, std::try_to_lock);
+        EXPECT_TRUE(lock.owns_lock());
+    });
+    other.join();
 }
 
 TEST(std, recursive_shutdown) {
@@ -564,6 +604,38 @@ TEST(std, shared_mutex) {
     }
     Reader reader(mu, std::chrono::steady_clock::now() + 1s);
     EXPECT_TRUE(reader.owns_lock());
+}
+
+TEST(std, shared_mutex_expired_wakeup) {
+    using Shared = photon_std::shared_timed_mutex;
+    for (bool writer : {true, false}) {
+        Shared mu;
+        photon_std::unique_lock<Shared> owner(mu);
+        auto first = photon::thread_create11([&] {
+            photon_std::unique_lock<Shared> lock(mu, std::defer_lock);
+            EXPECT_FALSE(lock.try_lock_for(20ms));
+        });
+        auto join = photon::thread_enable_join(first);
+        photon::thread_yield_to(first);
+        auto next = photon::thread_create11([&] {
+            if (writer) {
+                photon_std::unique_lock<Shared> lock(mu, 1s);
+                EXPECT_TRUE(lock.owns_lock());
+            } else {
+                photon_std::shared_lock<Shared> lock(mu, 1s);
+                EXPECT_TRUE(lock.owns_lock());
+            }
+        });
+        auto follow = photon::thread_enable_join(next);
+        photon::thread_yield_to(next);
+        owner.unlock();
+        EXPECT_EQ(photon::READY, photon::thread_stat(first));
+        EXPECT_EQ(photon::SLEEPING, photon::thread_stat(next));
+        auto end = std::chrono::steady_clock::now() + 22ms;
+        while (std::chrono::steady_clock::now() < end) photon::spin_wait();
+        photon::thread_join(join);
+        photon::thread_join(follow);
+    }
 }
 
 TEST(std, future_timeout_and_consumption) {
