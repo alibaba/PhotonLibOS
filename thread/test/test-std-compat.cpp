@@ -318,6 +318,26 @@ TEST(std, migration) {
 #endif
 }
 
+TEST(std, shutdown_after_cv_notification) {
+    Mutex mu;
+    photon_std::condition_variable cv;
+    auto th = photon::thread_create11([&] {
+        Lock lock(mu);
+        EXPECT_NO_THROW(cv.wait(lock));
+        EXPECT_TRUE(lock.owns_lock());
+        // The notification already won. Shutdown prevents the next park.
+        expect_error(EPERM, [&] { cv.wait_for(lock, 1s); });
+        EXPECT_TRUE(lock.owns_lock());
+    });
+    auto join = photon::thread_enable_join(th);
+    photon::thread_yield_to(th);
+    ASSERT_EQ(photon::SLEEPING, photon::thread_stat(th));
+    cv.notify_one();
+    ASSERT_EQ(photon::READY, photon::thread_stat(th));
+    photon::thread_shutdown(th);
+    photon::thread_join(join);
+}
+
 TEST(std, shutdown_during_cv_relock) {
     Mutex mu;
     photon_std::condition_variable cv;

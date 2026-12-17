@@ -62,8 +62,10 @@ A condition-variable wait requires an owning lock. It treats `EINTR` as a
 spurious wakeup. Use a predicate to recheck the condition. During
 `thread_shutdown`, blocking synchronization reports `EPERM` through
 `std::system_error`. A condition variable reacquires the mutex before
-reporting shutdown, so a holder must still release the mutex. A ready
-result or an immediately available lock may succeed without parking.
+reporting shutdown, so a holder must still release the mutex. If a
+notification has already made the waiter runnable and shutdown does
+not interrupt the relock, the wait can succeed. A ready result or an
+immediately available lock may also succeed without parking.
 Catch cancellation inside the coroutine before it leaves the thread entry
 function. As with `std::thread`, join or detach all joinable threads.
 

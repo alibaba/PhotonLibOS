@@ -160,20 +160,12 @@ namespace photon
         uint64_t _[2];
         volatile vcpu_base* vcpu;
         uint64_t __[3];
-        std::atomic<uint32_t> flags;
-        uint32_t ___[3];
+        uint32_t flags, ___[3];
         void* tls;
     };
 
     // this function doesn't affect whether WS is enabled or not for the thread
-    inline void thread_pause_work_stealing(bool flag, thread* th = CURRENT) {
-        auto& flags = ((partial_thread*)th)->flags;
-        if (flag) {
-            flags.fetch_or(THREAD_PAUSE_WORK_STEALING, std::memory_order_relaxed);
-        } else {
-            flags.fetch_and(~THREAD_PAUSE_WORK_STEALING, std::memory_order_relaxed);
-        }
-    }
+    void thread_pause_work_stealing(bool flag, thread* th = CURRENT);
     #define SCOPED_PAUSE_WORK_STEALING               \
         thread_pause_work_stealing(true);            \
         DEFER(thread_pause_work_stealing(false));

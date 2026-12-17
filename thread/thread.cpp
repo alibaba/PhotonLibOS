@@ -193,16 +193,12 @@ namespace photon
         std::atomic<int> idx{-1};
         std::atomic<int> error_number{0};
         wait_queue* waitq = nullptr;       /* the q if WAITING in a queue */
-        std::atomic<uint32_t> flags{0};
+        uint32_t flags = 0;  // Protected by lock after publication.
         std::atomic<uint16_t> state{states::READY};
-        spinlock lock, _;                   // Current usage of thread.lock:
-                                            //  interrupt()
-                                            //  die()
-                                            //  resume_threads()
-                                            //  prepare_usleep()
-                                            //  thread_join()
-                                            //  take_waiter
-                                            //  try_work_stealing()?
+        spinlock lock;
+        // Immutable after creation. Skip pause/unpause without touching
+        // the shared flags word on the ordinary I/O path.
+        bool stealing_enabled = false;
         uint64_t ts_wakeup = 0;             /* Wakeup time when thread is sleeping */
 // offset 64B
         union {
@@ -221,23 +217,16 @@ namespace photon
 // offset 96B
         condition_variable cond;            /* used for join */
 
-        enum shift {
-            joinable = 0,
-            enable_work_stealing = 1,
-            pause_work_stealing = 2,
-            shutting_down = 3,              // the thread should cancel what is doing, and quit
-        };                                  // current job ASAP; not allowed to sleep or block more
-                                            // than 10ms, otherwise -1 will be returned and errno == EPERM
-        bool is_bit(int i) { return flags.load(std::memory_order_relaxed) & (1u<<i); }
-        void clear_bit(int i) { flags.fetch_and(~(1u<<i), std::memory_order_relaxed); }
-        void set_bit(int i) { flags.fetch_or(1u<<i, std::memory_order_relaxed); }
-        void set_bit(int i, bool flag) { if (likely(flag)) set_bit(i); else clear_bit(i); }
-        bool is_joinable() { return is_bit(shift::joinable); }
-        void set_joinable(bool flag = true) { set_bit(shift::joinable, flag); }
-        bool is_shutting_down() { return is_bit(shift::shutting_down); }
-        void set_shutting_down(bool flag = true) { set_bit(shift::shutting_down, flag); }
-        bool allow_work_stealing() { return is_bit(shift::enable_work_stealing) &&
-                                          !is_bit(shift::pause_work_stealing); }
+        static constexpr uint32_t SHUTTING_DOWN = 1u << 3;
+        bool is_joinable() const { return flags & THREAD_JOINABLE; }
+        bool is_shutting_down() const { return flags & SHUTTING_DOWN; }
+        void set_flag(uint32_t mask, bool enabled) {
+            if (enabled) flags |= mask;
+            else flags &= ~mask;
+        }
+        bool allow_work_stealing() const {
+            return stealing_enabled && !(flags & THREAD_PAUSE_WORK_STEALING);
+        }
         // threads still present in a sleepq (idx != -1) must only be resumed
         // by their own vCPU, so they can not be stolen
         bool stealable() { return allow_work_stealing() && idx.load(std::memory_order_relaxed) == -1; }
@@ -1166,6 +1155,7 @@ R"(
         th->stack_size = stack_size;
         th->arg = arg;
         th->flags = flags;
+        th->stealing_enabled = flags & THREAD_ENABLE_WORK_STEALING;
         auto sp = align_down(p - reserved_space, 64);
         th->stack.init((void*)sp, &_photon_thread_stub, th);
         AtomicRunQ arq(rq);
@@ -1614,19 +1604,28 @@ insert_list:
         return 0;
     }
 
+    void thread_pause_work_stealing(bool flag, thread* th) {
+        if (!th->stealing_enabled) return;
+        SCOPED_LOCK(th->lock);
+        th->set_flag(THREAD_PAUSE_WORK_STEALING, flag);
+    }
+
     join_handle* thread_enable_join(thread* th, bool flag)
     {
-        th->set_joinable(flag);
+        SCOPED_LOCK(th->lock);
+        th->set_flag(THREAD_JOINABLE, flag);
         return (join_handle*)th;
     }
 
     void* thread_join(join_handle* jh) {
         auto th = (thread*)jh;
-        assert(th->is_joinable());
-        if (!th->is_joinable())
-            LOG_ERROR_RETURN(ENOSYS, nullptr, "join is not enabled for thread ", th);
-
         th->lock.lock();
+        assert(th->is_joinable());
+        if (!th->is_joinable()) {
+            th->lock.unlock();
+            LOG_ERROR_RETURN(ENOSYS, nullptr, "join is not enabled for thread ", th);
+        }
+
         while (th->state != states::DONE) {
             th->cond.wait(th->lock);
         }
@@ -1649,7 +1648,7 @@ insert_list:
             LOG_ERROR_RETURN(EINVAL, -1, "invalid thread");
 
         SCOPED_LOCK(th->lock);
-        th->set_shutting_down(flag);
+        th->set_flag(thread::SHUTTING_DOWN, flag);
         if (flag && th->state == states::SLEEPING)
             prelocked_thread_interrupt(th, EPERM);
         return 0;
@@ -2047,11 +2046,15 @@ insert_list:
         while (true) {
             int lock_ret = lock(m);
             if (lock_ret == 0) break;
-            // The std wrapper must restore ownership before reporting
-            // shutdown. Its native relock can retry immediately.
-            if (cancel_on_shutdown &&
-                (errno == EINTR || (errno == EPERM && CURRENT->is_shutting_down())))
+            // Remember a shutdown interrupt during relock. Restore ownership
+            // before reporting it, without polling flags after a normal wake.
+            if (cancel_on_shutdown && (errno == EINTR || errno == EPERM)) {
+                if (errno == EPERM) {
+                    ret = -1;
+                    en = EPERM;
+                }
                 continue;
+            }
             LOG_ERROR("failed to get mutex lock, ` `, try again", VALUE(ret), ERRNO());
             thread_usleep(1000, nullptr);
         }
@@ -2064,13 +2067,7 @@ insert_list:
         return cvar_do_wait(&q, m, timeout, mutex_lock, mutex_unlock);
     }
     int condition_variable::wait_interruptible(mutex* m, Timeout timeout) {
-        int ret = cvar_do_wait(&q, m, timeout, mutex_lock, mutex_unlock, true);
-        // Shutdown can also interrupt the mandatory relock after a notify.
-        if (unlikely(CURRENT->is_shutting_down())) {
-            errno = EPERM;
-            return -1;
-        }
-        return ret;
+        return cvar_do_wait(&q, m, timeout, mutex_lock, mutex_unlock, true);
     }
     int condition_variable::wait(spinlock* m, Timeout timeout)
     {
@@ -2341,7 +2338,7 @@ insert_list:
     thread* ws_scan_q(vcpu_t* v, thread* first, bool possibly_running) {
         // The runq anchor is always the idle worker. A standby anchor
         // skipped by this scan can leave the sleep heap concurrently.
-        assert(!possibly_running || !first->stealable());
+        assert(!possibly_running || !first->stealing_enabled);
         thread_list stolen;
         uint64_t count = 0;
         auto th = first->next();
@@ -2383,22 +2380,22 @@ insert_list:
         SCOPED_LOCK(q.lock);
         DEFER(if (q.empty()) q.pending.store(false, std::memory_order_relaxed));
         if (q.empty()) return nullptr;
-        if (!q.front()->stealable())
-            return ws_scan_q(v, q.front(), false);
-
         thread_list stolen;
         do {
             auto th = q.front();
             auto lk = &th->lock;
-            if (lk->try_lock() < 0)
-                break;  // busy -- leave it for the next scan (see ws_scan_q)
+            // Check the pause flag under the thread lock. Never block
+            // on that lock while holding the standby queue lock.
+            if (lk->try_lock() < 0) break;
             DEFER(lk->unlock());
+            if (!th->stealable()) break;
             q.pop_front();
             stolen.push_back(th);
             th->vcpu->nthreads--;
             th->vcpu = v;
             v->nthreads++;
-        } while (!q.empty() && q.front()->stealable());
+        } while (!q.empty());
+        if (stolen.empty()) return ws_scan_q(v, q.front(), false);
         return stolen.eject_whole();
     }
     inline __attribute__((always_inline))
