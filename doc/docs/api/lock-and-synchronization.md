@@ -116,6 +116,16 @@ public:
 };
 ```
 
+`rwlock` prevents starvation of queued readers and writers. The last holder
+reserves the lock for the first writer or for a group of consecutive readers
+at the head of the queue. A later reader cannot pass a queued writer, and a
+later writer cannot take the lock from a reader that has yet to resume.
+Readers in a group may run in any order.
+
+Progress assumes holders release the lock and the scheduler runs the selected
+waiters. A timeout or interrupt can remove a pending request. Queue order
+does not impose a wall-clock bound on acquisition latency.
+
 ## All Synchronization Primitives
 
 | Primitive | Notes |
@@ -127,8 +137,8 @@ public:
 | `seq_mutex` | FIFO mutex |
 | `condition_variable` | Extends `waitq`, supports predicate-based wait |
 | `semaphore` | Counting, with out-of-order resume option |
-| `rwlock` | Traditional reader-writer lock |
-| `qrwlock` | Optimized for read-heavy workloads |
+| `rwlock` | Ordered handoff for readers and writers |
+| `qrwlock` | Optimized for read-heavy workloads without starvation prevention |
 | `locker<M>` / `SCOPED_LOCK` | RAII lock guard for any lock type |
 
 ## Implementation Notes

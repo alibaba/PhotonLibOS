@@ -1428,10 +1428,11 @@ insert_list:
     }
 
     __attribute__((always_inline)) inline
-    Switch prepare_usleep(Timeout timeout, thread_list* waitq, RunQ rq = {})
+    Switch prepare_usleep(Timeout timeout, thread_list* waitq, RunQ rq = {},
+                          bool waitq_locked = false)
     {
         spinlock* waitq_lock = waitq ? &waitq->lock : nullptr;
-        SCOPED_LOCK(waitq_lock, ((bool) waitq) * 2);
+        SCOPED_LOCK(waitq_lock, (waitq && !waitq_locked) * 2);
         SCOPED_LOCK(rq.current->lock);
         assert(!AtomicRunQ(rq).single());
         auto sw = AtomicRunQ(rq).remove_current(states::SLEEPING);
@@ -1840,7 +1841,9 @@ insert_list:
         for (auto re = retries; re; --re) {
             int ret = thread_yield();
             if (unlikely(ret)) { errno = ret; return -1; }
-            if (try_lock() == 0) return 0;
+            // Failed retries should not take exclusive cache ownership.
+            if (!owner.load(std::memory_order_relaxed) && try_lock() == 0)
+                return 0;
         }
     again:
         splock.lock();
@@ -1874,7 +1877,9 @@ insert_list:
     {
         SCOPED_LOCK(m->splock);
         ScopedLockHead h(m);
-        m->owner.store(unlikely(m->_contending) ? nullptr : (thread*)h);
+        // Both try_lock and the designated successor acquire owner.
+        m->owner.store(unlikely(m->_contending) ? nullptr : (thread*)h,
+                       std::memory_order_release);
         if (h)
             prelocked_thread_interrupt(h, -1);
     }
@@ -1991,23 +1996,27 @@ insert_list:
             cnt -= c;
             prelocked_thread_interrupt(th, -1);
         }
-        if (!q.th || !cnt || !m_ooo_resume)
-            return;
-        SCOPED_LOCK(q.lock);
-        for (auto th = q.th->next(); th != q.th && cnt; ) {
-            // resuming th erases it from the queue, making its own next
-            // point to itself, so remember the successor beforehand
-            auto next = th->next();
-            {
-                SCOPED_LOCK(th->lock);
-                auto& c = th->semaphore_count;
-                if (c <= cnt) {
-                    cnt -= c;
-                    // q.lock is held by us, and it is not recursive
+        if (!m_ooo_resume) return;
+
+        // Timeout and interrupt take th->lock before q.lock. If one is in
+        // progress, drop q.lock and restart without retaining a stale node.
+        while (cnt) {
+            locker<spinlock> guard(q.lock);
+            if (!q.th) return;
+            auto last = q.th->prev();
+            for (auto th = q.th; ; ) {
+                auto next = th->next();
+                if (th->semaphore_count <= cnt) {
+                    locker<spinlock> pin(th->lock, 0);
+                    if (pin.try_lock() != 0) break;
+                    cnt -= th->semaphore_count;
                     prelocked_thread_interrupt(th, -1, true);
                 }
+                if (!cnt || th == last) return;
+                th = next;
             }
-            th = next;
+            guard.unlock();
+            spin_wait();
         }
     }
     inline bool semaphore::try_subtract(uint64_t count) {
@@ -2023,47 +2032,76 @@ insert_list:
     int rwlock::lock(int mode, Timeout timeout)
     {
         if (mode != RLOCK && mode != WLOCK)
-            LOG_ERROR_RETURN(EINVAL, -1, "mode unknow");
+            LOG_ERROR_RETURN(EINVAL, -1, "unknown lock mode ", mode);
 
-        scoped_lock lock(mtx);
-        auto mark = CURRENT->rwlock_mark;
-        auto bkup = mark;   // backup mark
-        DEFER(CURRENT->rwlock_mark = bkup);
-        // mask mark bits, keep RLOCK WLOCK bit clean
-        mark &= ~(RLOCK | WLOCK);
-        mark |= mode;
-        CURRENT->rwlock_mark = mark;
-        uint64_t op = (mode == RLOCK) ? (1ULL << 63) : -1ULL;
-        if (cvar.q.th || (op & state)) {
-            do {
-                int ret = cvar.wait(lock, timeout);
-                if (ret < 0)
-                    return -1; // break by timeout or interrupt
-            } while (op & state);
+        auto q = (thread_list*)&cvar.q;
+        while (true) {
+            // The queue lock protects both ownership and admission. Once
+            // queued, a writer cannot be bypassed by newly arriving readers.
+            q->lock.lock();
+            if (!q->front() && (state == 0 || (mode == RLOCK && state > 0))) {
+                state += mode == RLOCK ? 1 : -1;
+                q->lock.unlock();
+                return 0;
+            }
+            auto saved = CURRENT->rwlock_mark;
+            CURRENT->rwlock_mark = mode;
+            auto r = prepare_usleep(timeout, q, {}, true);
+            switch_context_defer(r.from, r.to, spinlock_unlock, &q->lock);
+            assert(!r.from->waitq);
+            bool granted = r.from->rwlock_mark == 0;
+            r.from->rwlock_mark = saved;
+            int ret = waitq_translate_errno(r.from->set_error_number());
+            if (ret < 0 || granted) return ret;
+            // An explicit interrupt with -1 is a wake without a grant.
         }
-#if defined(__x86_64__)
-        asm ("rol $1, %0" : "+r"(op) : "r"(op)); // rotate shift left by 1 bit
-#elif defined(__aarch64__) || defined(__arm64__)
-        asm ("ror %0, %0, #63" : "+r"(op) : "r"(op));
-#endif
-        state += op;
-        return 0;
     }
+
     int rwlock::unlock()
     {
-        assert(state != 0);
-        scoped_lock lock(mtx);
-        if (state>0)
-            state --;
-        else
-            state ++;
-        if (state == 0 && cvar.q.th) {
-            if (cvar.q.th && (cvar.q.th->rwlock_mark & WLOCK)) {
-                cvar.notify_one();
-            } else
-                while (cvar.q.th && (cvar.q.th->rwlock_mark & RLOCK)) {
-                    cvar.notify_one();
-                }
+        auto q = (thread_list*)&cvar.q;
+        thread_list granted;
+        while (true) {
+            locker<spinlock> guard(q->lock);
+            assert(state != 0);
+            if (state > 1) {
+                --state;
+                return 0;
+            }
+            if (q->empty()) {
+                state = 0;
+                return 0;
+            }
+
+            // Reserve one writer or the leading readers before publishing
+            // any wakeup. Timeout and interrupt take the thread lock first.
+            // If the first waiter is busy, retain ownership and retry. A
+            // partial group can pass the lock on when its last reader exits.
+            int64_t next = 0;
+            while (auto th = q->front()) {
+                bool writer = th->rwlock_mark == WLOCK;
+                if (writer && next) break;
+                if (th->lock.try_lock() != 0) break;
+                q->pop_front();
+                th->waitq = nullptr;
+                th->rwlock_mark = 0;
+                granted.push_back(th);
+                next += writer ? -1 : 1;
+                if (writer) break;
+            }
+            if (next) {
+                state = next;
+                break;
+            }
+            guard.unlock();
+            spin_wait();
+        }
+
+        // Each detached thread remains pinned until its usual local or
+        // remote wakeup. No queue lock spans an event engine notification.
+        while (auto th = granted.pop_front()) {
+            prelocked_thread_interrupt(th, -1);
+            th->lock.unlock();
         }
         return 0;
     }

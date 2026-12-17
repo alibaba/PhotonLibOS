@@ -736,6 +736,43 @@ void semaphore_test_catch(semaphore* sem, int &step) {
     LOG_DEBUG("+4");
 }
 
+TEST(Semaphore, interrupt_does_not_grant) {
+    semaphore sem;
+    bool done = false;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(1, 1000000));
+        done = true;
+    });
+    auto join = thread_enable_join(th);
+    thread_yield();
+    thread_interrupt(th, -1);
+    thread_yield();
+    EXPECT_FALSE(done);
+    sem.signal(1);
+    thread_join(join);
+    EXPECT_TRUE(done);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, interrupted_head_releases_available_permits) {
+    semaphore sem;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(3, 1000000));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto first = thread_enable_join(th);
+    auto next = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+    }));
+    thread_yield();
+    sem.signal(2);
+    EXPECT_EQ(2u, sem.count());
+    thread_interrupt(th, EINTR);
+    thread_join(first);
+    thread_join(next);
+    EXPECT_EQ(0u, sem.count());
+}
+
 TEST(Semaphore, basic) {
     int step = 0;
     semaphore sem(0);
@@ -842,6 +879,82 @@ void *rwlocktest(void* args) {
     rwl.unlock();
     // LOG_DEBUG("unlocked ", VALUE(id), VALUE(mode));
     return NULL;
+}
+
+TEST(RWLock, grant_leading_readers_before_writer) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    int readers = 0;
+    bool wrote = false;
+    auto read = [&] {
+        ASSERT_EQ(0, lock.lock(RLOCK));
+        EXPECT_FALSE(wrote);
+        ++readers;
+        lock.unlock();
+    };
+    auto a = thread_enable_join(thread_create11(read));
+    auto b = thread_enable_join(thread_create11(read));
+    auto w = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(WLOCK));
+        EXPECT_EQ(2, readers);
+        wrote = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    lock.unlock();
+    // Neither reader has run yet. Both shares have already been assigned.
+    EXPECT_EQ(2, lock.state);
+    EXPECT_EQ(0, readers);
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    EXPECT_TRUE(wrote);
+    lock.unlock();
+    thread_join(a);
+    thread_join(b);
+    thread_join(w);
+}
+
+TEST(RWLock, new_writers_cannot_overtake_queued_reader) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    bool read = false;
+    auto reader = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(RLOCK));
+        read = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    lock.unlock();
+    // Reacquire immediately, before the reader has been scheduled. If this
+    // succeeds ahead of the reader, a loop of writers could starve it.
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    EXPECT_TRUE(read);
+    lock.unlock();
+    thread_join(reader);
+}
+
+TEST(RWLock, interrupted_writer_passes_turn_to_next_writer) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, lock.lock(WLOCK));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto victim = thread_enable_join(th);
+    bool wrote = false;
+    auto writer = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(WLOCK));
+        wrote = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    thread_interrupt(th, EINTR);
+    lock.unlock();
+    // An empty wait queue must not let a newcomer overtake the chosen writer.
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    EXPECT_TRUE(wrote);
+    lock.unlock();
+    thread_join(victim);
+    thread_join(writer);
 }
 
 TEST(RWLock, checklock) {
@@ -1753,6 +1866,66 @@ TEST(intrusive_list, split) {
     }
     EXPECT_EQ(3, cnt);
 
+}
+
+TEST(mutex, handoff_skips_interrupted_waiter) {
+    photon::mutex m(0);
+    m.lock();
+    int order = 0;
+    auto first = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, m.lock());
+        EXPECT_EQ(0, order++);
+        m.unlock();
+    }));
+    auto victim = thread_create11([&] {
+        EXPECT_EQ(-1, m.lock());
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto second = thread_enable_join(victim);
+    auto third = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, m.lock());
+        EXPECT_EQ(1, order++);
+        m.unlock();
+    }));
+    thread_yield();
+    thread_interrupt(victim, EINTR);
+    m.unlock();
+    // The first waiter owns the mutex even before it runs.
+    EXPECT_EQ(-1, m.try_lock());
+    thread_join(first);
+    thread_join(second);
+    thread_join(third);
+    EXPECT_EQ(2, order);
+}
+
+TEST(condition_variable, notify_and_interrupt_reacquire_mutex) {
+    photon::condition_variable cv;
+    photon::mutex m(0);
+    int finished = 0;
+    auto waiter = [&](int reason) {
+        SCOPED_LOCK(m);
+        int ret = cv.wait(m);
+        int err = errno;
+        EXPECT_EQ(reason ? -1 : 0, ret);
+        if (reason) { EXPECT_EQ(reason, err); }
+        EXPECT_EQ(CURRENT, m.owner.load());
+        ++finished;
+    };
+    auto a = thread_create11(waiter, 0);
+    auto b = thread_create11(waiter, EINTR);
+    auto first = thread_enable_join(a);
+    auto second = thread_enable_join(b);
+    thread_yield();
+    {
+        SCOPED_LOCK(m);
+        EXPECT_EQ(a, cv.notify_one());
+        thread_interrupt(b, EINTR);
+        thread_yield();
+        EXPECT_EQ(0, finished);
+    }
+    thread_join(first);
+    thread_join(second);
+    EXPECT_EQ(2, finished);
 }
 
 TEST(interrupt, mutex) {
