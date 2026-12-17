@@ -326,12 +326,17 @@ if (PHOTON_BUILD_OCF_CACHE)
 endif()
 
 
-# Photon's own public headers (and libcurl's, when enabled), propagated to
-# everything that links libphoton.
+# Photon's own public headers (and libcurl's / openssl's, when available),
+# propagated to everything that links libphoton. Public headers such as
+# checksum/digest.h include openssl headers, so consumers need its include path
+# even when openssl is not installed in a default system directory.
 add_library(photon_headers INTERFACE)
 target_include_directories(photon_headers INTERFACE ${PROJECT_SOURCE_DIR}/include)
 if (PHOTON_ENABLE_LIBCURL)
     target_include_directories(photon_headers INTERFACE ${CURL_INCLUDE_DIRS})
+endif ()
+if (OPENSSL_INCLUDE_DIRS)
+    target_include_directories(photon_headers INTERFACE ${OPENSSL_INCLUDE_DIRS})
 endif ()
 
 # Photon's own build-time feature toggles. These are Photon's choices, not usage
