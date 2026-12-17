@@ -511,6 +511,34 @@ TEST(std, expired_absolute_deadline) {
     EXPECT_TRUE(lock.owns_lock());
 }
 
+TEST(std, mixed_precision_deadlines) {
+    using namespace std::chrono;
+    auto check = [](auto last) {
+        using Time = decltype(last);
+        EXPECT_EQ(0, photon_std::detail::remaining(Time::min()).count());
+
+        photon_std::promise<void> p;
+        auto f = p.get_future();
+        auto sender = photon::thread_enable_join(photon::thread_create11([&] { p.set_value(); }));
+        EXPECT_EQ(std::future_status::ready, f.wait_until(last));
+        photon::thread_join(sender);
+
+        Mutex mu;
+        Lock lock(mu);
+        photon_std::condition_variable cv;
+        auto notify = photon::thread_enable_join(photon::thread_create11([&] {
+            Lock guard(mu);
+            cv.notify_one();
+        }));
+        EXPECT_EQ(std::cv_status::no_timeout, cv.wait_until(lock, last));
+        lock.unlock();
+        photon::thread_join(notify);
+    };
+    check(steady_clock::time_point::max());
+    check(time_point<steady_clock, milliseconds>::max());
+    check(time_point<steady_clock, seconds>::max());
+}
+
 TEST(std, zero_timeout_and_adopt) {
     Mutex mu;
     bool returned = false;

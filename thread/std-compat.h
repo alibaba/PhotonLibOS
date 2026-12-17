@@ -21,7 +21,7 @@ limitations under the License.
 #include <mutex>
 #include <shared_mutex>
 #include <future>
-#include <thread>
+#include <type_traits>
 #include <memory>
 #include <condition_variable>
 #include <system_error>
@@ -75,9 +75,17 @@ inline photon::Timeout after(uint64_t us) {
 template<class Clock, class Duration>
 auto remaining(const std::chrono::time_point<Clock, Duration>& t) {
     auto now = Clock::now();
-    // Subtracting from time_point::min() can wrap into a future deadline.
     using Delta = decltype(t - now);
-    return t <= now ? Delta::zero() : t - now;
+    using Wide = std::chrono::duration<long double, typename Delta::period>;
+    // Preserve small differences between nearby native clock ticks.
+    if (std::is_same<Duration, typename Clock::duration>::value &&
+        now.time_since_epoch().count() >= 0)
+        return t <= now ? Wide::zero() : Wide(t - now);
+
+    // Even a comparison can overflow when chrono converts a coarse
+    // time_point::max() to finer ticks. Widen before that conversion.
+    auto delta = Wide(t.time_since_epoch()) - Wide(now.time_since_epoch());
+    return delta > Wide::zero() ? delta : Wide::zero();
 }
 
 template<class Rep, class Period>
@@ -368,7 +376,7 @@ public:
     template<class Clock, class Duration>
     cv_status wait_until(std::unique_lock<mutex>& lock, const ::std::chrono::time_point<Clock, Duration>& t) {
         wait_once(lock, detail::after(__duration_to_microseconds(detail::remaining(t))));
-        return Clock::now() < t ? cv_status::no_timeout : cv_status::timeout;
+        return detail::remaining(t).count() > 0 ? cv_status::no_timeout : cv_status::timeout;
     }
 
     template<class Clock, class Duration, class Predicate>
