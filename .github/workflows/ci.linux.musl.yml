@@ -14,15 +14,24 @@ on:
 
 jobs:
   musl-build-and-test:
-    name: musl
+    name: musl (${{ matrix.arch }})
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       # 3.14 (musl 1.2.2) is the oldest supported release; newer ones only loosen
       # headers. gcc coverage comes from the glibc matrix. PHOTON_BUILD_DEPENDENCIES
       # builds every dependency from source; fuse, e2fsprogs and gsasl come from apk.
-      # docker (instead of `container:`) keeps the glibc-only node runtime out of the job.
+      # docker (instead of `container:`) keeps the glibc-only node runtime out of the job;
+      # alpine:3.14 pulls the image matching the native runner architecture.
       - name: Build
         timeout-minutes: 90
         run: |
