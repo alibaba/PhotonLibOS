@@ -300,13 +300,20 @@ namespace photon
         waitq(waitq&& rhs) = delete;
         void operator = (const waitq&) = delete;
         void operator = (waitq&&) = delete;
-        ~waitq() { assert(q.th == nullptr); }
+        ~waitq() { assert(q.empty()); }
 
     protected:
-        struct {
-            thread* th = nullptr;           // the first thread in queue, if any
+        struct wait_queue {
+            std::atomic<thread*> th{nullptr};
             spinlock lock;
-            operator bool () { return th; }
+
+            // Only the empty check may bypass lock. Never dereference an
+            // unlocked snapshot, since the waiter may already have exited.
+            bool empty() const { return !th.load(std::memory_order_acquire); }
+            operator bool() const { return !empty(); }
+            thread* front() const { return th.load(std::memory_order_relaxed); }
+            void push_back(thread* waiter);
+            void erase(thread* waiter);
         } q;
     };
 
@@ -521,7 +528,7 @@ namespace photon
         int signal(uint64_t count) {
             if (count == 0) return 0;
             locker<spinlock> guard(q.lock);
-            if (q.th)
+            if (q.front())
                 grant_waiters(count, guard);
             else
                 m_count.store(m_count.load(std::memory_order_relaxed) + count,

@@ -2278,6 +2278,33 @@ TEST(mutex, handoff_skips_interrupted_waiter) {
     EXPECT_EQ(2, order);
 }
 
+TEST(condition_variable, notify_as_soon_as_sleeping) {
+    photon::condition_variable cv;
+    auto waiter = CURRENT;
+    std::atomic<bool> stop{false};
+    // Once SLEEPING is visible, the notifier must find the first waiter
+    // even if the vCPU has not finished switching stacks.
+    std::thread notifier([&] {
+        for (int i = 0; !stop.load(); ++i) {
+            while (thread_stat(waiter) != SLEEPING) {
+                if (stop.load()) return;
+                spin_wait();
+            }
+            if (i % 2) {
+                ASSERT_EQ(1, cv.notify_all());
+            } else {
+                ASSERT_EQ(waiter, cv.notify_one());
+            }
+        }
+    });
+    DEFER({ stop = true; notifier.join(); });
+    for (int i = 0; i < 128; ++i) {
+        ASSERT_EQ(0, cv.wait_no_lock(1000000));
+        EXPECT_EQ(nullptr, cv.notify_one());
+        EXPECT_EQ(0, cv.notify_all());
+    }
+}
+
 TEST(condition_variable, notify_and_interrupt_reacquire_mutex) {
     photon::condition_variable cv;
     photon::mutex m(0);

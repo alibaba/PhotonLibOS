@@ -184,7 +184,7 @@ namespace photon
         void* _ptr;
     };
 
-    struct thread_list;
+    using wait_queue = waitq::wait_queue;
     struct thread : public intrusive_list_node<thread> {
         volatile vcpu_t* vcpu;
         Stack stack;
@@ -192,7 +192,7 @@ namespace photon
         // A thief can check membership while the owner reorders its heap.
         std::atomic<int> idx{-1};
         std::atomic<int> error_number{0};
-        thread_list* waitq = nullptr;       /* the q if WAITING in a queue */
+        wait_queue* waitq = nullptr;       /* the q if WAITING in a queue */
         std::atomic<uint32_t> flags{0};
         std::atomic<uint16_t> state{states::READY};
         spinlock lock, _;                   // Current usage of thread.lock:
@@ -351,13 +351,21 @@ namespace photon
     static_assert(offsetof(thread,  tls) == offsetof(partial_thread,  tls), "...");
     static_assert(offsetof(thread,flags) == offsetof(partial_thread,flags), "...");
 
+    inline void wait_queue::push_back(thread* waiter) {
+        if (auto head = front())
+            head->insert_tail(waiter);
+        else
+            th.store(waiter, std::memory_order_release);
+    }
+
+    inline void wait_queue::erase(thread* waiter) {
+        auto next = waiter->remove_from_list();
+        if (front() == waiter)
+            th.store(next, std::memory_order_release);
+    }
+
     struct thread_list : public intrusive_list<thread>
     {
-        spinlock lock;
-        thread_list() = default;
-        thread_list(thread* head) {
-            this->node = head;
-        }
         thread* eject_whole() {
             auto p = node;
             node = nullptr;
@@ -673,12 +681,18 @@ namespace photon
             // __builtin_prefetch((char*)t + CACHE_LINE_SIZE, 0);
 #endif
         }
-        Switch remove_current(states new_state) const {
+        Switch remove_current(states new_state, wait_queue* queue = nullptr) const {
             assert(!current->single());
             auto from = current;
             auto to = from->remove_from_list();
             set_current(to);
             prefetch_context(from, to);
+            // A notifier that observes SLEEPING must also see the waiter.
+            // The caller holds both the queue lock and the thread lock.
+            if (queue) {
+                queue->push_back(from);
+                from->waitq = queue;
+            }
             from->state.store(new_state, std::memory_order_release);
             to->state.store(states::RUNNING, std::memory_order_release);
             return {from, to};
@@ -1437,7 +1451,7 @@ insert_list:
     }
 
     __attribute__((always_inline)) inline
-    Switch prepare_usleep(Timeout timeout, thread_list* waitq, RunQ rq = {},
+    Switch prepare_usleep(Timeout timeout, wait_queue* waitq, RunQ rq = {},
                           bool waitq_locked = false, bool cancel_on_shutdown = false)
     {
         spinlock* waitq_lock = waitq ? &waitq->lock : nullptr;
@@ -1453,11 +1467,7 @@ insert_list:
         // A READY interrupt may have raced the return from the last yield.
         // The thread lock excludes it from this new sleep.
         rq.current->error_number.store(0, std::memory_order_relaxed);
-        auto sw = AtomicRunQ(rq).remove_current(states::SLEEPING);
-        if (waitq) {
-            waitq->push_back(sw.from);
-            sw.from->waitq = waitq;
-        }
+        auto sw = AtomicRunQ(rq).remove_current(states::SLEEPING, waitq);
         if_update_now(true);
         sw.from->ts_wakeup = timeout.expiration();
         sw.from->get_vcpu()->sleepq.push(sw.from);
@@ -1469,7 +1479,7 @@ insert_list:
         return 0;
     }
     // returns 0 if slept well (at lease `useconds`), -1 otherwise
-    static int thread_usleep(Timeout timeout, thread_list* waitq)
+    static int thread_usleep(Timeout timeout, wait_queue* waitq)
     {
         if (unlikely(timeout.expired())) {
             return yield_as_sleep();
@@ -1488,7 +1498,7 @@ insert_list:
     }
 
     static int thread_usleep_defer(Timeout timeout,
-        thread_list* waitq, defer_func defer, void* defer_arg)
+        wait_queue* waitq, defer_func defer, void* defer_arg)
     {
         auto r = prepare_usleep(timeout, waitq);
         return sleep_with_defer(r, defer, defer_arg);
@@ -1775,21 +1785,17 @@ insert_list:
     }
     int waitq::wait(Timeout timeout)
     {
-        static_assert(sizeof(q) == sizeof(thread_list), "...");
-        auto lst = (thread_list*)&q;
-        int ret = thread_usleep(timeout, lst);
+        int ret = thread_usleep(timeout, &q);
         return waitq_translate_errno(ret);
     }
     int waitq::wait_defer(Timeout timeout, void(*defer)(void*), void* arg) {
-        static_assert(sizeof(q) == sizeof(thread_list), "...");
-        auto lst = (thread_list*)&q;
-        int ret = thread_usleep_defer(timeout, lst, defer, arg);
+        int ret = thread_usleep_defer(timeout, &q, defer, arg);
         return waitq_translate_errno(ret);
     }
 
     // Pin before unlinking. Timeout and interrupt take the locks in the
     // opposite order, so a failed try_lock must release the queue and retry.
-    static bool take_waiter(thread_list* queue, thread* th) {
+    static bool take_waiter(wait_queue* queue, thread* th) {
         if (th->lock.try_lock() != 0) return false;
         assert(th->waitq == queue && th->state == states::SLEEPING);
         queue->erase(th);
@@ -1837,11 +1843,12 @@ insert_list:
 
     thread* waitq::resume_one(int error_number)
     {
+        if (q.empty()) return nullptr;
         while (true) {
             locker<spinlock> guard(q.lock);
-            auto th = q.th;
+            auto th = q.front();
             if (!th) return nullptr;
-            if (take_waiter((thread_list*)&q, th)) {
+            if (take_waiter(&q, th)) {
                 guard.unlock();
                 prelocked_thread_interrupt(th, error_number);
                 th->lock.unlock();
@@ -1854,15 +1861,15 @@ insert_list:
 
     int waitq::resume_all(int error_number)
     {
+        if (q.empty()) return 0;
         thread_list ready;
         int count = 0;
         while (true) {
             bool retry = false;
             {
                 SCOPED_LOCK(q.lock);
-                while (q.th) {
-                    auto th = q.th;
-                    if (!take_waiter((thread_list*)&q, th)) {
+                while (auto th = q.front()) {
+                    if (!take_waiter(&q, th)) {
                         retry = true;
                         break;
                     }
@@ -1921,7 +1928,7 @@ insert_list:
             errno = ETIMEDOUT;
             return -1;
         }
-        auto r = prepare_usleep(timeout, (thread_list*)&q, {}, true, CancelOnShutdown);
+        auto r = prepare_usleep(timeout, &q, {}, true, CancelOnShutdown);
         // As in waitq::wait, the sleeper is already off the runq and
         // pinned to this vCPU by its sleepq entry until we switch.
         q.lock.unlock();
@@ -1948,8 +1955,8 @@ insert_list:
     {
         while (true) {
             locker<spinlock> guard(m->q.lock);
-            auto th = m->q.th;
-            if (th && !take_waiter((thread_list*)&m->q, th)) {
+            auto th = m->q.front();
+            if (th && !take_waiter(&m->q, th)) {
                 guard.unlock();
                 spin_wait();
                 continue;
@@ -2025,7 +2032,7 @@ insert_list:
     int spinlock_lock(void* arg) {
         return ((spinlock*)arg)->lock();
     }
-    static int cvar_do_wait(thread_list* q, void* m, Timeout timeout, int(*lock)(void*), void(*unlock)(void*), bool cancel_on_shutdown = false) {
+    static int cvar_do_wait(wait_queue* q, void* m, Timeout timeout, int(*lock)(void*), void(*unlock)(void*), bool cancel_on_shutdown = false) {
         assert(m);
         if (!m)
             LOG_ERROR_RETURN(EINVAL, -1, "there must be a lock");
@@ -2050,10 +2057,10 @@ insert_list:
     }
     int condition_variable::wait(mutex* m, Timeout timeout)
     {
-        return cvar_do_wait((thread_list*)&q, m, timeout, mutex_lock, mutex_unlock);
+        return cvar_do_wait(&q, m, timeout, mutex_lock, mutex_unlock);
     }
     int condition_variable::wait_interruptible(mutex* m, Timeout timeout) {
-        int ret = cvar_do_wait((thread_list*)&q, m, timeout, mutex_lock, mutex_unlock, true);
+        int ret = cvar_do_wait(&q, m, timeout, mutex_lock, mutex_unlock, true);
         // Shutdown can also interrupt the mandatory relock after a notify.
         if (unlikely(CURRENT->is_shutting_down())) {
             errno = EPERM;
@@ -2063,12 +2070,12 @@ insert_list:
     }
     int condition_variable::wait(spinlock* m, Timeout timeout)
     {
-        return cvar_do_wait((thread_list*)&q, m, timeout, spinlock_lock, spinlock_unlock);
+        return cvar_do_wait(&q, m, timeout, spinlock_lock, spinlock_unlock);
     }
     // Keep the context switch and its saved registers off the immediate path.
     // A positive result means a grant, zero a plain wake, and -1 an error.
     static __attribute__((noinline)) int semaphore_sleep(
-            thread_list* queue, locker<spinlock>& guard, uint64_t count,
+            wait_queue* queue, locker<spinlock>& guard, uint64_t count,
             Timeout timeout, bool cancel_on_shutdown) {
         auto r = prepare_usleep(timeout, queue, {}, true, cancel_on_shutdown);
         if (!r.from) return -1;
@@ -2090,7 +2097,7 @@ insert_list:
         while (true) {
             locker<spinlock> guard(q.lock);
             auto available = m_count.load(std::memory_order_relaxed);
-            if (available >= count && (!q.th || m_ooo_resume)) {
+            if (available >= count && (!q.front() || m_ooo_resume)) {
                 m_count.store(available - count, std::memory_order_relaxed);
                 return 0;
             }
@@ -2100,7 +2107,7 @@ insert_list:
                 errno = ETIMEDOUT;
                 return -1;
             }
-            int ret = semaphore_sleep((thread_list*)&q, guard, count, timeout, CancelOnShutdown);
+            int ret = semaphore_sleep(&q, guard, count, timeout, CancelOnShutdown);
             if (ret > 0) return 0;
             if (guard) return ret;  // shutdown prevented enqueue
             if (!m_ooo_resume) {
@@ -2108,7 +2115,7 @@ insert_list:
                 // nobody else will signal. Preserve the original reason.
                 auto eno = errno;
                 guard.lock();
-                if (q.th && m_count.load(std::memory_order_relaxed))
+                if (q.front() && m_count.load(std::memory_order_relaxed))
                     grant_waiters(0, guard);
                 errno = eno;
             }
@@ -2120,10 +2127,10 @@ insert_list:
 
     void semaphore::grant_waiters(uint64_t added, locker<spinlock>& guard) {
         thread_list ready;
-        auto queue = (thread_list*)&q;
+        auto queue = &q;
         while (true) {
             auto available = m_count.load(std::memory_order_relaxed) + added;
-            auto th = q.th;
+            auto th = q.front();
             bool retry = false;
             if (th) {
                 auto last = th->prev();
@@ -2168,7 +2175,7 @@ insert_list:
         if (mode != RLOCK && mode != WLOCK)
             LOG_ERROR_RETURN(EINVAL, -1, "unknown lock mode ", mode);
 
-        auto q = (thread_list*)&cvar.q;
+        auto q = &cvar.q;
         while (true) {
             // The queue lock protects both ownership and admission. Once
             // queued, a writer cannot be bypassed by newly arriving readers.
@@ -2194,7 +2201,7 @@ insert_list:
 
     int rwlock::unlock()
     {
-        auto q = (thread_list*)&cvar.q;
+        auto q = &cvar.q;
         thread_list granted;
         while (true) {
             locker<spinlock> guard(q->lock);
@@ -2254,7 +2261,7 @@ insert_list:
     template<bool CancelOnShutdown>
     int qrwlock::lock_slow(int mode, Timeout timeout) {
         auto& cv = mode == WLOCK ? cv_unique : cv_shared;
-        auto q = (thread_list*)&cv.q;
+        auto q = &cv.q;
         register_waiter(true);
         DEFER(register_waiter(false));
         while (true) {
@@ -2289,7 +2296,7 @@ insert_list:
 
     void qrwlock::unlock_slow(bool saturated) {
         thread_list ready;
-        auto select = [&](thread_list* queue, bool one) {
+        auto select = [&](wait_queue* queue, bool one) {
             while (true) {
                 locker<spinlock> guard(queue->lock);
                 while (auto th = queue->front()) {
@@ -2303,8 +2310,8 @@ insert_list:
             }
         };
         // Only readers can use a reopened slot at the reader limit.
-        if (!saturated) select((thread_list*)&cv_unique.q, true);
-        if (ready.empty()) select((thread_list*)&cv_shared.q, false);
+        if (!saturated) select(&cv_unique.q, true);
+        if (ready.empty()) select(&cv_shared.q, false);
 
         // Drop the reference before entering an event engine. Only the
         // detached threads may be accessed from here on.
