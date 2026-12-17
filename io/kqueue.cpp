@@ -29,8 +29,6 @@ namespace photon {
 constexpr static EventsMap<EVUnderlay<EVFILT_READ, EVFILT_WRITE, EVFILT_EXCEPT>>
     evmap;
 
-constexpr static struct timespec tm00 = {0, 0};
-
 class KQueue : public MasterEventEngine, public CascadingEventEngine, public ResetHandle {
 public:
     struct InFlightEvent {
@@ -39,7 +37,8 @@ public:
         void* writer_data;
         void* error_data;
     };
-    struct kevent _events[32];
+    // Darwin does not allow mixing kevent and kevent64 on the same kqueue.
+    struct kevent64_s _events[32];
     int _kq = -1;
     uint32_t _n = 0;    // # of events to submit
 
@@ -54,7 +53,7 @@ public:
         LOG_DEBUG("kqueue_fd = ", _kq);
         if (enqueue(_kq, EVFILT_USER, EV_ADD | EV_CLEAR, 0, nullptr, true) < 0) {
             DEFER({ close(_kq); _kq = -1; });
-            LOG_ERRNO_RETURN(0, -1, "failed to setup self-wakeup EVFILT_USER event by kevent()");
+            LOG_ERRNO_RETURN(0, -1, "failed to setup self-wakeup EVFILT_USER event by kevent64()");
         }
         return 0;
     }
@@ -75,14 +74,20 @@ public:
             close(_kq);
     }
 
-    int do_kevent(const struct kevent *changelist, int nchanges,
-                        struct kevent *eventlist,  int nevents,
-                        const struct timespec *timeout, int ntry = 5) {
+    int do_kevent(const struct kevent64_s* changelist, int nchanges,
+                  struct kevent64_s* eventlist, int nevents,
+                  uint64_t timeout, int ntry = 5) {
+        // A zero timespec can still arm a timer and block in XNU's kqueue_scan.
+        // Busy vCPUs must return immediately when the queue is empty.
+        auto flags = timeout ? KEVENT_FLAG_NONE : KEVENT_FLAG_IMMEDIATE;
+        struct timespec tm;
+        tm.tv_sec = timeout / 1000000;
+        tm.tv_nsec = (timeout % 1000000) * 1000;
         int ret;
         for (int i = 1; i <= ntry; ++i) {
-            ret = kevent(_kq, changelist, nchanges, eventlist, nevents, timeout);
+            ret = kevent64(_kq, changelist, nchanges, eventlist, nevents, flags, timeout ? &tm : nullptr);
             if (likely(ret >= 0)) return ret;
-            LOG_ERROR("failed to call kevent(`, `)", VALUE(nchanges), VALUE(nevents), ERRNO());
+            LOG_ERROR("failed to call kevent64(`, `)", VALUE(nchanges), VALUE(nevents), ERRNO());
             usleep(100 * 1000);
         }
         return ret;
@@ -91,10 +96,10 @@ public:
     int enqueue(int fd, short event, uint16_t action, uint32_t event_flags, void* udata, bool immediate = false) {
         assert(_n < LEN(_events));
         auto entry = &_events[_n++];
-        EV_SET(entry, fd, event, action, event_flags, 0, udata);
+        EV_SET64(entry, fd, event, action, event_flags, 0, (uintptr_t)udata, 0, 0);
         if (immediate || _n == LEN(_events)) {
             DEFER(_n = 0);
-            return do_kevent(_events, _n, nullptr, 0, &tm00);
+            return do_kevent(_events, _n, nullptr, 0, 0);
         }
         return 0;
     }
@@ -122,12 +127,9 @@ public:
 
     ssize_t wait_and_fire_events(uint64_t timeout) override {
         ssize_t nev = 0;
-        struct timespec tm;
-        tm.tv_sec = timeout / 1000 / 1000;
-        tm.tv_nsec = (timeout % (1000 * 1000)) * 1000;
 
     again:
-        int ret = do_kevent(_events, _n, _events, LEN(_events), &tm);
+        int ret = do_kevent(_events, _n, _events, LEN(_events), timeout);
         if (ret < 0) return ret;
 
         _n = 0;
@@ -140,7 +142,7 @@ public:
             }
         }
         if (ret == (int)LEN(_events)) {  // there may be more events
-            tm.tv_sec = tm.tv_nsec = 0;
+            timeout = 0;
             goto again;
         }
         return nev;
@@ -150,9 +152,9 @@ public:
         // cannot call `enqueue` directly since it will be called from another vCPU.
         // directly use kqueue to submit event, which is safe.
         // as same as `enqueue(_kq, EVFILT_USER, EV_ONESHOT, NOTE_TRIGGER, nullptr, true)`
-        struct kevent entry;
-        EV_SET(&entry, _kq, EVFILT_USER, EV_ONESHOT, NOTE_TRIGGER, 0, nullptr);
-        return do_kevent(&entry, 1, nullptr, 0, &tm00);
+        struct kevent64_s entry;
+        EV_SET64(&entry, _kq, EVFILT_USER, EV_ONESHOT, NOTE_TRIGGER, 0, 0, 0, 0);
+        return do_kevent(&entry, 1, nullptr, 0, 0);
     }
 
     std::string_view get_engine_name() const override { return "kqueue"; }
@@ -227,14 +229,14 @@ public:
         if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
         if (count > LEN(_events))
             count = LEN(_events);
-        ret = do_kevent(_events, _n, _events, count, &tm00);
+        ret = do_kevent(_events, _n, _events, count, 0);
         if (ret < 0)
-            LOG_ERRNO_RETURN(0, -1, "failed to call kevent()");
+            LOG_ERRNO_RETURN(0, -1, "failed to call kevent64()");
 
         _n = 0;
         assert(ret <= (int) count);
         for (int i = 0; i < ret; ++i) {
-            data[i] = _events[i].udata;
+            data[i] = (void*)_events[i].udata;
         }
         return ret;
     }
