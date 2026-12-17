@@ -1900,6 +1900,7 @@ insert_list:
     template<bool CancelOnShutdown>
     int mutex::lock_impl(Timeout timeout) {
         if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) return 0;
+        const auto direct = retries / 2;
         for (auto re = retries; re; --re) {
             int ret = thread_yield();
             if (unlikely(ret)) { errno = ret; return -1; }
@@ -1907,8 +1908,11 @@ insert_list:
                 errno = ETIMEDOUT;
                 return -1;
             }
-            // Failed retries should not take exclusive cache ownership.
-            if (!owner.load(std::memory_order_relaxed) && try_lock() == 0)
+            // Avoid exclusive cache traffic at first. Read-only probes can
+            // miss short releases across cores, so spend the second half of
+            // the same yield budget competing directly before queueing.
+            if ((re <= direct || !owner.load(std::memory_order_relaxed)) &&
+                try_lock() == 0)
                 return 0;
         }
     again:
