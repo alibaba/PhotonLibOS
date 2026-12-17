@@ -2747,6 +2747,96 @@ TEST(qrwlock, TryLock) {
     mtx.unlock();
 }
 
+TEST(qrwlock, BargingAndInterruptedRetry) {
+    qrwlock mtx;
+    ASSERT_EQ(0, mtx.lock(RLOCK));
+    auto writer = thread_create11([&] {
+        EXPECT_EQ(-1, mtx.lock(WLOCK, 1000000));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto join = thread_enable_join(writer);
+    thread_yield_to(writer);
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+
+    // A queued writer does not close the reader fast path.
+    EXPECT_EQ(0, mtx.try_lock(RLOCK));
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(READY, thread_stat(writer));
+
+    // Even after notification, the writer must compete for ownership.
+    EXPECT_EQ(0, mtx.try_lock(RLOCK));
+    thread_yield_to(writer);
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+    thread_interrupt(writer, -1);
+    thread_yield_to(writer);
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+    thread_interrupt(writer, EINTR);
+    thread_join(join);
+    EXPECT_EQ(1u, mtx.lock_state.load());
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(0u, mtx.lock_state.load());
+}
+
+TEST(qrwlock, ReaderSlotReopensBeforeLastUnlock) {
+    qrwlock mtx;
+    constexpr auto limit = qrwlock::MAX_SHARED_LOCK_COUNT;
+    for (uint64_t i = 0; i < limit; ++i)
+        ASSERT_EQ(0, mtx.try_lock(RLOCK));
+    EXPECT_EQ(-1, mtx.try_lock(RLOCK));
+    auto reader = thread_create11([&] {
+        ASSERT_EQ(0, mtx.lock(RLOCK, 1000000));
+        EXPECT_EQ(-1, mtx.try_lock(RLOCK));
+        EXPECT_EQ(0, mtx.unlock());
+    });
+    auto join = thread_enable_join(reader);
+    thread_yield_to(reader);
+    EXPECT_EQ(SLEEPING, thread_stat(reader));
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(READY, thread_stat(reader));
+    thread_join(join);
+    for (uint64_t i = 1; i < limit; ++i)
+        ASSERT_EQ(0, mtx.unlock());
+    EXPECT_EQ(0u, mtx.lock_state.load());
+}
+
+TEST(qrwlock, RemoteWriterWakesWriterThenReaders) {
+    qrwlock mtx;
+    photon::semaphore held, release;
+    auto owner = spawn_vcpu(0, [&] {
+        EXPECT_EQ(0, mtx.lock(WLOCK));
+        held.signal(1);
+        EXPECT_EQ(0, release.wait(1));
+        EXPECT_EQ(0, mtx.unlock());
+    });
+    EXPECT_EQ(0, held.wait(1));
+    int order = 0;
+    auto waiter = [&](int mode) {
+        auto th = thread_create11([&, mode] {
+            ASSERT_EQ(0, mtx.lock(mode, 1000000));
+            if (mode == WLOCK) EXPECT_EQ(0, order);
+            else EXPECT_GT(order, 0);
+            ++order;
+            EXPECT_EQ(0, mtx.unlock());
+        });
+        auto join = thread_enable_join(th);
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        return join;
+    };
+    auto first = waiter(RLOCK);
+    auto second = waiter(RLOCK);
+    auto writer = waiter(WLOCK);
+    release.signal(1);
+    thread_join(writer);
+    thread_join(first);
+    thread_join(second);
+    owner.join();
+    EXPECT_EQ(3, order);
+    EXPECT_EQ(0u, mtx.lock_state.load());
+}
+
 TEST(qrwlock, MultipleReaders) {
     qrwlock mtx;
     constexpr int NUM_READERS = 100;
@@ -2879,6 +2969,7 @@ TEST(qrwlock, LockTimeout) {
 
     photon::thread_join(jh);
     mtx.unlock();
+    EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
 TEST(qrwlock, WriteLockTimeout) {
@@ -2899,6 +2990,7 @@ TEST(qrwlock, WriteLockTimeout) {
 
     photon::thread_join(jh);
     mtx.unlock();
+    EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
 int main(int argc, char** arg)

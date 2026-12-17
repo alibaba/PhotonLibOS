@@ -2184,6 +2184,44 @@ insert_list:
         resume_pinned(granted, -1);
         return 0;
     }
+    int qrwlock::lock_slow(int mode, Timeout timeout) {
+        auto& cv = mode == WLOCK ? cv_unique : cv_shared;
+        auto q = (thread_list*)&cv.q;
+        // Register under the same queue lock used by notify. If unlock
+        // precedes this RMW, the retry observes the release or a later
+        // owner. Otherwise the releaser sees our registration and must
+        // take the queue lock before it can pass the new sleeper.
+        q->lock.lock();
+        lock_state.fetch_add(WAITER, std::memory_order_relaxed);
+        DEFER(lock_state.fetch_sub(WAITER, std::memory_order_relaxed));
+        while (true) {
+            if (try_lock(mode) == 0) {
+                q->lock.unlock();
+                return 0;
+            }
+            auto r = prepare_usleep(timeout, q, {}, true);
+            q->lock.unlock();
+            switch_context(r.from, r.to);
+            assert(!r.from->waitq);
+            int ret = waitq_translate_errno(r.from->set_error_number());
+            // A wakeup offers another attempt, never ownership. Keep the
+            // registration across retries and use the original deadline.
+            if (ret < 0 || try_lock(mode) == 0) return ret;
+            q->lock.lock();
+        }
+    }
+
+    void qrwlock::wake_waiters(uint64_t owners) {
+        // At saturation readers can proceed while a writer still cannot.
+        // Several slots may have opened before we reach the queue.
+        if (owners == MAX_SHARED_LOCK_COUNT || !cv_unique.notify_one())
+            cv_shared.notify_all();
+    }
+
+    int qrwlock::unlock_error() {
+        LOG_ERROR_RETURN(ENOLCK, -1, "qrwlock is not locked");
+    }
+
     void disposable_semaphore::defer(void* arg) {
         auto _this = (disposable_semaphore*)arg;
         _this->signal();

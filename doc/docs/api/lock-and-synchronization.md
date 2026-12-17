@@ -126,6 +126,15 @@ Progress assumes holders release the lock and the scheduler runs the selected
 waiters. A timeout or interrupt can remove a pending request. Queue order
 does not impose a wall-clock bound on acquisition latency.
 
+#### qrwlock
+
+`qrwlock` favors throughput on read-heavy workloads. It accepts the same
+`RLOCK` and `WLOCK` modes, and supports `try_lock(mode)`. New arrivals may
+pass queued waiters. Unlock normally wakes one writer if any are queued,
+otherwise it wakes the readers. A wakeup only offers another chance to
+acquire the lock. Under sustained read traffic a writer can repeatedly
+lose that race. Use `rwlock` when both sides need starvation prevention.
+
 ## All Synchronization Primitives
 
 | Primitive | Notes |
@@ -154,6 +163,22 @@ switching stacks. The sleep queue keeps it on the original vCPU.
 By default, unlock assigns ownership to the first queued waiter before
 making it runnable. With `contending=true`, unlock clears the owner and
 the woken waiter must compete again.
+
+### qrwlock
+
+One atomic word holds the owner state and the number of registered slow
+paths. An uncontended unlock skips both wait queues. A contender registers
+under its queue lock and retries before sleeping. Unlock either precedes
+registration, making the released state visible to the retry, or observes
+the registration and checks for waiters. A registration survives retries
+and ends on acquisition, timeout or interruption. The original deadline
+applies across retries.
+
+At the limit of 65,536 concurrent read acquisitions, the first release
+reopens capacity for readers even if other readers still hold the lock.
+
+The state encoding changed. Rebuild the library and all code sharing a
+`qrwlock` together, including callers using the inline fast paths.
 
 ### Notifications and permits
 
