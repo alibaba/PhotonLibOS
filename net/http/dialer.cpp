@@ -211,12 +211,15 @@ public:
         auto resolver = get_resolver(target);
         if (!resolver)
             LOG_ERRNO_RETURN(0, nullptr, "failed to create the DNS resolver");
-        auto address = resolver->resolve(host);
+        errno = 0;
+        auto address = resolver->resolve_with_timeout(host, target.request_timeout);
+        if (target.request_timeout.expired() || (address.undefined() && errno == ETIMEDOUT))
+            LOG_ERROR_RETURN(ETIMEDOUT, nullptr, "DNS resolution timed out for `", host);
         if (address.undefined())
             LOG_ERROR_RETURN(ENOENT, nullptr, "DNS resolve failed, name = `", host);
 
         EndPoint endpoint(address, port);
-        m_tcp->timeout(timeout);
+        m_tcp->timeout(std::min(timeout, target.request_timeout.timeout()));
         auto stream = m_tcp->connect(endpoint);
         if (stream) {
             LOG_DEBUG("Connected ` ", endpoint, VALUE(host));

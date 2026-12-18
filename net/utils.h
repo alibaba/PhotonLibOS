@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include <photon/common/callback.h>
+#include <photon/common/timeout.h>
 #include <photon/thread/thread11.h>
 #include <photon/common/string_view.h>
 #include <photon/net/socket.h>
@@ -153,6 +154,12 @@ public:
     virtual IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr> filter) = 0;
     // Discard cache of a hostname, ip can be specified
     virtual void discard_cache(std::string_view host, IPAddr ip = IPAddr()) = 0;
+    // Custom resolvers can opt into the caller's deadline without changing
+    // existing resolve()/resolve_filter() implementations.
+    virtual IPAddr resolve_with_timeout(std::string_view host, Timeout,
+                                        Delegate<bool, IPAddr> filter = {}) {
+        return filter ? resolve_filter(host, filter) : resolve(host);
+    }
 };
 
 /**

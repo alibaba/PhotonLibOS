@@ -275,8 +275,14 @@ protected:
         IPAddrList *addrs;
         photon::semaphore sem;
     };
-    IPAddr do_resolve(std::string_view host, Delegate<bool, IPAddr> filter) {
+
+public:
+    IPAddr resolve_with_timeout(std::string_view host, Timeout timeout,
+                                Delegate<bool, IPAddr> filter = {}) override {
+        timeout.timeout_at_most(resolve_timeout_);
         auto ctr = [&]() -> IPAddrList* {
+            if (timeout.expired())
+                LOG_ERROR_RETURN(ETIMEDOUT, nullptr, "DNS resolution timed out for `", host);
             std::unique_ptr<IPAddrList> addrs(new IPAddrList());
             auto ctx = std::make_shared<ResolveCtx>();
             ctx->addrs = addrs.get();
@@ -294,10 +300,15 @@ protected:
                 _gethostbyname(ctx->host, cb);
                 ctx->sem.signal(1);
             }).detach();
-            ctx->sem.wait(1, resolve_timeout_);
+            auto ret = ctx->sem.wait(1, timeout);
+            auto error = errno;
             SCOPED_LOCK(ctx->lock);
             ctx->addrs = nullptr;
             ctx->filter = {};
+            if (ret < 0)
+                LOG_ERROR_RETURN(error, nullptr, "DNS resolution failed for `", host);
+            if (timeout.expired())
+                LOG_ERROR_RETURN(ETIMEDOUT, nullptr, "DNS resolution timed out for `", host);
             if (addrs->empty()) {
                 return nullptr;
             }
@@ -312,15 +323,14 @@ protected:
         return ips->round_robin_next()->addr;
     }
 
-public:
     DefaultResolver(uint64_t cache_ttl, uint64_t resolve_timeout)
         : dnscache_(cache_ttl), resolve_timeout_(resolve_timeout) {}
     IPAddr resolve(std::string_view host) override {
-        return do_resolve(host, nullptr);
+        return resolve_with_timeout(host, {});
     }
 
     IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr> filter) override {
-        return do_resolve(host, filter);
+        return resolve_with_timeout(host, {}, filter);
     }
 
     void discard_cache(std::string_view host, IPAddr ip) override {
