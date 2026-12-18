@@ -340,17 +340,20 @@ namespace photon
     static_assert(offsetof(thread,  tls) == offsetof(partial_thread,  tls), "...");
     static_assert(offsetof(thread,flags) == offsetof(partial_thread,flags), "...");
 
-    inline void wait_queue::push_back(thread* waiter) {
-        if (auto head = front())
+    // Both the queue and the waiter are locked while membership changes.
+    static inline void enqueue_waiter(wait_queue* queue, thread* waiter) {
+        if (auto head = queue->front())
             head->insert_tail(waiter);
         else
-            th.store(waiter, std::memory_order_release);
+            queue->th.store(waiter, std::memory_order_release);
+        waiter->waitq = queue;
     }
 
-    inline void wait_queue::erase(thread* waiter) {
+    static inline void unlink_waiter(wait_queue* queue, thread* waiter) {
         auto next = waiter->remove_from_list();
-        if (front() == waiter)
-            th.store(next, std::memory_order_release);
+        if (queue->front() == waiter)
+            queue->th.store(next, std::memory_order_release);
+        waiter->waitq = nullptr;
     }
 
     struct thread_list : public intrusive_list<thread>
@@ -678,10 +681,7 @@ namespace photon
             prefetch_context(from, to);
             // A notifier that observes SLEEPING must also see the waiter.
             // The caller holds both the queue lock and the thread lock.
-            if (queue) {
-                queue->push_back(from);
-                from->waitq = queue;
-            }
+            if (queue) enqueue_waiter(queue, from);
             from->state.store(new_state, std::memory_order_release);
             to->state.store(states::RUNNING, std::memory_order_release);
             return {from, to};
@@ -750,8 +750,7 @@ namespace photon
         if (waitq) {
             SCOPED_LOCK(waitq->lock);
             assert(waitq->front());
-            waitq->erase(this);
-            waitq = nullptr;
+            unlink_waiter(waitq, this);
         } else {
             assert(this->single());
         }
@@ -1797,8 +1796,7 @@ insert_list:
     static bool take_waiter(wait_queue* queue, thread* th) {
         if (th->lock.try_lock() != 0) return false;
         assert(th->waitq == queue && th->state == states::SLEEPING);
-        queue->erase(th);
-        th->waitq = nullptr;
+        unlink_waiter(queue, th);
         return true;
     }
 

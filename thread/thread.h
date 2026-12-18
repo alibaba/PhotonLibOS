@@ -304,8 +304,6 @@ namespace photon
             bool empty() const { return !th.load(std::memory_order_acquire); }
             operator bool() const { return !empty(); }
             thread* front() const { return th.load(std::memory_order_relaxed); }
-            void push_back(thread* waiter);
-            void erase(thread* waiter);
         } q;
     };
 
