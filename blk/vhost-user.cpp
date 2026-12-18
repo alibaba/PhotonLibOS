@@ -763,11 +763,10 @@ struct VhostUserDeviceImpl : IBlkDevice {
     // `body` and the delegate it holds outlive the handoff for the same reason
     // run_off_vcpu's do: the caller blocks on `done` before it returns. Publishing
     // the field ahead of go.signal(1) and reading it after go.wait(1) needs no fence
-    // of its own -- semaphore::signal adds to m_count with a seq_cst fetch_add and
-    // try_subtract takes it with a seq_cst compare_exchange, so both sides order on
-    // that one object and the write happens-before the read. The same pair covers
-    // `done` in the other direction, which is what makes the caller's read of
-    // whatever the body wrote safe.
+    // of its own. An immediate wait acquires the semaphore lock released by
+    // signal. A queued waiter receives its grant through the scheduler's
+    // wakeup path. Both paths publish the field to the worker, and the same
+    // ordering on `done` publishes the body's writes back to the caller.
     void run_on_home(Vq* q, TempDelegate<void> body) {
         if (!q->x.worker) {
             // No worker means no loop on any vcpu, and that is an invariant now

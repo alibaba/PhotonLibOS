@@ -165,14 +165,7 @@ namespace photon
     };
 
     // this function doesn't affect whether WS is enabled or not for the thread
-    inline void thread_pause_work_stealing(bool flag, thread* th = CURRENT) {
-        auto& flags = ((partial_thread*)th)->flags;
-        if (flag) {
-            flags |= THREAD_PAUSE_WORK_STEALING;
-        } else {
-            flags &= ~THREAD_PAUSE_WORK_STEALING;
-        }
-    }
+    void thread_pause_work_stealing(bool flag, thread* th = CURRENT);
     #define SCOPED_PAUSE_WORK_STEALING               \
         thread_pause_work_stealing(true);            \
         DEFER(thread_pause_work_stealing(false));
@@ -299,13 +292,20 @@ namespace photon
         waitq(waitq&& rhs) = delete;
         void operator = (const waitq&) = delete;
         void operator = (waitq&&) = delete;
-        ~waitq() { assert(q.th == nullptr); }
+        ~waitq() { assert(q.empty()); }
 
     protected:
-        struct {
-            thread* th = nullptr;           // the first thread in queue, if any
+        struct wait_queue {
+            std::atomic<thread*> th{nullptr};
             spinlock lock;
-            operator bool () { return th; }
+
+            // Only the empty check may bypass lock. Never dereference an
+            // unlocked snapshot, since the waiter may already have exited.
+            bool empty() const { return !th.load(std::memory_order_acquire); }
+            operator bool() const { return !empty(); }
+            thread* front() const { return th.load(std::memory_order_relaxed); }
+            void push_back(thread* waiter);
+            void erase(thread* waiter);
         } q;
     };
 
@@ -324,6 +324,9 @@ namespace photon
         }
 
     protected:
+        // The std-compatible wrappers also honor shutdown before parking.
+        template<bool CancelOnShutdown>
+        int lock_impl(Timeout timeout);
         std::atomic<thread*> owner{nullptr};
         uint16_t retries;
         spinlock splock;
@@ -343,6 +346,8 @@ namespace photon
         int try_lock();
         void unlock();
     protected:
+        template<bool CancelOnShutdown>
+        int lock_impl(Timeout timeout);
         int32_t recursive_count = 0;
     };
 
@@ -471,6 +476,7 @@ namespace photon
         int notify_all()     { return resume_all(); }
         int broadcast()      { return resume_all(); }
     protected:
+        int wait_interruptible(mutex* m, Timeout timeout);
         template<typename DO_WAIT, typename PRED>
         int do_wait_pred(DO_WAIT&& do_wait, PRED&& pred, Timeout timeout) {
             int ret = 0;
@@ -513,22 +519,26 @@ namespace photon
          */
         int signal(uint64_t count) {
             if (count == 0) return 0;
-            SCOPED_LOCK(splock);
-            auto cnt = m_count.fetch_add(count) + count;
-            try_resume(cnt);
+            locker<spinlock> guard(q.lock);
+            if (q.front())
+                grant_waiters(count, guard);
+            else
+                m_count.store(m_count.load(std::memory_order_relaxed) + count,
+                              std::memory_order_relaxed);
             return 0;
         }
 
+        // Unassigned permits. An ordered queue may be saving them for its head.
         uint64_t count() const {
             return m_count.load(std::memory_order_relaxed);
         }
 
     protected:
+        template<bool CancelOnShutdown>
+        int wait_impl(uint64_t count, Timeout timeout);
         std::atomic<uint64_t> m_count;
         bool m_ooo_resume;
-        spinlock splock;
-        bool try_subtract(uint64_t count);
-        void try_resume(uint64_t count);
+        void grant_waiters(uint64_t added, locker<spinlock>& guard);
     };
 
     // one-shot semaphore
@@ -613,108 +623,72 @@ namespace photon
     // for the read lock fast path.
     class qrwlock {
     protected:
-        constexpr static int64_t MAX_SHARED_LOCK_COUNT = 1 << 16;
-        constexpr static int64_t WRITE_LOCKED = -1;
+        static constexpr uint64_t MAX_SHARED_LOCK_COUNT = 1ULL << 16;
+        static constexpr uint64_t WRITE_LOCKED = MAX_SHARED_LOCK_COUNT + 1;
+        static constexpr uint64_t WAITER = 1ULL << 17;
+        static constexpr uint64_t OWNER_MASK = WAITER - 1;
 
-        // State encoding:
-        //   state > 0  : number of active readers
-        //   state == 0 : unlocked
-        //   state == -1: write-locked
+        static constexpr uint64_t WAKE_REF = 1ULL << 44;
+        static constexpr uint64_t WAITER_MASK = (WAKE_REF - 1) & ~OWNER_MASK;
 
-        std::atomic<int64_t> lock_state{0};
+        // 17 owner bits, 27 waiter bits and 20 wake references. With
+        // waiters present, reserve one reference for the final unlock
+        // and another for the first release of a saturated reader set.
+        // An unlock keeps its reference until it finishes queue access.
+        std::atomic<uint64_t> lock_state{0};
         photon::condition_variable cv_shared;
         photon::condition_variable cv_unique;
-        photon::spinlock spin;
+        photon::spinlock spin;  // Retained for layout compatibility.
 
-        // Must be called with spinlock held.
-        void try_wake() {
-            if (!cv_unique.notify_one()) {
-                cv_shared.notify_all();
-            }
-        }
-
-        // Common blocking lock pattern: fast-path try, then slow-path wait
-        // loop. try_fn must be safe to call both with and without spinlock
-        // held.
-        template <typename TryFunc>
-        int do_lock(TryFunc&& try_fn, photon::condition_variable& cv,
-                    Timeout timeout) {
-            if (try_fn()) return 0;
-            SCOPED_LOCK(spin);
-            while (true) {
-                if (try_fn()) return 0;
-                int ret = cv.wait(spin, timeout);
-                if (ret < 0) {
-                    return -1;
-                }
-            }
-        }
-
-        void __unlock_unique() {
-            SCOPED_LOCK(spin);
-            assert(lock_state.load(std::memory_order_relaxed) == WRITE_LOCKED);
-            lock_state.store(0, std::memory_order_release);
-            try_wake();
-        }
-
-        void __unlock_shared() {
-            auto prev = lock_state.fetch_sub(1, std::memory_order_acq_rel);
-            assert(prev > 0);  // prev<=0 indicates misuse
-            if (prev == 1) {
-                SCOPED_LOCK(spin);
-                try_wake();
-            }
-        }
-
-        bool __trylock() {
-            int64_t expected = 0;
-            return lock_state.compare_exchange_strong(
-                expected, WRITE_LOCKED, std::memory_order_acq_rel,
-                std::memory_order_relaxed);
-        }
-
-        bool __trylock_shared() {
-            auto state = lock_state.load(std::memory_order_acquire);
-            while (state >= 0 && state < MAX_SHARED_LOCK_COUNT) {
-                if (lock_state.compare_exchange_weak(state, state + 1,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire))
-                    return true;
-            }
-            return false;
-        }
+        int lock_slow(int mode, Timeout timeout);
+        template<bool CancelOnShutdown>
+        int lock_slow(int mode, Timeout timeout);
+        void register_waiter(bool add);
+        void unlock_slow(bool saturated);
+        int unlock_error();
 
     public:
         qrwlock() = default;
+        ~qrwlock() {
+            // A previous owner can still be selecting wake targets.
+            while (lock_state.load(std::memory_order_acquire) >= WAKE_REF)
+                spin_wait();
+        }
         qrwlock(const qrwlock&) = delete;
         qrwlock& operator=(const qrwlock&) = delete;
 
         int try_lock(int mode) {
-            if (mode == WLOCK)
-                return __trylock() ? 0 : -1;
-            else
-                return __trylock_shared() ? 0 : -1;
+            auto limit = mode == WLOCK ? 1 : MAX_SHARED_LOCK_COUNT;
+            auto increment = mode == WLOCK ? WRITE_LOCKED : 1;
+            auto state = lock_state.load(std::memory_order_relaxed);
+            while ((state & OWNER_MASK) < limit) {
+                auto next = state + increment;
+                if (state & WAITER_MASK) {
+                    auto owners = state & OWNER_MASK;
+                    if (!owners || owners == MAX_SHARED_LOCK_COUNT - 1)
+                        next += WAKE_REF;
+                }
+                if (lock_state.compare_exchange_weak(state, next,
+                                                     std::memory_order_acquire,
+                                                     std::memory_order_relaxed))
+                    return 0;
+            }
+            return -1;
         }
 
         int lock(int mode, Timeout timeout = {}) {
-            if (mode == WLOCK)
-                return do_lock([this] { return __trylock(); }, cv_unique,
-                               timeout);
-            else
-                return do_lock([this] { return __trylock_shared(); }, cv_shared,
-                               timeout);
+            return try_lock(mode) == 0 ? 0 : lock_slow(mode, timeout);
         }
 
         int unlock() {
-            auto cur_state = lock_state.load(std::memory_order_acquire);
-            if (cur_state == 0) {
-                errno = ENOLCK;
-                return -1;
-            }
-            if (cur_state == WRITE_LOCKED) {
-                __unlock_unique();
-            } else {
-                __unlock_shared();
+            auto owners = lock_state.load(std::memory_order_relaxed) & OWNER_MASK;
+            if (owners == 0) return unlock_error();
+            auto decrement = owners == WRITE_LOCKED ? WRITE_LOCKED : 1;
+            auto prev = lock_state.fetch_sub(decrement, std::memory_order_release);
+            if (prev & WAITER_MASK) {
+                owners = prev & OWNER_MASK;
+                if (owners == 1 || owners >= MAX_SHARED_LOCK_COUNT)
+                    unlock_slow(owners == MAX_SHARED_LOCK_COUNT);
             }
             return 0;
         }
