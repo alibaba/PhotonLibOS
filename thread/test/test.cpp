@@ -2008,6 +2008,8 @@ TEST(interrupt, mutex) {
     EXPECT_EQ(-1, ret);
     EXPECT_EQ(reason, err.no);
     mtx.unlock();
+    ASSERT_EQ(0, mtx.try_lock());
+    mtx.unlock();
 }
 
 TEST(interrupt, condition_variable) {
@@ -2038,6 +2040,9 @@ TEST(interrupt, semaphore) {
     ERRNO err;
     EXPECT_EQ(-1, ret);
     EXPECT_EQ(reason, err.no);
+    ASSERT_EQ(0, sem.signal(1));
+    EXPECT_EQ(0, sem.wait_interruptible(1, 0));
+    EXPECT_EQ(0u, sem.count());
 }
 
 

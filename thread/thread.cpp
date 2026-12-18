@@ -1922,6 +1922,11 @@ insert_list:
     inline void do_mutex_unlock(mutex* m)
     {
         SCOPED_LOCK(m->splock);
+        // Enqueue also holds splock until the waiter is linked.
+        if (m->q.empty()) {
+            m->owner.store(nullptr, std::memory_order_release);
+            return;
+        }
         while (true) {
             locker<spinlock> guard(m->q.lock);
             auto th = m->q.front();
@@ -2042,8 +2047,9 @@ insert_list:
         return 0;
     }
     void semaphore::try_resume(uint64_t cnt) {
-        // The caller holds splock. As before, recipients subtract from
-        // m_count when they run. Only pin the selected waiters here.
+        // Both callers hold splock, so no new waiter can enqueue.
+        if (q.empty()) return;
+        // Recipients subtract from m_count when they run.
         thread_list ready;
         while (cnt) {
             locker<spinlock> guard(q.lock);
