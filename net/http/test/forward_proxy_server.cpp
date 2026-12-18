@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <chrono>
 #include <gflags/gflags.h>
@@ -38,7 +38,13 @@ static bool stop_flag = false;
 static void stop_handler(int signal) { stop_flag = true; }
 
 int main(int argc, char** argv) {
+<<<<<<< HEAD:net/http/test/forward_proxy_server.cpp
+=======
+#ifdef __linux__
+#ifdef __GLIBC__
+>>>>>>> 99eedad (musl: support Alpine (musl libc) builds with source-built dependencies (#1830)):examples/http/forward_proxy_server.cpp
     mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
     prctl(PR_SET_THP_DISABLE, 1);
 
     gflags::ParseCommandLineFlags(&argc, &argv, true);
