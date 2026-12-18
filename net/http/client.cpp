@@ -316,6 +316,7 @@ public:
             LOG_ERROR_RETURN(ETIMEDOUT, ROUNDTRIP_FAILED, "connection timedout");
         auto &req = op->req;
         auto t = dial_target(op, proxy_auth);
+        t.request_timeout = tmo;
         // Which headers the proxy gets is decided per hop, and never stored in the
         // caller's request: a redirect may turn a forwarded request into a tunneled
         // one, and only the former is read by the proxy -- inside a tunnel it is

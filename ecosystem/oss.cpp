@@ -581,14 +581,17 @@ class FilteredResolver : public photon::net::Resolver {
   explicit FilteredResolver(Delegate<bool, photon::net::IPAddr> filter) : filter(filter) {}
 
   photon::net::IPAddr resolve(std::string_view host) override {
+    return resolve_with_timeout(host, {});
+  }
+  photon::net::IPAddr resolve_with_timeout(std::string_view host, photon::Timeout timeout,
+                                          Delegate<bool, photon::net::IPAddr> = {}) override {
     errno = 0;
     auto* resolver = inner.get();
     if (!resolver)
       LOG_ERROR_RETURN(errno ? errno : ENOMEM, photon::net::IPAddr(),
                        "failed to create the filtered OSS resolver");
-    return resolver->resolve_filter(host, filter);
+    return resolver->resolve_with_timeout(host, timeout, filter);
   }
-  // The HTTP client only calls resolve(); enforce the same filter here.
   photon::net::IPAddr resolve_filter(std::string_view host, Delegate<bool, photon::net::IPAddr>) override {
     return resolve(host);
   }
