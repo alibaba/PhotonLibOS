@@ -117,16 +117,11 @@ public:
         _n = 0;
         for (int i = 0; i < ret; ++i) {
             if (_events[i].filter == EVFILT_USER) continue;
-<<<<<<< HEAD
             auto th = (thread*) _events[i].udata;
-            if (th) thread_interrupt(th, EOK);
-=======
-            auto th = (thread*)_events[i].udata;
             if (th) {
                 thread_interrupt(th, EOK);
                 ++nev;
             }
->>>>>>> 4ee262c ([Backport][0.9 to 0.8] | | perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803) (#1806) (#1818))
         }
         if (ret == (int) LEN(_events)) {  // there may be more events
             tm.tv_sec = tm.tv_nsec = 0;

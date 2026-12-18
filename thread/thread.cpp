@@ -1858,13 +1858,6 @@ R"(
         while (vcpu->state != states::DONE) {
             while (!AtomicRunQ(rq).single()) {
                 thread_yield();
-<<<<<<< HEAD
-                if (unlikely(sat_sub(now, last_idle) >= 1000UL)) {
-                    last_idle = now;
-                    vcpu->master_event_engine->wait_and_fire_events(0);
-                    resume_threads();
-                }
-=======
                 if (vcpu->state == states::DONE)
                     break;
                 if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
@@ -1878,7 +1871,7 @@ R"(
                     interval = max_interval;
                 last_poll_switch = vcpu->switch_count;
                 last_idle = now;
->>>>>>> 4ee262c ([Backport][0.9 to 0.8] | | perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803) (#1806) (#1818))
+                resume_threads();
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -1887,21 +1880,14 @@ R"(
             // fall in actual sleep
             auto usec = 10 * 1024 * 1024; // max
             auto& sleepq = vcpu->sleepq;
-<<<<<<< HEAD
             if (!sleepq.empty())
                 usec = min(usec,
                     sat_sub(sleepq.front()->ts_wakeup, now));
-            last_idle = now;
-            vcpu->master_event_engine->wait_and_fire_events(usec);
-            resume_threads();
-=======
-            if (!sleepq.empty()) usec = min(usec,
-                sat_sub(sleepq.front()->ts_wakeup, now));
             vcpu->master_event_engine->wait_and_fire_events(usec);
             last_idle = now;
             interval = initial_interval;
             last_poll_switch = vcpu->switch_count;
->>>>>>> 4ee262c ([Backport][0.9 to 0.8] | | perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803) (#1806) (#1818))
+            resume_threads();
         }
         return nullptr;
     }

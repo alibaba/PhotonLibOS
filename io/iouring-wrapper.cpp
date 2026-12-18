@@ -457,7 +457,8 @@ public:
         }
 
         size_t fired = 0;
-        reap_events(&fired);
+        if (reap_events(&fired) < 0)
+            return -1;
         return fired;
     }
 
