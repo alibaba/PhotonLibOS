@@ -15,7 +15,13 @@ limitations under the License.
 */
 
 #include <sys/utsname.h>
+#ifdef PHOTON_HAVE_BACKTRACE
 #include <execinfo.h>
+<<<<<<< HEAD
+=======
+#endif
+#endif
+>>>>>>> 8be79bf ([Backport][main to 0.10] | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846))
 #include "utility.h"
 #include "estring.h"
 #include "alog.h"
@@ -59,6 +65,10 @@ int kernel_version_compare(std::string_view dst, int& result) {
 }
 
 void print_stacktrace() {
+<<<<<<< HEAD
+=======
+#if !defined(_WIN32) && defined(PHOTON_HAVE_BACKTRACE)
+>>>>>>> 8be79bf ([Backport][main to 0.10] | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846))
     int size = 16;
     void * array[16];
     int stack_num = backtrace(array, size);

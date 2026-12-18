@@ -12,6 +12,7 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 # Utility Modules and Find Modules
 include(FindPackageHandleStandardArgs)
 include(CheckCXXCompilerFlag)
+include(CheckSymbolExists)
 include(FetchContent)
 include(ProcessorCount)
 include(ExternalProject)
@@ -61,6 +62,7 @@ if (NOT (${ARCH} STREQUAL x86_64) AND NOT (${ARCH} STREQUAL aarch64) AND NOT (${
     message(FATAL_ERROR "Unknown CPU architecture ${ARCH}")
 endif ()
 
+<<<<<<< HEAD
 # Global compile options, only effective within this project
 set(global_compile_options "-Werror -Wall -Wno-error=pragmas")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${global_compile_options}")
@@ -87,6 +89,22 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -DNDEBUG -g")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+=======
+# musl has no <execinfo.h>; gate the backtrace-based diagnostics on a probe.
+check_symbol_exists(backtrace "execinfo.h" PHOTON_HAVE_BACKTRACE)
+
+# Per-configuration optimization levels (CMake exposes no optimization-level knob
+# of its own; C mirrors C++) plus a few global switches.
+set(CMAKE_CXX_FLAGS_DEBUG           "-O0 -g")
+set(CMAKE_CXX_FLAGS_RELEASE         "-O2 -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELWITHDEBINFO  "-O2 -DNDEBUG -g")
+set(CMAKE_CXX_FLAGS_MINSIZEREL      "-O2 -march=native")   # Only for CI test
+set(CMAKE_C_FLAGS_DEBUG             "${CMAKE_CXX_FLAGS_DEBUG}")
+set(CMAKE_C_FLAGS_RELEASE           "${CMAKE_CXX_FLAGS_RELEASE}")
+set(CMAKE_C_FLAGS_RELWITHDEBINFO    "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
+set(CMAKE_EXPORT_COMPILE_COMMANDS   ON)
+set(CMAKE_BUILD_RPATH_USE_ORIGIN    ON)
+>>>>>>> 8be79bf ([Backport][main to 0.10] | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846))
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -131,6 +149,26 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/output)
 #   include:    XXX_INCLUDE_DIRS
 #   lib:        XXX_LIBRARIES
 #   source:     PHOTON_XXX_SOURCE
+#
+# musl: only the bundled recipes are supported. System packages of the same name
+# are not the combination photon is tested against and fail late, at link or run
+# time; fuse, e2fsprogs and gsasl have no recipe and still come from the system.
+if (LINUX)
+    # Alpine's gcc spells the libc out in the target triple (x86_64-alpine-linux-musl).
+    execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
+            OUTPUT_VARIABLE _photon_compiler_target
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+    if (_photon_compiler_target MATCHES "musl")
+        if (NOT PHOTON_BUILD_DEPENDENCIES)
+            message(FATAL_ERROR
+                    "musl detected (${_photon_compiler_target}): reconfigure with "
+                    "-D PHOTON_BUILD_DEPENDENCIES=ON so that dependencies are "
+                    "built from source against the same toolchain.")
+        endif ()
+        message(STATUS "musl detected (${_photon_compiler_target}): dependencies from source")
+    endif ()
+endif ()
 
 set(dependencies zlib openssl)
 
@@ -262,6 +300,7 @@ if (PHOTON_BUILD_OCF_CACHE)
 endif()
 
 
+<<<<<<< HEAD
 # An object library compiles source files but does not archive or link their object files.
 add_library(photon_obj OBJECT ${PHOTON_SRC})
 if (PHOTON_ENABLE_ECOSYSTEM)
@@ -304,6 +343,39 @@ endif()
 if (PHOTON_DEFAULT_LOG_LEVEL)
     target_compile_definitions(photon_obj PRIVATE DEFAULT_LOG_LEVEL=${PHOTON_DEFAULT_LOG_LEVEL})
 endif()
+=======
+# Photon's own public headers (and libcurl's / openssl's, when available),
+# propagated to everything that links libphoton. Public headers such as
+# checksum/digest.h include openssl headers, so consumers need its include path
+# even when openssl is not installed in a default system directory.
+add_library(photon_headers INTERFACE)
+target_include_directories(photon_headers INTERFACE ${PROJECT_SOURCE_DIR}/include)
+if (PHOTON_ENABLE_LIBCURL)
+    target_include_directories(photon_headers INTERFACE ${CURL_INCLUDE_DIRS})
+endif ()
+if (OPENSSL_INCLUDE_DIRS)
+    target_include_directories(photon_headers INTERFACE ${OPENSSL_INCLUDE_DIRS})
+endif ()
+
+# Photon's own build-time feature toggles. These are Photon's choices, not usage
+# requirements contributed by the dependencies, so they live on a dedicated
+# INTERFACE target rather than on the Photon::<dep> targets.
+add_library(photon_features INTERFACE)
+photon_feature(IF PHOTON_GLOBAL_INIT_OPENSSL   DEFS PHOTON_GLOBAL_INIT_OPENSSL)
+photon_feature(IF PHOTON_ENABLE_MIMIC_VDSO     DEFS ENABLE_MIMIC_VDSO=on)
+photon_feature(IF PHOTON_DEFAULT_LOG_LEVEL     DEFS DEFAULT_LOG_LEVEL=${PHOTON_DEFAULT_LOG_LEVEL})
+photon_feature(IF PHOTON_HAVE_BACKTRACE        DEFS PHOTON_HAVE_BACKTRACE=1)
+
+# Create the per-module INTERFACE libraries now that the Photon::<dep> targets
+# exist, then compile every enabled module's sources once into a single object
+# library. photon.cpp seeds photon_obj (guaranteeing it is non-empty); the rest
+# of the sources arrive through the module INTERFACE libraries.
+photon_module_targets()
+
+add_library(photon_obj OBJECT ${PROJECT_SOURCE_DIR}/photon.cpp)
+target_link_libraries(photon_obj PRIVATE photon_headers photon_features)
+photon_module_link_into(photon_obj)
+>>>>>>> 8be79bf ([Backport][main to 0.10] | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846))
 
 if (actually_built)
     add_dependencies(photon_obj ${actually_built})
@@ -396,10 +468,23 @@ endif ()
 # Link photon static lib
 add_library(photon_static STATIC $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_static PROPERTIES OUTPUT_NAME photon_sole)
+<<<<<<< HEAD
 target_include_directories(photon_static PUBLIC include ${CURL_INCLUDE_DIRS})
 target_link_libraries(photon_static
         PRIVATE ${static_deps}
         PUBLIC ${shared_deps}
+=======
+# static_deps is collected before curl's own deps, so the archives have to be
+# rescanned until every symbol is resolved.
+if (LINUX)
+    set(_photon_static_deps -Wl,--start-group ${static_deps} -Wl,--end-group)
+else ()
+    set(_photon_static_deps ${static_deps})
+endif ()
+target_link_libraries(photon_static
+        PRIVATE ${_photon_static_deps}
+        PUBLIC ${shared_deps} photon_headers
+>>>>>>> 8be79bf ([Backport][main to 0.10] | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846))
 )
 
 # Merge static libs into libphoton.a for manual distribution.
