@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <chrono>
 #include <gflags/gflags.h>
@@ -41,7 +41,9 @@ static void stop_handler(int signal) { stop_flag = true; }
 
 int main(int argc, char** argv) {
 #ifdef __linux__
+#ifdef __GLIBC__
     mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
     prctl(PR_SET_THP_DISABLE, 1);
 #endif
 
