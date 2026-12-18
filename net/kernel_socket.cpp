@@ -28,6 +28,7 @@ limitations under the License.
 #include <sys/sendfile.h>
 #endif
 #include <unistd.h>
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 
@@ -44,6 +45,7 @@ limitations under the License.
 #include <photon/net/utils.h>
 #ifdef PHOTON_URING
 #include <photon/io/iouring-wrapper.h>
+#include "../io/iouring-socket.h"
 #endif
 #ifdef ENABLE_FSTACK_DPDK
 #include <photon/io/fstack-dpdk.h>
@@ -551,26 +553,55 @@ class IouringSocketStream : public KernelSocketStream {
 public:
     using KernelSocketStream::KernelSocketStream;
 
+    MasterEventEngine* owner = get_vcpu()->master_event_engine;
+    uint64_t ring_flags = 0;
+    uint64_t file_generation = 0;
+    std::atomic<uint32_t> readers{0};
+
     ssize_t do_send(int sockfd, const void* buf, size_t count, int flags, Timeout timeout) override {
         if (flags & ZEROCOPY_FLAG)
-            return photon::iouring_send_zc(sockfd, buf, count, flags | MSG_WAITALL, timeout);
+            return photon::iouring_send_zc(sockfd, buf, count, ring_flags | flags | MSG_WAITALL, timeout);
         else
-            return photon::iouring_send(sockfd, buf, count, flags, timeout);
+            return photon::iouring_send(sockfd, buf, count, ring_flags | flags, timeout);
     }
 
     ssize_t do_sendmsg(int sockfd, const struct msghdr* message, int flags, Timeout timeout) override {
         if (flags & ZEROCOPY_FLAG)
-            return photon::iouring_sendmsg_zc(sockfd, message, flags | MSG_WAITALL, timeout);
+            return photon::iouring_sendmsg_zc(sockfd, message, ring_flags | flags | MSG_WAITALL, timeout);
         else
-            return photon::iouring_sendmsg(sockfd, message, flags, timeout);
+            return photon::iouring_sendmsg(sockfd, message, ring_flags | flags, timeout);
+    }
+
+    template<typename Direct, typename Async>
+    ssize_t receive(int flags, Direct direct, Async async) {
+        // On the owning vCPU, don't let a direct receive overtake a queued one.
+        // Concurrent receives across vCPUs have no defined order.
+        if (flags == 0 && !readers.load(std::memory_order_relaxed) &&
+            owner == get_vcpu()->master_event_engine &&
+            !thread_has_pending_work() && iouring_can_recv_now(file_generation)) {
+            auto n = direct();
+            if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                // Without a context switch the clock can go stale across calls.
+                photon::__update_now();
+                return n;
+            }
+        }
+        readers.fetch_add(1, std::memory_order_relaxed);
+        DEFER(readers.fetch_sub(1, std::memory_order_relaxed));
+        return async(ring_flags | flags);
     }
 
     ssize_t do_recv(int sockfd, void* buf, size_t count, int flags, Timeout timeout) override {
-        return photon::iouring_recv(sockfd, buf, count, flags, timeout);
+        return receive(flags,
+            // Match the length field of IORING_OP_RECV.
+            [&] { return ::recv(sockfd, buf, uint32_t(count), MSG_DONTWAIT); },
+            [&](uint64_t f) { return photon::iouring_recv(sockfd, buf, count, f, timeout); });
     }
 
     ssize_t do_recvmsg(int sockfd, struct msghdr* message, int flags, Timeout timeout) override {
-        return photon::iouring_recvmsg(sockfd, message, flags, timeout);
+        return receive(flags,
+            [&] { return ::recvmsg(sockfd, message, MSG_DONTWAIT); },
+            [&](uint64_t f) { return photon::iouring_recvmsg(sockfd, message, f, timeout); });
     }
 };
 
@@ -609,36 +640,16 @@ class IouringFixedFileSocketStream : public IouringSocketStream {
 public:
     explicit IouringFixedFileSocketStream(int fd) :
             IouringSocketStream(fd) {
-        if (fd >= 0)
-            photon::iouring_register_files(fd);
+        ring_flags = IouringFixedFileFlag;
+        if (fd >= 0 && photon::iouring_register_files(fd) == 0)
+            file_generation = iouring_file_generation(fd);
+        if (!file_generation)
+            owner = nullptr;
     }
 
     ~IouringFixedFileSocketStream() override {
         if (fd >= 0)
             photon::iouring_unregister_files(fd);
-    }
-
-private:
-    ssize_t do_send(int sockfd, const void* buf, size_t count, int flags, Timeout timeout) override {
-        if (flags & ZEROCOPY_FLAG)
-            return photon::iouring_send_zc(sockfd, buf, count, IouringFixedFileFlag | flags | MSG_WAITALL, timeout);
-        else
-            return photon::iouring_send(sockfd, buf, count, IouringFixedFileFlag | flags, timeout);
-    }
-
-    ssize_t do_sendmsg(int sockfd, const struct msghdr* message, int flags, Timeout timeout) override {
-        if (flags & ZEROCOPY_FLAG)
-            return photon::iouring_sendmsg_zc(sockfd, message, IouringFixedFileFlag | flags | MSG_WAITALL, timeout);
-        else
-            return photon::iouring_sendmsg(sockfd, message, IouringFixedFileFlag | flags, timeout);
-    }
-
-    ssize_t do_recv(int sockfd, void* buf, size_t count, int flags, Timeout timeout) override {
-        return photon::iouring_recv(sockfd, buf, count, IouringFixedFileFlag | flags, timeout);
-    }
-
-    ssize_t do_recvmsg(int sockfd, struct msghdr* message, int flags, Timeout timeout) override {
-        return photon::iouring_recvmsg(sockfd, message, IouringFixedFileFlag | flags, timeout);
     }
 };
 

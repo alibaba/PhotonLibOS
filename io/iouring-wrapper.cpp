@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 #include "iouring-wrapper.h"
+#include "iouring-socket.h"
 
 #include <unistd.h>
 #include <sys/eventfd.h>
@@ -907,6 +908,23 @@ void iouring_abandon(CascadingEventEngine* cee) {
 
 bool iouring_register_files_enabled() {
     return iouringEngine::register_files_enabled();
+}
+
+// Socket registration skips out-of-range fds. A reset (e.g. after fork)
+// replaces the entire file table without replacing the master engine.
+uint64_t iouring_file_generation(int fd) {
+    auto* ring = get_ring(nullptr);
+    if (!ring || fd < 0 || fd >= iouringEngine::REGISTER_FILES_MAX_NUM)
+        return 0;
+    return ring->m_generation + 1;
+}
+
+// Let the event loop submit queued work and deliver completions before
+// draining more data from a single connection.
+bool iouring_can_recv_now(uint64_t file_generation) {
+    auto* ring = get_ring(nullptr);
+    return ring && (!file_generation || file_generation == ring->m_generation + 1) &&
+           !io_uring_sq_ready(ring->m_ring) && !io_uring_cq_ready(ring->m_ring);
 }
 
 int iouring_register_files(int fd, CascadingEventEngine* cee) {
