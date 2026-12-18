@@ -54,23 +54,18 @@ ssize_t QuotaFileStore::do_pwritev2(const struct iovec *iov, int iovcnt, off_t o
     errno = ENOSPC;
     return -1;
   }
-  ssize_t ret;
-  {
-    photon::scoped_rwlock wl(rw_lock_, photon::WLOCK);
-    ret = localFile_->pwritev(iov, iovcnt, offset);
-    if (ret > 0 && !fiemapSupported_) {
-      addFilledRange(offset, ret);
-    }
-  }
-  if (ret < 0 && ENOSPC == errno) {
-    cachePool_->forceRecycle();
-  }
 
+  ssize_t ret = FileCacheStore::do_pwritev(iov, iovcnt, offset);
+  // Account before recycling, so that neither totalUsed_ nor the per-directory
+  // usage misses this write, and the file just written is not evicted.
   if (ret > 0) {
     dirPool->updateDirLru(iterator_);
     cachePool_->updateLru(iterator_);
     auto diff = dirPool->updateSpace(iterator_, localFile_);
     dirPool->updateDirSpace(iterator_, diff);
+  }
+  if ((ret < 0 && ENOSPC == errno) || cacheIsFull()) {
+    cachePool_->forceRecycle();
   }
   return ret;
 }

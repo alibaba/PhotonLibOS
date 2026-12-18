@@ -215,7 +215,6 @@ bool FileCachePool::evictOpenedFile(const std::string& name) {
   auto cacheStore = static_cast<FileCacheStore*>(open(name, O_RDWR, 0644));
   if (cacheStore) {
     DEFER(cacheStore->release());
-    photon::scoped_rwlock rl(cacheStore->rw_lock(), photon::WLOCK);
     err = cacheStore->evict(0);
   }
   if (err) {
@@ -426,7 +425,7 @@ void FileCachePool::eviction() {
       }
       empty_files_sequence = 0;
     }
-    // open()+WLOCK+finalize with m_lock_ released.
+    // open()+evict()+finalize with m_lock_ released.
     evictOpenedFile(fileName);
     actualEvict -= fileSize;
     photon::thread_yield();
