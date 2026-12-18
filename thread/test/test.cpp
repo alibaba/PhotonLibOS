@@ -1976,6 +1976,26 @@ TEST(condition_variable, notify_and_interrupt_reacquire_mutex) {
     EXPECT_EQ(2, finished);
 }
 
+TEST(interrupt, ready_to_sleep_before_lock) {
+    auto victim = thread_create11([] {
+        EXPECT_EQ(0, thread_yield());
+        EXPECT_EQ(-1, thread_usleep(1000000));
+        EXPECT_EQ(EINTR, errno);
+        EXPECT_EQ(0, thread_yield());
+    });
+    auto join = thread_enable_join(victim);
+    thread_yield_to(victim);
+    // Pause the interrupt after its first state load. Let the target
+    // finish yielding and enter sleep before the sender takes its lock.
+    auto observed = thread_stat(victim);
+    EXPECT_EQ(READY, observed);
+    thread_yield_to(victim);
+    EXPECT_EQ(SLEEPING, thread_stat(victim));
+    std::thread([&] { interrupt_if_waiting(victim, EINTR, observed); }).join();
+    EXPECT_EQ(STANDBY, thread_stat(victim));
+    thread_join(join);
+}
+
 TEST(interrupt, ready_preserves_first_reason) {
     auto victim = thread_create11([] {
         EXPECT_EQ(EINTR, thread_yield());

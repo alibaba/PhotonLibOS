@@ -1557,15 +1557,14 @@ insert_list:
             AtomicRunQ(rq).insert_tail(th);
         }
     }
-    void thread_interrupt(thread* th, int error_number)
-    {
-        if (unlikely(!th))
-            LOG_ERROR_RETURN(EINVAL, , "invalid parameter");
-        auto state = th->state.load(std::memory_order_acquire);
-        if (state != states::SLEEPING && state != states::READY) return;
+    static inline void interrupt_if_waiting(thread* th, int error_number,
+                                            uint16_t observed) {
+        // The first load only filters candidates. A READY thread can finish
+        // yielding and enter sleep before we acquire its lock.
+        if (observed != states::SLEEPING && observed != states::READY) return;
         SCOPED_LOCK(th->lock);
         auto current = th->state.load(std::memory_order_acquire);
-        if (current == states::SLEEPING && state == states::SLEEPING) {
+        if (current == states::SLEEPING) {
             prelocked_thread_interrupt(th, error_number);
         } else if (current == states::READY) {
             // Serialize competing interrupts with one another and with the
@@ -1574,6 +1573,14 @@ insert_list:
             if (!th->error_number.load(std::memory_order_relaxed))
                 th->error_number.store(error_number, std::memory_order_relaxed);
         }
+    }
+
+    void thread_interrupt(thread* th, int error_number)
+    {
+        if (unlikely(!th))
+            LOG_ERROR_RETURN(EINVAL, , "invalid parameter");
+        auto observed = th->state.load(std::memory_order_acquire);
+        interrupt_if_waiting(th, error_number, observed);
     }
 
     static void do_stack_pages_gc(void* arg) {
