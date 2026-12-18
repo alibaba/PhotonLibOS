@@ -12,6 +12,7 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 # Utility Modules and Find Modules
 include(FindPackageHandleStandardArgs)
 include(CheckCXXCompilerFlag)
+include(CheckSymbolExists)
 include(FetchContent)
 include(ProcessorCount)
 include(ExternalProject)
@@ -87,6 +88,9 @@ photon_source(KCP_SOURCE        "https://github.com/skywind3000/kcp/archive/refs
 # directories. See CMake/photon-helpers.cmake.
 photon_configure_build()
 
+# musl has no <execinfo.h>; gate the backtrace-based diagnostics on a probe.
+check_symbol_exists(backtrace "execinfo.h" PHOTON_HAVE_BACKTRACE)
+
 # Per-configuration optimization levels (CMake exposes no optimization-level knob
 # of its own; C mirrors C++) plus a few global switches.
 set(CMAKE_CXX_FLAGS_DEBUG           "-O0 -g")
@@ -126,6 +130,26 @@ photon_cc_flags(IF ((CMAKE_SYSTEM_PROCESSOR STREQUAL aarch64) OR (CMAKE_SYSTEM_P
 #   include:    XXX_INCLUDE_DIRS
 #   lib:        XXX_LIBRARIES
 #   source:     PHOTON_XXX_SOURCE
+#
+# musl: only the bundled recipes are supported. System packages of the same name
+# are not the combination photon is tested against and fail late, at link or run
+# time; fuse, e2fsprogs and gsasl have no recipe and still come from the system.
+if (LINUX)
+    # Alpine's gcc spells the libc out in the target triple (x86_64-alpine-linux-musl).
+    execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
+            OUTPUT_VARIABLE _photon_compiler_target
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+    if (_photon_compiler_target MATCHES "musl")
+        if (NOT PHOTON_BUILD_DEPENDENCIES)
+            message(FATAL_ERROR
+                    "musl detected (${_photon_compiler_target}): reconfigure with "
+                    "-D PHOTON_BUILD_DEPENDENCIES=ON so that dependencies are "
+                    "built from source against the same toolchain.")
+        endif ()
+        message(STATUS "musl detected (${_photon_compiler_target}): dependencies from source")
+    endif ()
+endif ()
 
 # Resolve the PHOTON_ENABLE_FUSE tri-state into _fuse_enabled / _fuse_pkg /
 # _fuse_version, which the fuse module below consumes.
@@ -302,12 +326,17 @@ if (PHOTON_BUILD_OCF_CACHE)
 endif()
 
 
-# Photon's own public headers (and libcurl's, when enabled), propagated to
-# everything that links libphoton.
+# Photon's own public headers (and libcurl's / openssl's, when available),
+# propagated to everything that links libphoton. Public headers such as
+# checksum/digest.h include openssl headers, so consumers need its include path
+# even when openssl is not installed in a default system directory.
 add_library(photon_headers INTERFACE)
 target_include_directories(photon_headers INTERFACE ${PROJECT_SOURCE_DIR}/include)
 if (PHOTON_ENABLE_LIBCURL)
     target_include_directories(photon_headers INTERFACE ${CURL_INCLUDE_DIRS})
+endif ()
+if (OPENSSL_INCLUDE_DIRS)
+    target_include_directories(photon_headers INTERFACE ${OPENSSL_INCLUDE_DIRS})
 endif ()
 
 # Photon's own build-time feature toggles. These are Photon's choices, not usage
@@ -317,6 +346,7 @@ add_library(photon_features INTERFACE)
 photon_feature(IF PHOTON_GLOBAL_INIT_OPENSSL   DEFS PHOTON_GLOBAL_INIT_OPENSSL)
 photon_feature(IF PHOTON_ENABLE_MIMIC_VDSO     DEFS ENABLE_MIMIC_VDSO=on)
 photon_feature(IF PHOTON_DEFAULT_LOG_LEVEL     DEFS DEFAULT_LOG_LEVEL=${PHOTON_DEFAULT_LOG_LEVEL})
+photon_feature(IF PHOTON_HAVE_BACKTRACE        DEFS PHOTON_HAVE_BACKTRACE=1)
 
 # Create the per-module INTERFACE libraries now that the Photon::<dep> targets
 # exist, then compile every enabled module's sources once into a single object
@@ -390,8 +420,15 @@ endif ()
 # Link photon static lib
 add_library(photon_static STATIC $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_static PROPERTIES OUTPUT_NAME photon_sole)
+# static_deps is collected before curl's own deps, so the archives have to be
+# rescanned until every symbol is resolved.
+if (LINUX)
+    set(_photon_static_deps -Wl,--start-group ${static_deps} -Wl,--end-group)
+else ()
+    set(_photon_static_deps ${static_deps})
+endif ()
 target_link_libraries(photon_static
-        PRIVATE ${static_deps}
+        PRIVATE ${_photon_static_deps}
         PUBLIC ${shared_deps} photon_headers
 )
 

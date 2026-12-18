@@ -25,6 +25,7 @@ limitations under the License.
 #include <photon/common/uuid4.h>
 #include <string>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 int mkdir_lost_found(ext2_filsys fs) {
     std::string name = "lost+found";
