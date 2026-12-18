@@ -284,15 +284,14 @@ struct JHandler : public BaseReaderHandler<UTF8<>, JHandler> {
 // closing delimiter (followed by white spaces only) to bound the XML parser.
 // XML permits '>' inside text and attribute values, so counting angle brackets
 // would reject valid documents.
-static char* find_trail(estring_view text, char trailer) {
+static char* find_xml_trailer(estring_view text) {
     size_t i = text.size();
     while (i > 0 && isspace((unsigned char)text[i - 1]))
         --i;
-    if (i == 0 || text[i - 1] != trailer)
+    if (i == 0 || text[i - 1] != '>')
         LOG_ERROR_RETURN(EINVAL, nullptr, "no trailer found");
-    for (char c: text)
-        if (!c)
-            LOG_ERROR_RETURN(EINVAL, nullptr, "unexpected '\\0'");
+    if (text.find('\0') != estring_view::npos)
+        LOG_ERROR_RETURN(EINVAL, nullptr, "unexpected '\\0'");
     return (char*)&text[i - 1];
 }
 
@@ -356,7 +355,7 @@ public:
 };
 
 static NodeImpl* parse_xml(char* text, size_t size, int flags) {
-    auto trail = find_trail({text, size}, '>');
+    auto trail = find_xml_trailer({text, size});
     if (!trail) return nullptr;
     // rapidxml requires the text to be null-terminated, so we shift the '>'
     // of the root's closing tag left by one char, overwriting the last char
