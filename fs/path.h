@@ -181,7 +181,7 @@ namespace fs
         char m_path_buffer[PATH_MAX];
         int is_dir(dirent* entry);
         int enter_dir();
-        void path_push_back(string_view s);
+        int path_push_back(string_view s);
         void path_pop_back(size_t len1);
     };
 

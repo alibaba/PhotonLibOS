@@ -46,6 +46,7 @@ limitations under the License.
 #include <photon/fs/range-split.h>
 #include <photon/fs/range-split-vi.h>
 #include <photon/fs/filesystem.h>
+#include <photon/fs/forwardfs.h>
 #include <photon/fs/xfile.h>
 #include <photon/fs/aligned-file.h>
 #include <photon/common/utility.h>
@@ -2206,6 +2207,59 @@ TEST(Walker, basic) {
     count++;
   }
   EXPECT_EQ(2, count);
+}
+
+struct WalkerFailOpdirFS : public ForwardFSBase<IFileSystem> {
+  std::string fail_path;
+  WalkerFailOpdirFS(IFileSystem* fs, std::string path)
+      : ForwardFSBase<IFileSystem>(fs), fail_path(std::move(path)) {}
+  photon::fs::DIR* opendir(const char* pathname) override {
+    if (fail_path == pathname) {
+      errno = EIO;
+      return nullptr;
+    }
+    return ForwardFSBase<IFileSystem>::opendir(pathname);
+  }
+};
+
+TEST(Walker, root_opendir_failure) {
+  std::string root("/tmp/ease_walker_root_fail");
+  SetupTestDir(root);
+  std::system(std::string("touch " + root + "/testFile").c_str());
+  auto srcFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  DEFER(delete srcFs);
+  auto failFs = WalkerFailOpdirFS(srcFs, "/");
+
+  auto walker = Walker(&failFs, "/");
+  EXPECT_FALSE(walker.valid());
+  EXPECT_EQ(-1, walker.next());
+  int count = 0;
+  for (auto file : enumerable(walker)) {
+    (void)file;
+    count++;
+  }
+  EXPECT_EQ(0, count);
+  std::system(std::string("rm -rf " + root).c_str());
+}
+
+TEST(Walker, skip_unopenable_subdir) {
+  std::string root("/tmp/ease_walker_subdir_fail");
+  SetupTestDir(root);
+  std::string file1("/testFile");
+  std::system(std::string("touch " + root + file1).c_str());
+  std::system(std::string("mkdir -p " + root + "/badDir").c_str());
+  std::system(std::string("touch " + root + "/badDir/hiddenFile").c_str());
+  auto srcFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  DEFER(delete srcFs);
+  auto failFs = WalkerFailOpdirFS(srcFs, "/badDir");
+
+  int count = 0;
+  for (auto file : enumerable(Walker(&failFs, "/"))) {
+    EXPECT_EQ(0, strcmp(file.data(), file1.c_str()));
+    count++;
+  }
+  EXPECT_EQ(1, count);
+  std::system(std::string("rm -rf " + root).c_str());
 }
 
 int main(int argc, char **argv){

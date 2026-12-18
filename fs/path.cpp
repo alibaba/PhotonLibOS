@@ -250,10 +250,17 @@ namespace fs
     {
         if (!fs) return;
         m_filesystem = fs;
-        path_push_back(path);
-        enter_dir();
+        if (path_push_back(path) < 0)
+            return;
+        if (enter_dir() < 0) {
+            m_path_len = 0;
+            return;
+        }
         if (path.empty() || path.back() != '/') {
-          path_push_back("/");
+            if (path_push_back("/") < 0) {
+                m_path_len = 0;
+                return;
+            }
         }
         int ret = next();
         if (ret < 0)
@@ -283,14 +290,16 @@ namespace fs
                            std::string_view(m_path_buffer, m_path_len));
         return S_ISDIR(st.st_mode);
     }
-    void Walker::path_push_back(string_view s) {
+    int Walker::path_push_back(string_view s) {
         auto len0 = m_path_len;
         auto len1 = s.length();
-        assert(len0 + len1 < sizeof(m_path_buffer) - 1);
         if (len0 + len1 >= sizeof(m_path_buffer) - 1)
-            return;
-        memcpy(m_path_buffer + len0, s.data(), len1 + 1);
+            LOG_ERROR_RETURN(ENAMETOOLONG, -1, "path too long to walk, length `", len0 + len1);
+        if (len1)
+            memcpy(m_path_buffer + len0, s.data(), len1);
+        m_path_buffer[len0 + len1] = '\0';
         m_path_len = len0 + len1;
+        return 0;
     }
     void Walker::path_pop_back(size_t len1) {
         auto len0 = m_path_len;
@@ -321,7 +330,8 @@ namespace fs
             entry = m_stack.top()->get();
             if (entry) {
               name = entry->d_name;
-              if (!is_dots(name)) break;
+              // skip malformed names possibly coming from a corrupted directory
+              if (!name.empty() && name.find('/') == name.npos && !is_dots(name)) break;
               if (m_stack.top()->next() == 1) continue;
             }
             m_stack.pop();
@@ -335,13 +345,23 @@ namespace fs
             goto again;
         }
 
-        path_push_back(name);
+        if (path_push_back(name) < 0) {
+            m_path_len = 0;
+            return -1;  // path too long
+        }
         int ret = is_dir(entry);
         if (ret < 0) {
+            m_path_len = 0;
             return -1;  // fail
         } else if (ret == 1) {
-            enter_dir();
-            path_push_back("/");
+            if (enter_dir() == 0) {
+                if (path_push_back("/") < 0) {
+                    m_path_len = 0;
+                    return -1;
+                }
+                goto again;
+            }
+            // failed to open the sub-directory, skip it and continue with siblings
             goto again;
         } /* else if (ret == 0) */
         return 0;   // file
