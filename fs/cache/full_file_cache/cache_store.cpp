@@ -74,10 +74,6 @@ ssize_t FileCacheStore::do_preadv2(const struct iovec *iov, int iovcnt, off_t of
   // TODO(suoshi.yf): maybe a new interface for updating lru is better for avoiding
   // multiple cacheStore preadvs but cacheFile preadv only once
   ssize_t ret = 0;
-<<<<<<< HEAD
-  cachePool_->updateLru(iterator_);
-  SCOPE_AUDIT_THRESHOLD(1UL * 1000, "file:read", AU_FILEOP("", offset, ret));
-=======
   auto now = photon::now;
   auto prev = last_lru_touch_.load(std::memory_order_relaxed);
   if (!prev || now >= prev + kReadTouchLruIntervalUs) {
@@ -87,7 +83,6 @@ ssize_t FileCacheStore::do_preadv2(const struct iovec *iov, int iovcnt, off_t of
     }
   }
   SCOPE_AUDIT_THRESHOLD(1ULL * 1000, "file:read", AU_FILEOP("", offset, ret));
->>>>>>> a5431f7 (perf(cache): drop FileCacheStore rwlock for an evict sequence counter (#1835) (#1843))
   ret = localFile_->preadv(iov, iovcnt, offset);
   return ret;
 }
