@@ -73,8 +73,6 @@ public:
             close(_kq);
     }
 
-<<<<<<< HEAD
-=======
     int do_kevent(const struct kevent64_s* changelist, int nchanges,
                   struct kevent64_s* eventlist, int nevents,
                   uint64_t timeout, int ntry = 5) {
@@ -94,23 +92,13 @@ public:
         return ret;
     }
 
->>>>>>> 15e15bc ([Backport][main to 0.10] | fix(kqueue): avoid timed waits during zero-timeout I/O polls (#1828) (#1836) (#1840))
     int enqueue(int fd, short event, uint16_t action, uint32_t event_flags, void* udata, bool immediate = false) {
         assert(_n < LEN(_events));
         auto entry = &_events[_n++];
         EV_SET64(entry, fd, event, action, event_flags, 0, (uintptr_t)udata, 0, 0);
         if (immediate || _n == LEN(_events)) {
-<<<<<<< HEAD
-            struct timespec tm{0, 0};
-            int ret = kevent(_kq, _events, _n, nullptr, 0, &tm);
-            if (ret < 0) {
-                LOG_ERRNO_RETURN(0, -1, "failed to submit events with kevent()");
-            }
-            _n = 0;
-=======
             DEFER(_n = 0);
             return do_kevent(_events, _n, nullptr, 0, 0);
->>>>>>> 15e15bc ([Backport][main to 0.10] | fix(kqueue): avoid timed waits during zero-timeout I/O polls (#1828) (#1836) (#1840))
         }
         return 0;
     }
@@ -139,13 +127,8 @@ public:
         ssize_t nev = 0;
 
     again:
-<<<<<<< HEAD
-        int ret = kevent(_kq, _events, _n, _events, LEN(_events), &tm);
-        if (ret < 0) LOG_ERRNO_RETURN(0, -1, "failed to call kevent()");
-=======
         int ret = do_kevent(_events, _n, _events, LEN(_events), timeout);
         if (ret < 0) return ret;
->>>>>>> 15e15bc ([Backport][main to 0.10] | fix(kqueue): avoid timed waits during zero-timeout I/O polls (#1828) (#1836) (#1840))
 
         _n = 0;
         for (int i = 0; i < ret; ++i) {
@@ -167,16 +150,9 @@ public:
         // cannot call `enqueue` directly since it will be called from another vCPU.
         // directly use kqueue to submit event, which is safe.
         // as same as `enqueue(_kq, EVFILT_USER, EV_ONESHOT, NOTE_TRIGGER, nullptr, true)`
-<<<<<<< HEAD
-        struct kevent entry;
-        EV_SET(&entry, _kq, EVFILT_USER, EV_ONESHOT, NOTE_TRIGGER, 0, nullptr);
-        struct timespec tm{0, 0};
-        return kevent(_kq, &entry, 1, nullptr, 0, &tm);
-=======
         struct kevent64_s entry;
         EV_SET64(&entry, _kq, EVFILT_USER, EV_ONESHOT, NOTE_TRIGGER, 0, 0, 0, 0);
         return do_kevent(&entry, 1, nullptr, 0, 0);
->>>>>>> 15e15bc ([Backport][main to 0.10] | fix(kqueue): avoid timed waits during zero-timeout I/O polls (#1828) (#1836) (#1840))
     }
 
     // This vector is used to filter invalid add/rm_interest requests which may affect kevent's
@@ -249,12 +225,7 @@ public:
         if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
         if (count > LEN(_events))
             count = LEN(_events);
-<<<<<<< HEAD
-        static const struct timespec _tm = {0, 0};
-        ret = kevent(_kq, _events, _n, _events, count, &_tm);
-=======
         ret = do_kevent(_events, _n, _events, count, 0);
->>>>>>> 15e15bc ([Backport][main to 0.10] | fix(kqueue): avoid timed waits during zero-timeout I/O polls (#1828) (#1836) (#1840))
         if (ret < 0)
             LOG_ERRNO_RETURN(0, -1, "failed to call kevent64()");
 
