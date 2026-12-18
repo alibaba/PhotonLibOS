@@ -1828,15 +1828,29 @@ R"(
     {
         RunQ rq;
         auto last_idle = now;
+        // Count switch pairs (out and back for a single runnable peer).
+        // Probe after 32 switches initially and at most 2048 when quiet.
+        constexpr uint32_t initial_interval = 16, max_interval = 1024;
+        uint32_t interval = initial_interval;
         auto vcpu = rq.current->get_vcpu();
+        uint64_t last_poll_switch = vcpu->switch_count;
         while (vcpu->state != states::DONE) {
             while (!AtomicRunQ(rq).single()) {
                 thread_yield();
-                if (unlikely(sat_sub(now, last_idle) >= 1000UL)) {
-                    last_idle = now;
-                    vcpu->master_event_engine->wait_and_fire_events(0);
-                    resume_threads();
-                }
+                if (vcpu->state == states::DONE)
+                    break;
+                if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
+                    sat_sub(now, last_idle) < 1000ULL) continue;
+                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                if (n > 0)
+                    interval = initial_interval;
+                else if (n == 0)
+                    interval = min(interval + (interval + 1) / 2, max_interval);
+                else
+                    interval = max_interval;
+                last_poll_switch = vcpu->switch_count;
+                last_idle = now;
+                resume_threads();
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -1848,8 +1862,10 @@ R"(
             if (!sleepq.empty())
                 usec = min(usec,
                     sat_sub(sleepq.front()->ts_wakeup, now));
-            last_idle = now;
             vcpu->master_event_engine->wait_and_fire_events(usec);
+            last_idle = now;
+            interval = initial_interval;
+            last_poll_switch = vcpu->switch_count;
             resume_threads();
         }
         return nullptr;

@@ -345,7 +345,7 @@ public:
         return num;
     }
 
-    int reap_events() {
+    int reap_events(size_t* fired = nullptr) {
         uint32_t head = 0;
         unsigned i = 0;
         io_uring_cqe* cqe;
@@ -363,6 +363,7 @@ public:
                     LOG_WARN("iouring: send_zc fall back to copying");
                 ctx->done = true;
                 photon::thread_interrupt(ctx->th_id, EOK);
+                if (fired) ++*fired;
                 continue;
             }
 
@@ -391,6 +392,7 @@ public:
             }
 
             photon::thread_interrupt(ctx->th_id, EOK);
+            if (fired) ++*fired;
         }
 
         io_uring_cq_advance(m_ring, i);
@@ -410,7 +412,10 @@ public:
             return -1;
         }
 
-        return reap_events();
+        size_t fired = 0;
+        if (reap_events(&fired) < 0)
+            return -1;
+        return fired;
     }
 
     int cancel_wait() override {
