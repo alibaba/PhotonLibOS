@@ -1911,8 +1911,8 @@ TEST(CachePool, eviction_with_deleted_cache_dir) {
 
 // Multi-vCPU stress: every thread does a random mix of open/write/read/evict/
 // forceRecycle at random offsets over a shared small file set, hammering one
-// FileCachePool across N vCPUs. This maximizes per-file rw_lock contention and
-// interleaving (read-vs-evict RLOCK/WLOCK, evict-while-open, write-vs-evict,
+// FileCachePool across N vCPUs. This maximizes per-file rangeLock contention and
+// interleaving (read-vs-evict on the range lock, evict-while-open, write-vs-evict,
 // concurrent do_open->demoteToCold). Must not crash, hang, corrupt metadata,
 // or drift totalUsed_ negative.
 TEST(CachePool, concurrent_stress) {
@@ -1995,6 +1995,126 @@ TEST(CachePool, concurrent_stress) {
     EXPECT_GE(store->do_preadv2(buf.iovec(), buf.iovcnt(), 0, 0), 0);
     store->release();
   }
+}
+
+// A cache hit must never return zeroed or torn pages: readers verify the content of
+// every reported hit while holes are punched and refilled concurrently.
+static void readHitDuringEvict(bool useShm, int evictors, int regions) {
+  const size_t kPage = 4 * 1024;
+  const size_t kHole = 64 * 1024;
+  const size_t kFileSize = 4 * 1024 * 1024;
+  const int kReaders = 6;
+  const int kEvicts = 4000;
+  if (useShm && !RequireShmAvailable(16ull * 1024 * 1024)) return;
+  std::string root = useShm ? "/dev/shm/ease/cache/read_during_evict/" :
+                              "ease/cache/read_during_evict/";
+  std::string srcRoot = useShm ? "/dev/shm/ease/cache/read_during_evict_src/" :
+                                 "ease/cache/read_during_evict_src/";
+  SetupTestDir(root);
+  SetupTestDir(srcRoot);
+  auto srcFs = new_localfs_adaptor(srcRoot.c_str(), ioengine_psync);
+  auto mediaFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  auto alignFs = new_aligned_fs_adaptor(mediaFs, kPage, true, true);
+  auto cacheAllocator = new AlignedAlloc(kPage);
+  auto roCachedFs = new_full_file_cached_fs(srcFs, alignFs, 1024 * 1024, 1,
+      1000 * 1000 * 1, 128ull * 1024 * 1024, cacheAllocator, 0);
+  DEFER({ delete cacheAllocator; delete roCachedFs; delete srcFs; });
+
+  // Non-zero content so a zero-filled page is recognizable.
+  auto byte_at = [](off_t pos) { return (uint8_t)(pos % 251 + 1); };
+  auto srcFile = srcFs->open("/data", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  ASSERT_NE(nullptr, srcFile);
+  {
+    std::vector<uint8_t> page(kPage);
+    for (off_t off = 0; off < (off_t)kFileSize; off += (off_t)kPage) {
+      for (size_t j = 0; j < kPage; j++) page[j] = byte_at(off + j);
+      ASSERT_EQ((ssize_t)kPage, srcFile->pwrite(page.data(), kPage, off));
+    }
+    delete srcFile;
+  }
+
+  auto store = roCachedFs->get_pool()->open("/data", O_CREAT | O_RDWR, 0644);
+  ASSERT_NE(nullptr, store);
+  DEFER(store->release());
+  store->set_src_fs(srcFs);
+  store->set_page_size(kPage);
+  store->set_allocator(cacheAllocator);
+  store->set_actual_size(kFileSize);
+
+  std::atomic<uint64_t> hits{0}, bad{0};
+  auto check = [&](IOVector& buf, off_t off) {
+    size_t j = 0;
+    for (auto& iov : buf) {
+      auto p = (const uint8_t*)iov.iov_base;
+      for (size_t k = 0; k < iov.iov_len; k++, j++) {
+        if (p[k] != byte_at(off + j)) { bad.fetch_add(1); return; }
+      }
+    }
+  };
+  // Readers and evictors on their own vCPUs so they truly overlap each other.
+  ASSERT_EQ(0, photon_std::work_pool_init(kReaders + evictors));
+  DEFER(photon_std::work_pool_fini());
+  std::atomic<int> evictorsDone{0};
+  {
+    std::atomic<bool> stop{false};
+    std::vector<photon_std::thread> threads;
+    DEFER({
+      stop = true;
+      for (auto& t : threads) t.join();
+    });
+    auto reader = [&](uint32_t seed) {
+      std::mt19937 rng(seed);
+      IOVector buf(*cacheAllocator);
+      buf.push_back(kPage);
+      while (!stop) {
+        off_t off = (off_t)(rng() % (regions * kHole / kPage)) * kPage;
+        auto r = store->try_preadv2(buf.iovec(), buf.iovcnt(), off, 0);
+        if (r.refill_size == 0 && r.size == (ssize_t)kPage) {
+          hits.fetch_add(1);
+          check(buf, off);
+        }
+      }
+    };
+    // Punch random 64K holes and refill them so reads keep hitting pages being holed out.
+    auto evictor = [&](uint32_t seed) {
+      std::mt19937 rng(seed);
+      IOVector refill(*cacheAllocator);
+      refill.push_back(kHole);
+      for (int i = 0; i < kEvicts / evictors && !stop; i++) {
+        off_t off = (off_t)(rng() % regions) * kHole;
+        for (auto& iov : refill)
+          for (size_t k = 0; k < iov.iov_len; k++)
+            ((uint8_t*)iov.iov_base)[k] = byte_at(off + k);
+        if (store->evict(off, kHole) != 0 ||
+            store->do_pwritev2(refill.iovec(), refill.iovcnt(), off, 0) != (ssize_t)kHole) {
+          bad.fetch_add(1);
+          break;
+        }
+      }
+      evictorsDone.fetch_add(1);
+    };
+    for (int i = 0; i < kReaders; i++) threads.emplace_back(reader, 0x9e3779b9u * (i + 1));
+    for (int i = 0; i < evictors; i++) threads.emplace_back(evictor, 0x51ed270bu * (i + 1));
+    while (evictorsDone.load() < evictors) photon::thread_usleep(1000);
+  }
+
+  EXPECT_GT(hits.load(), 0U);
+  EXPECT_EQ(0U, bad.load());
+}
+
+TEST(CachePool, read_hit_during_evict_keeps_data) {
+  readHitDuringEvict(false, 1, 64);
+}
+
+// tmpfs has no fiemap, so this exercises the in-memory filled range tracking.
+TEST(CachePool, read_hit_during_evict_keeps_data_tmpfs) {
+  readHitDuringEvict(true, 1, 64);
+}
+
+// Several evictors hammering one region: a write's filled range must be recorded before
+// another evictor can punch the same range, or the hole ends up marked as filled.
+TEST(CachePool, read_hit_during_evict_keeps_data_multi_evictor) {
+  readHitDuringEvict(false, 3, 1);
 }
 
 // Populate `root` with `fileNum` cached files (one page each) through a
