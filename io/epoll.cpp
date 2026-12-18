@@ -185,11 +185,11 @@ public:
         return -1;
     }
     template <typename DataCB, typename FDCB>
-    void wait_for_events(uint64_t timeout, const DataCB& datacb,
+    int wait_for_events(uint64_t timeout, const DataCB& datacb,
                          const FDCB& fdcb) {
         if (!_events_remain) {
             int ret = do_epoll_wait(timeout);
-            if (ret < 0) return;
+            if (ret < 0) return -1;
         }
 
         while (_events_remain && fdcb()) {
@@ -230,6 +230,7 @@ public:
                 datacb(data);
             }
         }
+        return 0;
     }
     virtual ssize_t wait_for_events(void** data, size_t count,
                                     uint64_t timeout = -1) override {
@@ -253,15 +254,19 @@ public:
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout = -1) override {
         ssize_t n = 0;
+<<<<<<< HEAD
         wait_for_events(
             timeout,
+=======
+        int ret = wait_for_events(timeout,
+>>>>>>> 259b630 ([Backport][0.8 to 0.7] | | | perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803) (#1806) (#1818) (#1837))
             [&](void* data) __INLINE__ {
                 assert(data);
                 thread_interrupt((thread*)data, EOK);
                 n++;
             },
             [&]() __INLINE__ { return true; });
-        return n;
+        return ret < 0 ? -1 : n;
     }
     virtual int cancel_wait() override { return eventfd_write(_evfd, 1); }
 
