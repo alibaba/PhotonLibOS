@@ -238,16 +238,9 @@ public:
                                   args.sockclient->get_underlay_object(recursion - 1);
     }
 
-    // all fd < 0 treated as socket not based on fd
-    // and always reuseable. Using such socket needs user
-    // to check if connected socket is still usable.
-    // if there still have unread bytes in stream, it should be closed.
-    bool stream_reusable(int fd) {
-        return (fd < 0) || (wait_for_fd_readable(fd, 0) != 0);
-    }
-
-    void add_watch(int fd, StreamListNode* node) {
-        if (fd >= 0) ev->add_interest({fd, EVENT_READ, node});
+    int add_watch(StreamListNode* node) {
+        auto fd = node->stream->get_underlay_fd();
+        return fd < 0 ? 0 : ev->add_interest({fd, EVENT_READ, node});
     }
 
     int rm_watch(StreamListNode* node) {
@@ -286,6 +279,9 @@ public:
         });
     }
     ISocketStream* connect(std::string_view key, TempDelegate<ISocketStream*> connector) override {
+        // The collector may not have run yet. Stream destructors can reenter
+        // connect(), so drain pending events before looking up the key.
+        if (check_fd_state(0) < 0) return nullptr;
         auto ret = sockmap.emplace(key);
         auto head = ret.first->head();
         if (ret.second) { // new entry, prepend to key list
@@ -293,7 +289,10 @@ public:
             _key_head = head;
         }
         ISocketStream* stream;
-        if (head->single()) {
+        auto node = head->next();
+        // Streams past the heartbeat marker are still available for checkout.
+        if (node != head && !node->stream) node = node->next();
+        if (node == head) {
             head->_refcnt++;
             stream = connector();
             if (!stream) {
@@ -314,7 +313,6 @@ public:
             if (args.enable_tcp_keepalive)
                 set_keepalive(stream);
         } else {
-            auto node = head->next();
             node->remove_from_list();
             rm_watch(node);
             stream = node->stream.release();
@@ -351,19 +349,17 @@ public:
     }
 
     void release(StreamListHead* head, ISocketStream* stream) {
-        auto fd = stream->get_underlay_fd();
         ERRNO err;
-        if (!stream_reusable(fd)) {
+        DEFER(errno = err.no);
+        auto node = new StreamListNode(stream, head, args.expiration);
+        if (add_watch(node) < 0) {
             assert(head->_refcnt > 0);
             head->_refcnt--;
-            delete stream;
+            delete node;
             return;
         }
-        auto node = new StreamListNode(stream, head, args.expiration);
         head->insert_before(node);
         assert(head->prev() == node);
-        add_watch(fd, node);
-        errno = err.no;
     }
 
     Timeout check_expire_heartbeat() {
@@ -387,20 +383,24 @@ public:
                 delete ptr;
             }
             if (args.heartbeater) {
-                // Take one node at a time and keep only the pinned head and a
-                // counter across the callback, so the remaining nodes stay
-                // reusable by connect(). Heartbeated nodes go to the tail; the
-                // budget bounds the round.
+                // Mark the first successful return so we never revisit it,
+                // even if a callback borrows or drops the remaining streams.
+                StreamListNode marker(nullptr, h, 0);
+                DEFER(marker.remove_from_list());
+                // Bound the round even if callbacks keep failing and adding streams.
                 uint32_t budget = 0;
                 for (auto p = h->next(); p != h; p = p->next()) ++budget;
                 while (budget-- && !h->single()) {
+                    // A callback can return a readable stream to this list.
+                    if (check_fd_state(0) < 0) break;
                     auto ptr = h->next();
+                    if (ptr == h || ptr == &marker) break;
                     ptr->remove_from_list();
                     rm_watch(ptr);
                     near_expire = std::min(near_expire, ptr->timeout);
-                    if (args.heartbeater(ptr->stream.get()) == 0) {
+                    if (args.heartbeater(ptr->stream.get()) == 0 && add_watch(ptr) == 0) {
+                        if (marker.single()) h->insert_before(&marker);
                         h->insert_before(ptr);
-                        add_watch(ptr->stream->get_underlay_fd(), ptr);
                         continue;
                     }
                     assert(h->_refcnt > 1); // the node and the pin
@@ -427,15 +427,13 @@ public:
         return near_expire;
     }
 
-    void check_fd_state(Timeout timeout) {
+    int check_fd_state(Timeout timeout) {
     again:
         StreamListNode* nodes[16];
-        auto ret = ev->wait_for_events((void**)nodes, 16, timeout);
+        auto ret = ev->wait_for_events((void**)nodes, LEN(nodes), timeout);
+        if (ret <= 0) return ret;
+        // Unlink the entire batch before any stream destructor can reenter.
         for (int i = 0; i < ret; i++) {
-            // since destructed socket should never become readable before
-            // it have been acquired again
-            // if it is readable or RDHUP, both condition should treat as
-            // socket shutdown
             assert(!nodes[i]->single());
             assert(nodes[i] != nodes[i]->head);
             assert(nodes[i]->head->_refcnt > 0);
@@ -444,7 +442,9 @@ public:
             rm_watch(nodes[i]);
         }
         for (int i = 0; i < ret; i++) delete nodes[i];
-        if (ret == (int)LEN(nodes)) goto again; // may have more
+        // A short batch can still leave events pending.
+        timeout = Timeout(0);
+        goto again;
     }
 
     void collect() {

@@ -600,9 +600,9 @@ public:
         // Cascading wait: use the master engine to sleep until the wakeup
         // reader becomes readable (meaning an event fired or cancel_wait
         // was called), then drain events with 0 timeout.
-        int ret = ::photon::wait_for_fd_readable((int)_wakeup_reader, timeout);
-        if (ret < 0) {
-            return errno == ETIMEDOUT ? 0 : -1;
+        if (timeout.expiration()) {
+            int ret = ::photon::wait_for_fd_readable((int)_wakeup_reader, timeout);
+            if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
         }
 
         // Drain without blocking
@@ -635,7 +635,7 @@ public:
 
             _ov_pending = false;
             auto* info = (AFD_POLL_INFO*)_poll_buf.data();
-            for (ULONG i = 0; i < info->NumberOfHandles; i++) {
+            for (ULONG i = 0; i < info->NumberOfHandles && end - ptr >= 3; i++) {
                 if (info->Handles[i].Status != 0) continue;
                 int fd = (int)(intptr_t)info->Handles[i].Handle;
                 if (fd == (int)_wakeup_reader) { drain_wakeup(); continue; }

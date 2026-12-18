@@ -225,11 +225,13 @@ public:
 
     ssize_t wait_for_events(void** data,
             size_t count, Timeout timeout) override {
-        int ret = ::photon::wait_for_fd_readable(_kq, timeout);
-        if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
+        if (timeout.expiration()) {
+            int ret = ::photon::wait_for_fd_readable(_kq, timeout);
+            if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
+        }
         if (count > LEN(_events))
             count = LEN(_events);
-        ret = do_kevent(_events, _n, _events, count, 0);
+        int ret = do_kevent(_events, _n, _events, count, 0);
         if (ret < 0)
             LOG_ERRNO_RETURN(0, -1, "failed to call kevent64()");
 
