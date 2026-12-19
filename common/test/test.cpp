@@ -17,6 +17,18 @@ limitations under the License.
 #define protected public
 #define private public
 
+<<<<<<< HEAD
+=======
+// GCC misreports SparseArray's intentional negative-offset bitmap writes.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
+#include "../unordered_inline_set.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+>>>>>>> 621c9d9 ([Backport][0.10 to 0.9] | | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846) (#1848))
 #include "../generator.h"
 #include "../estring.h"
 #include "../alog.cpp"
@@ -46,7 +58,7 @@ limitations under the License.
 #include <string>
 //#include <gmock/gmock.h>
 //#include <malloc.h>
-#ifndef __clang__
+#if !defined(__clang__) && !defined(_WIN32) && defined(__GLIBC__)
 #include <gnu/libc-version.h>
 #endif
 #include "../../test/gtest.h"
@@ -1315,7 +1327,7 @@ int main(int argc, char **argv)
     // #ifdef GIT_VERSION
     auto version = get_version();
     cout<<"git HEAD: "<<version.c_str() << endl;
-#ifndef __clang__
+#if !defined(__clang__) && !defined(_WIN32) && defined(__GLIBC__)
     cout<<"gnu_get_libc_version() = "<< gnu_get_libc_version() <<endl;
 #endif
     // #endif
