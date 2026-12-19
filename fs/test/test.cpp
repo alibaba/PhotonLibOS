@@ -708,8 +708,8 @@ TEST(AsyncFS, Timeout)
     // fd_events_fini();
 }
 
-#if defined(__linux__)
 // Mock a failed memory allocation test case
+#if defined(__linux__) && defined(__GLIBC__)
 #if !__GLIBC_PREREQ(2, 34)
 void (*old_free)(void *ptr, const void *caller);
 void *(*old_malloc)(size_t size, const void *caller);
@@ -744,7 +744,7 @@ void my_free(void *ptr, const void *caller) {
     free(ptr);
 }
 #endif
-#endif // defined(__linux__)
+#endif
 
 TEST(range_split, sub_range)
 {
@@ -1232,7 +1232,7 @@ TEST(XFile, error_stiuation) {
     xf = new_stripe_file(1025, lf, 2, false);
     EXPECT_EQ(nullptr, xf);
 
-#if defined(__linux__)
+#if defined(__linux__) && defined(__GLIBC__)
 #if !__GLIBC_PREREQ(2, 34)
     init_hook();
     malloc_hook();
@@ -1240,7 +1240,7 @@ TEST(XFile, error_stiuation) {
     malloc_unhook();
     EXPECT_EQ(nullptr, rtp);
 #endif
-#endif // defined(__linux__)
+#endif
 }
 
 void fill_random_buff(char * buff, size_t length) {

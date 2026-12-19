@@ -52,6 +52,8 @@ limitations under the License.
 
 #define OCF_ALLOCATOR_NAME_MAX 128
 
+// musl defines PAGE_SIZE (and PAGESIZE) in <limits.h>; keep OCF's own value.
+#undef PAGE_SIZE
 #define PAGE_SIZE 4096
 
 #define min(a,b) MIN(a,b)

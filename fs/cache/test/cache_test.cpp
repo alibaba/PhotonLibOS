@@ -1531,7 +1531,9 @@ TEST(CachePool, DISABLED_test_mem_usage) {
   EXPECT_EQ(fileNum - activeNum, T::inactive_size(pool) + T::idle_size(pool));
 
   photon::thread_sleep(10);
+#if defined(__linux__) && defined(__GLIBC__)
   malloc_trim(0);
+#endif
   photon::thread_sleep(10);
 
   auto after_mem_usage = get_physical_memory_KiB();
