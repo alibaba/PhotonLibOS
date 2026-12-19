@@ -206,6 +206,17 @@ void BasicAuthOssTest::bucket_operations() {
   ret = bclient->delete_bucket();
   ASSERT_EQ(ret, 0);
 
+  // a put right after delete_bucket returns may still succeed briefly;
+  // poll until the bucket is really gone (list fails with ENOENT)
+  auto no_op_cb = [](const ListObjectsCBParameters&) { return 0; };
+  for (int i = 0; i < 20; i++) {
+    ret = bclient->list_objects("", no_op_cb);
+    if (ret == -1 && errno == ENOENT) break;
+    photon::thread_usleep(100 * 1000);
+  }
+  ASSERT_EQ(ret, -1);
+  ASSERT_EQ(errno, ENOENT);
+
   // the bucket is gone now
   ret = bclient->put_object("bucket_operations/testfile", &iov, 1);
   ASSERT_EQ(ret, -1);
