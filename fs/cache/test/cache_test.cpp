@@ -1531,11 +1531,9 @@ TEST(CachePool, DISABLED_test_mem_usage) {
   EXPECT_EQ(fileNum - activeNum, T::inactive_size(pool) + T::idle_size(pool));
 
   photon::thread_sleep(10);
-<<<<<<< HEAD
-=======
 #if defined(__linux__) && defined(__GLIBC__)
->>>>>>> 8be79bf ([Backport][main to 0.10] | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846))
   malloc_trim(0);
+#endif
   photon::thread_sleep(10);
 
   auto after_mem_usage = get_physical_memory_KiB();
