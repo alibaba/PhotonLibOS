@@ -68,6 +68,22 @@ TEST_F(TestChecksum, crc32c_sw) {
     printf("crc32c_sw time spent: %dns \n", time_cost);
 }
 
+TEST_F(TestChecksum, crc32c_auto) {
+#if ((defined(__x86_64__) || defined(__i386__)) && defined(__SSE4_2__))
+    // Legacy CRC32C hardware path only uses SSE4.2 CRC32 instructions,
+    // it does not require PCLMULQDQ.
+    const bool has_hw = __builtin_cpu_supports("sse4.2");
+    ASSERT_EQ(has_hw, is_crc32c_hw_available());
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    ASSERT_TRUE(is_crc32c_hw_available());
+#else
+    ASSERT_FALSE(is_crc32c_hw_available());
+#endif
+    // Verify automatic dispatch matches software CRC32C on a small aligned buffer.
+    alignas(8) uint8_t buf[3 * 64] = {1};
+    EXPECT_EQ(crc32c_sw(buf, sizeof(buf), 0), crc32c(buf, sizeof(buf)));
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
