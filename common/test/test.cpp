@@ -47,7 +47,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
 //#include <malloc.h>
-#ifndef __clang__
+#if !defined(__clang__) && !defined(_WIN32) && defined(__GLIBC__)
 #include <gnu/libc-version.h>
 #endif
 
@@ -1228,7 +1228,7 @@ int main(int argc, char **argv)
     // #ifdef GIT_VERSION
     auto version = get_version();
     cout<<"git HEAD: "<<version.c_str() << endl;
-#ifndef __clang__
+#if !defined(__clang__) && !defined(_WIN32) && defined(__GLIBC__)
     cout<<"gnu_get_libc_version() = "<< gnu_get_libc_version() <<endl;
 #endif
     // #endif
