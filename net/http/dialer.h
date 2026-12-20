@@ -23,6 +23,7 @@ limitations under the License.
 #include <photon/common/estring.h>
 #include <photon/common/object.h>
 #include <photon/common/string_view.h>
+#include <photon/common/timeout.h>
 #include <photon/net/http/headers.h>
 #include <photon/net/socket.h>
 
@@ -50,6 +51,8 @@ struct DialTarget {
     const HeadersBase* proxy_headers = nullptr;
     std::string_view proxy_pool_key;
     std::shared_ptr<Resolver> resolver;
+    // Overall request deadline, including DNS; separate from the dial cap.
+    Timeout request_timeout;
 
     bool via_proxy() const { return !proxy_host.empty(); }
     bool need_tunnel() const { return via_proxy() && secure; }
