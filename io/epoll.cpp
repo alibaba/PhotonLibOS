@@ -254,12 +254,7 @@ public:
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout = -1) override {
         ssize_t n = 0;
-<<<<<<< HEAD
-        wait_for_events(
-            timeout,
-=======
         int ret = wait_for_events(timeout,
->>>>>>> 259b630 ([Backport][0.8 to 0.7] | | | perf(thread): back off idle event polling by vCPU switch count (#1800) (#1803) (#1806) (#1818) (#1837))
             [&](void* data) __INLINE__ {
                 assert(data);
                 thread_interrupt((thread*)data, EOK);
