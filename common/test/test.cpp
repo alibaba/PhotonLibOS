@@ -17,18 +17,6 @@ limitations under the License.
 #define protected public
 #define private public
 
-<<<<<<< HEAD
-=======
-// GCC misreports SparseArray's intentional negative-offset bitmap writes.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wstringop-overflow"
-#endif
-#include "../unordered_inline_set.h"
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
->>>>>>> 621c9d9 ([Backport][0.10 to 0.9] | | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846) (#1848))
 #include "../generator.h"
 #include "../estring.h"
 #include "../alog.cpp"

@@ -389,12 +389,8 @@ else ()
     set(_photon_static_deps ${static_deps})
 endif ()
 target_link_libraries(photon_static
-<<<<<<< HEAD
-=======
         PRIVATE ${_photon_static_deps}
->>>>>>> 621c9d9 ([Backport][0.10 to 0.9] | | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846) (#1848))
         PUBLIC ${shared_deps}
-        PRIVATE ${static_deps}
 )
 
 # Merge static libs into libphoton.a for manual distribution.
