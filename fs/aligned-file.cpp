@@ -57,11 +57,11 @@ namespace fs
         // Protected by resize_mutex; -1 means the cached size is unknown.
         off_t size = -1;
 
-        int refresh_size(TempDelegate<int, struct stat*> stat)
+        int refresh_size(IFile* file)
         {
             size = -1;
             struct stat st;
-            if (stat(&st) < 0)
+            if (file->fstat(&st) < 0)
                 LOG_ERRNO_RETURN(0, -1, "failed to query aligned file size");
             if (st.st_size < 0)
                 LOG_ERROR_RETURN(EIO, -1, "invalid file size ", VALUE(st.st_size));
@@ -69,32 +69,9 @@ namespace fs
             return 0;
         }
 
-        int ensure_size(TempDelegate<int, struct stat*> stat)
+        int ensure_size(IFile* file)
         {
-            return size >= 0 ? 0 : refresh_size(stat);
-        }
-
-        int truncate(off_t target, TempDelegate<int, struct stat*> stat,
-                     TempDelegate<int> op)
-        {
-            if (target < 0)
-                LOG_ERROR_RETURN(EINVAL, -1, "invalid length `", target);
-            SCOPED_LOCK(resize_mutex);
-            if (ensure_size(stat) < 0)
-                return -1;
-            auto begin = std::min(size, target);
-            auto end = std::max(size, target);
-            auto invoke = [&] {
-                int ret = op();
-                size = ret == 0 ? target : -1;
-                if (ret < 0)
-                    LOG_ERRNO_RETURN(0, ret, "failed to truncate aligned file to `", target);
-                return ret;
-            };
-            if (begin == end)
-                return invoke();
-            ScopedRangeLock guard(range_lock, (uint64_t)begin, (uint64_t)(end - begin));
-            return invoke();
+            return size >= 0 ? 0 : refresh_size(file);
         }
     };
     using AlignedFileLockTable = ::ObjectCache<std::string, AlignedFileLock*>;
@@ -147,8 +124,7 @@ namespace fs
                 : m_owner(file), m_resize_lock(file->m_lock->resize_mutex),
                   m_range_lock(file->m_lock->range_lock, offset, length)
             {
-                m_error = file->m_lock->ensure_size(
-                    [&](struct stat* st) { return file->m_file->fstat(st); });
+                m_error = file->m_lock->ensure_size(file->m_file);
                 if (m_error)
                     return;
                 m_size = (uint64_t)file->m_lock->size;
@@ -267,8 +243,8 @@ namespace fs
                 ScopedAlignedFileLock guard(this, (uint64_t)offset, (uint64_t)count);
                 if (guard.error())
                     return -1;
-                return guard.record_write((uint64_t)offset,
-                    m_file->pwritev2_mutable(iov, iovcnt, offset, flags));
+                auto ret = m_file->pwritev2_mutable(iov, iovcnt, offset, flags);
+                return guard.record_write((uint64_t)offset, ret);
             }
 
             ScopedAlignedFileLock guard(this, rs.aligned_begin_offset(), rs.aligned_length());
@@ -320,8 +296,8 @@ namespace fs
             assert(ret == (ssize_t)count);
             ret = view.memcpy_from(&buf, count);
             assert(ret == (ssize_t)count);
-            auto actual_write = guard.record_write(rs.aligned_begin_offset(),
-                m_file->pwritev2_mutable(wbuf.iovec(), wbuf.iovcnt(), rs.aligned_begin_offset(), flags));
+            ret = m_file->pwritev2_mutable(wbuf.iovec(), wbuf.iovcnt(), rs.aligned_begin_offset(), flags);
+            auto actual_write = guard.record_write(rs.aligned_begin_offset(), ret);
             if (actual_write < 0)
                 LOG_ERRNO_RETURN(0, -1, "failed to pwritev2 [`], count=`, offset=`)",
                                  m_file, rs.aligned_length(), rs.aligned_begin_offset());
@@ -344,9 +320,24 @@ namespace fs
         }
         virtual int ftruncate(off_t length) override
         {
-            return m_lock->truncate(length,
-                [&](struct stat* st) { return m_file->fstat(st); },
-                [&] { return m_file->ftruncate(length); });
+            if (length < 0)
+                LOG_ERROR_RETURN(EINVAL, -1, "invalid length `", length);
+            SCOPED_LOCK(m_lock->resize_mutex);
+            if (m_lock->ensure_size(m_file) < 0)
+                return -1;
+            auto begin = std::min(m_lock->size, length);
+            auto end = std::max(m_lock->size, length);
+            auto invoke = [&] {
+                int ret = m_file->ftruncate(length);
+                m_lock->size = ret == 0 ? length : -1;
+                if (ret < 0)
+                    LOG_ERRNO_RETURN(0, ret, "failed to truncate aligned file to `", length);
+                return ret;
+            };
+            if (begin == end)
+                return invoke();
+            ScopedRangeLock guard(m_lock->range_lock, (uint64_t)begin, (uint64_t)(end - begin));
+            return invoke();
         }
         virtual int fallocate(int mode, off_t offset, off_t len) override
         {
@@ -412,12 +403,22 @@ namespace fs
         }
         virtual int truncate(const char* path, off_t length) override
         {
-            auto borrow = m_lock_table->borrow(path, [] { return new AlignedFileLock(); });
-            if (!borrow)
-                LOG_ERROR_RETURN(ENOMEM, -1, "failed to acquire the lock for `", path);
-            return borrow->truncate(length,
-                [&](struct stat* st) { return m_fs->stat(path, st); },
-                [&] { return m_fs->truncate(path, length); });
+            if (length < 0)
+                LOG_ERROR_RETURN(EINVAL, -1, "invalid length `", length);
+            int flags = O_WRONLY;
+#ifdef O_NONBLOCK
+            // Do not wait for a reader if the path names a FIFO.
+            flags |= O_NONBLOCK;
+#endif
+            auto file = open(path, flags);
+            if (!file)
+                return -1;
+            DEFER({
+                int saved_errno = errno;
+                delete file;
+                errno = saved_errno;
+            });
+            return file->ftruncate(length);
         }
         IFile* open_impl(const char* path, bool truncates, TempDelegate<IFile*> op)
         {
@@ -434,7 +435,7 @@ namespace fs
                 }
                 // Refresh on reopen rather than reuse the size cached before close.
                 int saved_errno = errno;
-                borrow->refresh_size([&](struct stat* st) { return file->fstat(st); });
+                borrow->refresh_size(file);
                 errno = saved_errno;
                 return new AlignedFileAdaptor(file, m_alignment, m_align_memory,
                                               true, m_allocator, std::move(borrow));

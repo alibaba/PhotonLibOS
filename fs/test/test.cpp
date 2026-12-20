@@ -1707,18 +1707,41 @@ public:
 class CountingFS : public ForwardFS {
 public:
     int stat_calls = 0, truncate_calls = 0, creat_calls = 0;
-    bool fail_open_stat = false;
+    int open_calls = 0, last_open_flags = 0;
+    int closed_file_stat_calls = 0, closed_file_truncate_calls = 0;
+    bool fail_open_stat = false, fail_open_truncate = false;
     FailingFile* last_file = nullptr;
+
+    class CountingFile : public FailingFile {
+    public:
+        CountingFS& fs;
+        CountingFile(IFile* file, CountingFS& fs) : FailingFile(file), fs(fs) { }
+        ~CountingFile() override
+        {
+            fs.closed_file_stat_calls += stat_calls;
+            fs.closed_file_truncate_calls += truncate_calls;
+            if (fs.last_file == this)
+                fs.last_file = nullptr;
+            if (fault == FTRUNCATE && fs.fail_open_truncate)
+                errno = EBADF;
+        }
+    };
+
     explicit CountingFS(IFileSystem* fs) : ForwardFS(fs) { }
     IFile* wrap(IFile* file)
     {
         if (!file) return nullptr;
-        last_file = new FailingFile(file);
-        last_file->fault = fail_open_stat ? FailingFile::FSTAT : FailingFile::NONE;
+        last_file = new CountingFile(file, *this);
+        if (fail_open_stat)
+            last_file->fault = FailingFile::FSTAT;
+        else if (fail_open_truncate)
+            last_file->fault = FailingFile::FTRUNCATE;
         return last_file;
     }
     IFile* open(const char* path, int flags, mode_t mode) override
     {
+        open_calls++;
+        last_open_flags = flags;
         return wrap(m_fs->open(path, flags, mode));
     }
     IFile* open(const char* path, int flags) override
@@ -2015,37 +2038,59 @@ TEST_F(AlignedFileSystemSizeCache, truncates_share_cached_size)
     auto f2 = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR));
     ASSERT_NE(nullptr, f2);
     DEFER(delete f2);
+    auto second = gate->last_file;
     EXPECT_EQ(f1->m_lock, f2->m_lock);
     ASSERT_EQ(0, f1->ftruncate(8192));
     ASSERT_EQ(0, fs->truncate(path, 4096));
-    ASSERT_EQ(0, f2->ftruncate(4096));
     EXPECT_EQ(4096, f1->m_lock->size);
+    ASSERT_EQ(0, f2->ftruncate(4096));
     EXPECT_EQ(1, first->stat_calls);
-    EXPECT_EQ(1, gate->last_file->stat_calls);
-    EXPECT_EQ(0, gate->stat_calls);
-    gate->last_file->fault = FailingFile::FTRUNCATE;
+    EXPECT_EQ(1, second->stat_calls);
+    second->fault = FailingFile::FTRUNCATE;
     EXPECT_EQ(-1, f2->ftruncate(0));
     EXPECT_EQ(-1, f1->m_lock->size);
     ASSERT_EQ(0, fs->truncate(path, 0));
-    EXPECT_EQ(1, gate->stat_calls);
+    EXPECT_EQ(0, gate->stat_calls);
     EXPECT_EQ(0, f2->m_lock->size);
 }
 
-TEST_F(AlignedFileSystemSizeCache, path_truncate_initializes_size)
+TEST_F(AlignedFileSystemSizeCache, path_truncate_uses_file_handle)
 {
     IFile* raw = raw_fs->open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
     ASSERT_NE(nullptr, raw);
     delete raw;
     ASSERT_EQ(0, fs->truncate(path, 4096));
     ASSERT_EQ(0, fs->truncate(path, 4096));
-    EXPECT_EQ(1, gate->stat_calls);
-    EXPECT_EQ(2, gate->truncate_calls);
+    EXPECT_EQ(2, gate->open_calls);
+    EXPECT_EQ(O_WRONLY, gate->last_open_flags & O_ACCMODE);
+    EXPECT_EQ(0, gate->last_open_flags & (O_CREAT | O_TRUNC));
+#ifdef O_NONBLOCK
+    EXPECT_NE(0, gate->last_open_flags & O_NONBLOCK);
+#endif
+    EXPECT_EQ(2, gate->closed_file_stat_calls);
+    EXPECT_EQ(2, gate->closed_file_truncate_calls);
+    EXPECT_EQ(0, gate->stat_calls);
+    EXPECT_EQ(0, gate->truncate_calls);
     EXPECT_EQ(-1, fs->truncate(path, -1));
     EXPECT_EQ(EINVAL, errno);
-    EXPECT_EQ(1, gate->stat_calls);
+    EXPECT_EQ(2, gate->open_calls);
     EXPECT_EQ(-1, fs->truncate("test_aligned_missing_parent/file", 0));
     EXPECT_EQ(ENOENT, errno);
-    EXPECT_EQ(2, gate->truncate_calls);
+    EXPECT_EQ(2, gate->closed_file_truncate_calls);
+}
+
+TEST_F(AlignedFileSystemSizeCache, path_truncate_preserves_file_error)
+{
+    auto file = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR | O_CREAT | O_TRUNC, 0666));
+    ASSERT_NE(nullptr, file);
+    DEFER(delete file);
+    ASSERT_EQ(0, file->ftruncate(4096));
+    gate->fail_open_truncate = true;
+    EXPECT_EQ(-1, fs->truncate(path, 0));
+    EXPECT_EQ(EIO, errno);
+    gate->fail_open_truncate = false;
+    EXPECT_EQ(1, gate->closed_file_truncate_calls);
+    EXPECT_EQ(-1, file->m_lock->size);
 }
 
 TEST_F(AlignedFileSystemSizeCache, open_trunc_and_creat_reset_shared_size)
