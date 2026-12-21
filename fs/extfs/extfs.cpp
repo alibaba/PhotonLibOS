@@ -22,6 +22,7 @@ limitations under the License.
 #include <string>
 #include <sstream>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <vector>
