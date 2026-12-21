@@ -16,18 +16,12 @@ limitations under the License.
 
 #include "datagram_socket.h"
 
-<<<<<<< HEAD
-=======
-#include <fcntl.h>
-#include <sys/un.h>
-#include <unistd.h>
->>>>>>> 3bea164 ([Backport][0.8 to 0.7] | | | | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846) (#1848) (#1853) (#1856))
 #include <photon/common/alog.h>
 #include <photon/common/utility.h>
 #include <photon/io/fd-events.h>
 #include <photon/net/basic_socket.h>
 #include <photon/net/socket.h>
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <sys/un.h>
 #include <unistd.h>
 

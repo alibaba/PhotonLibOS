@@ -336,9 +336,6 @@ endif ()
 # Link photon static lib
 add_library(photon_static STATIC $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_static PROPERTIES OUTPUT_NAME photon_sole)
-<<<<<<< HEAD
-target_include_directories(photon_static PUBLIC include ${OPENSSL_INCLUDE_DIRS})
-=======
 target_include_directories(photon_static PUBLIC include ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIRS})
 # static_deps is collected before curl's own deps, so the archives have to be
 # rescanned until every symbol is resolved.
@@ -347,7 +344,6 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
 else ()
     set(_photon_static_deps ${static_deps})
 endif ()
->>>>>>> 3bea164 ([Backport][0.8 to 0.7] | | | | musl: support Alpine (musl libc) builds with source-built dependencies (#1830) (#1846) (#1848) (#1853) (#1856))
 target_link_libraries(photon_static
         PRIVATE ${_photon_static_deps}
         PUBLIC ${shared_deps}
