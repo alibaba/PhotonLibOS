@@ -262,6 +262,22 @@ TEST(simple_dom, xml_text_with_greater_than) {
     EXPECT_EQ(doc["root"].get_attributes()["value"], "1 > 0");
 }
 
+TEST(simple_dom, xml_trailer) {
+    static char x0[] = " \n<a><b>1</b></a> \t\r\n";
+    // RapidXML stops at the first NUL, so this NUL check is needed to reject
+    // a truncated document whose prefix happens to be complete XML.
+    static char x1[] = "<a></a>\0</a>";
+    static std::pair<estring_view, bool> cases[] = {
+        {x0, true},
+        {{x1, sizeof(x1) - 1}, false},
+    };
+    for (auto x : cases) {
+        SCOPED_TRACE(std::string(x.first));
+        auto doc = parse((char*)x.first.data(), x.first.size(), DOC_XML);
+        EXPECT_EQ(!!doc, x.second);
+    }
+}
+
 TEST(simple_dom, illegal_formats) {
     auto ck_parse_copy = [](const std::vector<string>& formats, int type) {
         for (const auto& s : formats) {
