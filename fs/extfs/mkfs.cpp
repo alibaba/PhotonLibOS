@@ -24,6 +24,7 @@ limitations under the License.
 #include <photon/common/uuid4.h>
 #include <string>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 // 299792458 is the speed of light in m/s, a nod to photon; ef5 is the leading
 // part of EXT2_SUPER_MAGIC (0xef53)

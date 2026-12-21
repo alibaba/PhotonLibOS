@@ -21,7 +21,7 @@ limitations under the License.
 #include <photon/io/fd-events.h>
 #include <photon/net/basic_socket.h>
 #include <photon/net/socket.h>
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <sys/un.h>
 #include <unistd.h>
 
