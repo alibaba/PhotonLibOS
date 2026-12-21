@@ -9,6 +9,7 @@ project(
 # Utility Modules and Find Modules
 include(FindPackageHandleStandardArgs)
 include(CheckCXXCompilerFlag)
+include(CheckSymbolExists)
 include(FetchContent)
 include(ProcessorCount)
 include(ExternalProject)
@@ -59,6 +60,10 @@ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -DNDEBUG -g")
 set(CMAKE_CXX_FLAGS_MINSIZEREL "-O2")    # Only for CI test
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+
+# musl has no <execinfo.h>; gate the backtrace-based diagnostics on a probe.
+check_symbol_exists(backtrace "execinfo.h" PHOTON_HAVE_BACKTRACE)
+
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_BUILD_PARALLEL_LEVEL ${NumCPU})
 
@@ -111,6 +116,26 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/output)
 #   include:    XXX_INCLUDE_DIRS
 #   lib:        XXX_LIBRARIES
 #   source:     PHOTON_XXX_SOURCE
+#
+# musl: only the bundled recipes are supported. System packages of the same name
+# are not the combination photon is tested against and fail late, at link or run
+# time; fuse, e2fsprogs and gsasl have no recipe and still come from the system.
+if (CMAKE_SYSTEM_NAME MATCHES "Linux")
+    # Alpine's gcc spells the libc out in the target triple (x86_64-alpine-linux-musl).
+    execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
+            OUTPUT_VARIABLE _photon_compiler_target
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+    if (_photon_compiler_target MATCHES "musl")
+        if (NOT PHOTON_BUILD_DEPENDENCIES)
+            message(FATAL_ERROR
+                    "musl detected (${_photon_compiler_target}): reconfigure with "
+                    "-D PHOTON_BUILD_DEPENDENCIES=ON so that dependencies are "
+                    "built from source against the same toolchain.")
+        endif ()
+        message(STATUS "musl detected (${_photon_compiler_target}): dependencies from source")
+    endif ()
+endif ()
 
 set(dependencies zlib openssl curl)
 
@@ -226,6 +251,9 @@ if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 8.0)
     # This option is enabled by default after -std=c++17
     target_compile_options(photon_obj PRIVATE -faligned-new)
 endif()
+if (PHOTON_HAVE_BACKTRACE)
+    target_compile_definitions(photon_obj PRIVATE PHOTON_HAVE_BACKTRACE=1)
+endif ()
 
 if (actually_built)
     add_dependencies(photon_obj ${actually_built})
@@ -308,9 +336,16 @@ endif ()
 add_library(photon_static STATIC $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_static PROPERTIES OUTPUT_NAME photon_sole)
 target_include_directories(photon_static PUBLIC include ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIRS})
+# static_deps is collected before curl's own deps, so the archives have to be
+# rescanned until every symbol is resolved.
+if (CMAKE_SYSTEM_NAME MATCHES "Linux")
+    set(_photon_static_deps -Wl,--start-group ${static_deps} -Wl,--end-group)
+else ()
+    set(_photon_static_deps ${static_deps})
+endif ()
 target_link_libraries(photon_static
+        PRIVATE ${_photon_static_deps}
         PUBLIC ${shared_deps}
-        PRIVATE ${static_deps}
 )
 
 # Merge static libs into libphoton.a for manual distribution.
