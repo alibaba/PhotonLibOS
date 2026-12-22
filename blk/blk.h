@@ -516,7 +516,7 @@ struct BlkConfig {
 
     // ONE budget for every MANAGEMENT operation -- no per-operation knobs. It bounds
     // each control-command round-trip (ublk's ADD_DEV / SET_PARAMS / START_DEV /
-    // START|END_USER_RECOVERY / GET_* / UPDATE_SIZE / STOP_DEV / DEL_DEV), each poll
+    // START|END_USER_RECOVERY / GET_* / UPDATE_SIZE), each poll
     // that waits for a kernel-side state change (the quiesce after detach(), the
     // LIVE-daemon probe and the START_USER_RECOVERY retry in start()), the TRY_STOP
     // retry window against transient openers, and the token that waits for a queue's
@@ -524,6 +524,10 @@ struct BlkConfig {
     // may a lifecycle call wait on the kernel" -- and splitting it let a caller set
     // three numbers that only made sense together. -1ul = no deadline; 0 = refuse to
     // wait at all.
+    // ublk's STOP_DEV and DEL_DEV are the exception: they wait inside the kernel for
+    // the node's last opener and cannot be cut short, so they are issued without a
+    // deadline (UblkCtrl::transact) and shutdown() blocks for as long as the node is
+    // held, whatever this value says.
     uint64_t mgmt_timeout = 5ull * 1000 * 1000;
 
     bool read_only = false;       // export a read-only device; the write path fails:

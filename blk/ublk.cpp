@@ -400,15 +400,18 @@ struct UblkCtrl {
     }
 
     // one control command round-trip; 0 on success, -1 with errno set.
-    // Every command carries a deadline: a control ioctl that waits inside the kernel
-    // (STOP_DEV and DEL_DEV wait for the node's openers, END_USER_RECOVERY waits for
-    // the queue's fetches) must not become an infinite wait in this process. Where the
-    // kernel honours the linked timeout the call answers ETIMEDOUT; where it does not,
-    // the engine keeps waiting for the CQE rather than abandoning a command the kernel
-    // still owns -- a deadline that cannot be met is still a bound we can name, and the
-    // capability gates in blk.h are what keep us out of the commands that cannot be
-    // cut short at all.
-    int transact(uint32_t dev_id, uint32_t cmd_op, void* buf, uint16_t len, uint64_t data0) {
+    // Every command carries a deadline, except the ones that wait for the node's
+    // openers (STOP_DEV and DEL_DEV). A control ioctl that waits inside the kernel
+    // must not become an infinite wait in this process, but the linked timeout does
+    // not cut those two short: the driver's command handler keeps running in its
+    // io-wq worker after the CQE has answered -EINTR, the registration is still
+    // removed once the last opener closes, and this process cannot exit until that
+    // worker returns (io_uring_cancel_generic at ring teardown). A deadline that
+    // answers while the command goes on is not a bound, so those two are issued
+    // without one and block for as long as the node is held; callers that need a
+    // refusal rather than a wait have to know the openers out of band.
+    int transact(uint32_t dev_id, uint32_t cmd_op, void* buf, uint16_t len, uint64_t data0,
+                bool waits_for_openers = false) {
         ublksrv_ctrl_cmd c;
         memset(&c, 0, sizeof(c));
         c.dev_id = dev_id;
@@ -416,8 +419,9 @@ struct UblkCtrl {
         c.len = len;
         c.addr = (uint64_t)(uintptr_t)buf;
         c.data[0] = data0;
-        if (iouring_uring_cmd(fd, cmd_op, &c, sizeof(c),
-                              cmd_timeout == -1ul ? Timeout() : Timeout(cmd_timeout), ce) < 0)
+        Timeout tmo = (waits_for_openers || cmd_timeout == -1ul) ? Timeout()
+                                                                 : Timeout(cmd_timeout);
+        if (iouring_uring_cmd(fd, cmd_op, &c, sizeof(c), tmo, ce) < 0)
             return -1;   // errno = -res, set by iouring_uring_cmd
         return 0;
     }
@@ -444,9 +448,9 @@ struct UblkCtrl {
         return transact(id, UBLK_U_CMD_GET_PARAMS, p, sizeof(*p), 0);
     }
     int start_dev(uint32_t id, int32_t pid)  { return transact(id, UBLK_U_CMD_START_DEV, nullptr, 0, (uint64_t)pid); }
-    int stop_dev(uint32_t id)                { return transact(id, UBLK_U_CMD_STOP_DEV, nullptr, 0, 0); }
+    int stop_dev(uint32_t id)                { return transact(id, UBLK_U_CMD_STOP_DEV, nullptr, 0, 0, true); }
     int try_stop_dev(uint32_t id)            { return transact(id, UBLK_U_CMD_TRY_STOP_DEV, nullptr, 0, 0); }
-    int del_dev(uint32_t id)                 { return transact(id, UBLK_U_CMD_DEL_DEV, nullptr, 0, 0); }
+    int del_dev(uint32_t id)                 { return transact(id, UBLK_U_CMD_DEL_DEV, nullptr, 0, 0, true); }
     int start_recovery(uint32_t id)          { return transact(id, UBLK_U_CMD_START_USER_RECOVERY, nullptr, 0, 0); }
     int end_recovery(uint32_t id, int32_t pid) { return transact(id, UBLK_U_CMD_END_USER_RECOVERY, nullptr, 0, (uint64_t)pid); }
     int update_size(uint32_t id, uint64_t sectors) { return transact(id, UBLK_U_CMD_UPDATE_SIZE, nullptr, 0, sectors); }
@@ -1637,12 +1641,34 @@ struct UblkDeviceImpl : IBlkDevice {
             if (attach_existing() == 0)
                 started = true;
         }
+        if (dev_id >= 0 && !started) {
+            // The re-attach above failed, so nothing serves the device. When
+            // it is LIVE because I/O is queued that nobody fetches, the kernel
+            // (6.6.102 measured) keeps waiting for that I/O inside TRY_STOP_DEV
+            // and STOP_DEV -- ublk_wait_tagset_rqs_idle -- and the wait ends
+            // only when some daemon serves the I/O, which no later start()
+            // can do while the device never quiesces. Stopping it here would
+            // park this process in the kernel for good; leave the registration
+            // and give the lock back instead.
+            ublksrv_ctrl_dev_info info;
+            if (ctrl.get_info((uint32_t)dev_id, &info) == 0 && info.state != UBLK_S_DEV_QUIESCED &&
+                info.state != UBLK_S_DEV_FAIL_IO) {
+                release_lock();   // only claimed for this teardown; see above
+                LOG_ERROR_RETURN(EBUSY, -1,
+                                 "ublk device ` is LIVE with I/O pending and nothing serving it, "
+                                 "leaving it registered",
+                                 dev_id);
+            }
+        }
         if (dev_id >= 0) {
             // EBUSY if the initiator holds the disk: propagate with nothing
             // torn down. But transient openers (the kernel's async partition
             // scan, udev's probe) hold the disk briefly right after start --
             // ride them out with a bounded retry; a real holder (mounted fs,
             // open fd) never releases, so EBUSY after the deadline is genuine.
+            // That answer is the kernel's, not this transport's: on 6.6.102
+            // TRY_STOP_DEV was measured succeeding on a mounted disk, and
+            // the DEL_DEV below then waits for the mount to go away.
             uint64_t max_retry = cfg.mgmt_timeout == -1ul
                                      ? UINT64_MAX
                                      : cfg.mgmt_timeout / 10000;   // 10ms retries
