@@ -1659,7 +1659,7 @@ struct UblkDeviceImpl : IBlkDevice {
                 release_lock();   // only claimed for this teardown; see above
                 LOG_ERRNO_RETURN(0, -1, "ublk GET_DEV_INFO failed, dev `", dev_id);
             }
-            if (info.state != UBLK_S_DEV_QUIESCED && info.state != UBLK_S_DEV_FAIL_IO) {
+            if (info.state == UBLK_S_DEV_LIVE) {
                 release_lock();   // only claimed for this teardown; see above
                 LOG_ERROR_RETURN(EBUSY, -1,
                                  "ublk device ` is LIVE with I/O pending and nothing serving it, "
