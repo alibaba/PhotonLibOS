@@ -348,7 +348,7 @@ struct UblkCtrl {
     photon::thread* pump_th = nullptr;
     int fd = -1;
     bool stopping = false;
-    // per-command deadline, from BlkConfig::mgmt_timeout; -1ul = no deadline
+    // per-command deadline, from BlkConfig::mgmt_timeout; -1ull = no deadline
     uint64_t cmd_timeout = 5ull * 1000 * 1000;
 
     ~UblkCtrl() { fini(); }
@@ -1002,7 +1002,7 @@ struct UblkDeviceImpl : IBlkDevice {
             photon::thread_enable_join(th);
             q->tag_ths.push_back(th);
         }
-        Timeout fetch_tmo = cfg.mgmt_timeout == -1ul ? Timeout() : Timeout(cfg.mgmt_timeout);
+        Timeout fetch_tmo = cfg.mgmt_timeout == -1ull ? Timeout() : Timeout(cfg.mgmt_timeout);
         if (q->fetches_issued.wait(queue_depth, fetch_tmo) < 0)
             LOG_ERROR_RETURN(ETIMEDOUT, -1, "ublk: queue ` issued ` of ` initial fetches before the control deadline",
                              q->qid, (int64_t)q->fetches_issued.count(), (int64_t)queue_depth);
@@ -1430,16 +1430,16 @@ struct UblkDeviceImpl : IBlkDevice {
         if (validate_params() < 0)
             return -1;
         // the old daemon's quiesce work runs async after its fds close
-        // uint64_t throughout: -1ul is UINT64_MAX, i.e. "no deadline", not a deadline
+        // uint64_t throughout: -1ull is UINT64_MAX, i.e. "no deadline", not a deadline
         // that wraps around
         uint64_t deadline = cfg.mgmt_timeout;
         while (ctrl.start_recovery((uint32_t)dev_id) < 0) {
             if (errno != EBUSY)
                 LOG_ERRNO_RETURN(0, -1, "ublk START_USER_RECOVERY failed, dev ` state ` flags `",
                                  dev_id, (int)info.state, info.flags);
-            if (deadline != -1ul && deadline <= 1000)
+            if (deadline != -1ull && deadline <= 1000)
                 LOG_ERROR_RETURN(ETIMEDOUT, -1, "ublk device ` never quiesced", dev_id);
-            if (deadline != -1ul)
+            if (deadline != -1ull)
                 deadline -= 1000;
             photon::thread_usleep(1000);
         }
@@ -1527,9 +1527,9 @@ struct UblkDeviceImpl : IBlkDevice {
                 // belongs to a foreign daemon.
                 uint64_t deadline = cfg.mgmt_timeout;
                 while (info.state == UBLK_S_DEV_LIVE) {
-                    if (deadline != -1ul && deadline <= 1000)
+                    if (deadline != -1ull && deadline <= 1000)
                         LOG_ERROR_RETURN(EBUSY, -1, "ublk device ` has a live daemon", want);
-                    if (deadline != -1ul)
+                    if (deadline != -1ull)
                         deadline -= 1000;
                     photon::thread_usleep(1000);
                     if (ctrl.get_info(want, &info) < 0)
@@ -1589,7 +1589,7 @@ struct UblkDeviceImpl : IBlkDevice {
                 quiesced = true;
                 break;
             }
-            if (cfg.mgmt_timeout != -1ul && waited >= cfg.mgmt_timeout)
+            if (cfg.mgmt_timeout != -1ull && waited >= cfg.mgmt_timeout)
                 break;
             photon::thread_usleep(1000);
         }
@@ -1671,7 +1671,7 @@ struct UblkDeviceImpl : IBlkDevice {
             // That answer is the kernel's, not this transport's: on 6.6.102
             // TRY_STOP_DEV was measured succeeding on a mounted disk, and
             // the DEL_DEV below then waits for the mount to go away.
-            uint64_t max_retry = cfg.mgmt_timeout == -1ul
+            uint64_t max_retry = cfg.mgmt_timeout == -1ull
                                      ? UINT64_MAX
                                      : cfg.mgmt_timeout / 10000;   // 10ms retries
             for (uint64_t i = 0; ; i++) {

@@ -502,7 +502,7 @@ struct BlkConfig {
 
     // Every timeout in blk/ is a uint64_t in MICROSECONDS, and the name carries no
     // unit suffix: the type and this paragraph are the one place the unit is stated.
-    // -1ul is UINT64_MAX and means "no deadline", so a limit never has to special-case
+    // -1ull is UINT64_MAX and means "no deadline", so a limit never has to special-case
     // zero -- 0 is a real zero-length deadline. The kernel boundaries that take
     // seconds -- tcmu's cmd_time_out/qfull_time_out, vduse's msg_timeout, nbd's
     // NBD_SET_TIMEOUT/NBD_ATTR_TIMEOUT -- round up at the conversion, so a sub-second
@@ -522,7 +522,7 @@ struct BlkConfig {
     // retry window against transient openers, and the token that waits for a queue's
     // initial fetches. One deadline because these are the same question -- "how long
     // may a lifecycle call wait on the kernel" -- and splitting it let a caller set
-    // three numbers that only made sense together. -1ul = no deadline; 0 = refuse to
+    // three numbers that only made sense together. -1ull = no deadline; 0 = refuse to
     // wait at all.
     // ublk's STOP_DEV and DEL_DEV are the exception: they wait inside the kernel for
     // the node's last opener and cannot be cut short, so they are issued without a
