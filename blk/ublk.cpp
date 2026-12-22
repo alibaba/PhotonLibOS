@@ -1661,10 +1661,7 @@ struct UblkDeviceImpl : IBlkDevice {
             }
             if (info.state == UBLK_S_DEV_LIVE) {
                 release_lock();   // only claimed for this teardown; see above
-                LOG_ERROR_RETURN(EBUSY, -1,
-                                 "ublk device ` is LIVE with I/O pending and nothing serving it, "
-                                 "leaving it registered",
-                                 dev_id);
+                LOG_ERROR_RETURN(EBUSY, -1, "ublk device ` is LIVE with I/O pending and nothing serving it, leaving it registered", dev_id);
             }
         }
         if (dev_id >= 0) {
