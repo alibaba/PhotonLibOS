@@ -374,6 +374,10 @@ photon_append_if(shared_deps IF CMAKE_CXX_COMPILER_ID STREQUAL "GNU" ITEMS -lgcc
 # arrive from the aio module via photon_module_collect_libs below.
 photon_append_if(shared_deps IF NOT APPLE AND NOT WIN32 ITEMS -lrt -ldl)
 photon_append_if(shared_deps IF WIN32 ITEMS -lws2_32 -lmswsock -lcrypt32 -ladvapi32 -lgdi32 -luser32 -lbcrypt)
+# The system libraries above, kept apart from the third-party ones below: the
+# tests link them directly (photon_add_test), since photon_shared no longer
+# propagates them and ci-tools itself calls pthread_setaffinity_np().
+set(PHOTON_SYSTEM_DEPS ${shared_deps})
 
 # Every enabled module contributes its declared external libraries here: STATIC
 # deps to static_deps, SHARED deps to shared_deps (openssl<-tls, zlib<-http,
