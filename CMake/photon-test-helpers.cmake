@@ -13,6 +13,11 @@ function(photon_add_test name)
     cmake_parse_arguments(PARSE_ARGV 1 arg "NO_REGISTER" "" "LIBS;DEFS;INCLUDES")
     add_executable(${name} ${arg_UNPARSED_ARGUMENTS})
     target_link_libraries(${name} PRIVATE photon_shared ${arg_LIBS})
+    # Every test uses gtest and the gflags-based ci-tools, and some use curl;
+    # the system libraries (pthread, dl, rt) are what photon_shared used to
+    # propagate, and ci-tools calls pthread_setaffinity_np() itself.
+    target_include_directories(${name} PRIVATE ${GOOGLETEST_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${CURL_INCLUDE_DIRS})
+    target_link_libraries(${name} PRIVATE ${GOOGLETEST_LIBRARIES} ${GFLAGS_LIBRARIES} ${CURL_LIBRARIES} ${PHOTON_SYSTEM_DEPS})
     if (arg_INCLUDES)
         target_include_directories(${name} PRIVATE ${arg_INCLUDES})
     endif ()
