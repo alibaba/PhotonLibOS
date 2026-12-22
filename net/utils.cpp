@@ -281,8 +281,6 @@ public:
                           Timeout timeout = {}) override {
         timeout.timeout_at_most(resolve_timeout_);
         auto ctr = [&]() -> IPAddrList* {
-            if (timeout.expired())
-                LOG_ERROR_RETURN(ETIMEDOUT, nullptr, "DNS resolution timed out for `", host);
             std::unique_ptr<IPAddrList> addrs(new IPAddrList());
             auto ctx = std::make_shared<ResolveCtx>();
             ctx->addrs = addrs.get();
@@ -307,11 +305,8 @@ public:
             ctx->filter = {};
             if (ret < 0)
                 LOG_ERROR_RETURN(error, nullptr, "DNS resolution failed for `", host);
-            if (timeout.expired())
-                LOG_ERROR_RETURN(ETIMEDOUT, nullptr, "DNS resolution timed out for `", host);
-            if (addrs->empty()) {
-                return nullptr;
-            }
+            if (addrs->empty())
+                LOG_ERROR_RETURN(ENOENT, nullptr, "No usable DNS address for `", host);
             return addrs.release();
         };
         auto ips = dnscache_.borrow(host, ctr, 1ULL * 1000);

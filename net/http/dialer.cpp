@@ -192,6 +192,7 @@ public:
           m_uds(new_uds_client()) {}
 
     ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
+        Timeout tmo(timeout);
         if (!target.uds_path.empty()) {
             if (!m_uds)
                 LOG_ERROR_RETURN(ENOMEM, nullptr, "failed to create the UDS client");
@@ -211,15 +212,12 @@ public:
         auto resolver = get_resolver(target);
         if (!resolver)
             LOG_ERRNO_RETURN(0, nullptr, "failed to create the DNS resolver");
-        errno = 0;
-        auto address = resolver->resolve(host, target.request_timeout);
-        if (target.request_timeout.expired() || (address.undefined() && errno == ETIMEDOUT))
-            LOG_ERROR_RETURN(ETIMEDOUT, nullptr, "DNS resolution timed out for `", host);
+        auto address = resolver->resolve(host, tmo);
         if (address.undefined())
-            LOG_ERROR_RETURN(ENOENT, nullptr, "DNS resolve failed, name = `", host);
+            LOG_ERRNO_RETURN(0, nullptr, "DNS resolve failed, name = `", host);
 
         EndPoint endpoint(address, port);
-        m_tcp->timeout(std::min(timeout, target.request_timeout.timeout()));
+        m_tcp->timeout(tmo.timeout());
         auto stream = m_tcp->connect(endpoint);
         if (stream) {
             LOG_DEBUG("Connected ` ", endpoint, VALUE(host));
