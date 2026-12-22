@@ -421,8 +421,8 @@ struct UblkCtrl {
         c.len = len;
         c.addr = (uint64_t)(uintptr_t)buf;
         c.data[0] = data0;
-        Timeout tmo = (waits_for_openers || cmd_timeout == -1ul) ? Timeout()
-                                                                 : Timeout(cmd_timeout);
+        // Timeout(-1ull) saturates to the same never-expiring value as Timeout()
+        Timeout tmo = waits_for_openers ? Timeout() : Timeout(cmd_timeout);
         if (iouring_uring_cmd(fd, cmd_op, &c, sizeof(c), tmo, ce) < 0)
             return -1;   // errno = -res, set by iouring_uring_cmd
         return 0;
