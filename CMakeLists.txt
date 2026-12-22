@@ -510,8 +510,14 @@ if (PHOTON_BUILD_TESTING)
     add_library(ci-tools OBJECT test/ci-tools.cpp)
     target_include_directories(ci-tools PRIVATE include)
 
-    target_include_directories(photon_shared PUBLIC ${CURL_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
-    target_link_libraries(photon_shared PUBLIC ${CURL_LIBRARIES} ${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES})
+    # Only in the MinSizeRel test build do the tests get curl, gflags and
+    # googletest through photon_shared; in the other build types
+    # photon_add_test() links them to each test itself, so that libphoton.so
+    # does not depend on the test libraries there.
+    if (CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
+        target_include_directories(photon_shared PUBLIC ${CURL_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
+        target_link_libraries(photon_shared PUBLIC ${CURL_LIBRARIES} ${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES})
+    endif ()
     target_compile_definitions(photon_obj PRIVATE CURL_STATICLIB)
     link_libraries(ci-tools)
 

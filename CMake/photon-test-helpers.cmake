@@ -13,6 +13,12 @@ function(photon_add_test name)
     cmake_parse_arguments(PARSE_ARGV 1 arg "NO_REGISTER" "" "LIBS;DEFS;INCLUDES")
     add_executable(${name} ${arg_UNPARSED_ARGUMENTS})
     target_link_libraries(${name} PRIVATE photon_shared ${arg_LIBS})
+    if (NOT CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
+        # In the other build types photon_shared does not provide these (see
+        # the PHOTON_BUILD_TESTING block in the top-level CMakeLists).
+        target_include_directories(${name} PRIVATE ${CURL_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
+        target_link_libraries(${name} PRIVATE ${CURL_LIBRARIES} ${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES})
+    endif ()
     if (arg_INCLUDES)
         target_include_directories(${name} PRIVATE ${arg_INCLUDES})
     endif ()
