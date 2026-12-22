@@ -400,16 +400,18 @@ struct UblkCtrl {
     }
 
     // one control command round-trip; 0 on success, -1 with errno set.
-    // Every command carries a deadline, except the ones that wait for the node's
-    // openers (STOP_DEV and DEL_DEV). A control ioctl that waits inside the kernel
-    // must not become an infinite wait in this process, but the linked timeout does
-    // not cut those two short: the driver's command handler keeps running in its
-    // io-wq worker after the CQE has answered -EINTR, the registration is still
-    // removed once the last opener closes, and this process cannot exit until that
-    // worker returns (io_uring_cancel_generic at ring teardown). A deadline that
-    // answers while the command goes on is not a bound, so those two are issued
-    // without one and block for as long as the node is held; callers that need a
-    // refusal rather than a wait have to know the openers out of band.
+    // Every command carries a deadline: a control ioctl that waits inside the kernel
+    // (STOP_DEV and DEL_DEV wait for the node's openers, END_USER_RECOVERY waits for
+    // the queue's fetches) must not become an infinite wait in this process. Where the
+    // kernel honours the linked timeout the call answers ETIMEDOUT; where it does not,
+    // the engine keeps waiting for the CQE rather than abandoning a command the kernel
+    // still owns -- a deadline that cannot be met is still a bound we can name, and the
+    // capability gates in blk.h are what keep us out of the commands that cannot be
+    // cut short at all.
+    // STOP_DEV and DEL_DEV are the exception, and are issued without a deadline: the
+    // linked timeout does not cut them short. The CQE answers -EINTR, but the command
+    // handler keeps running in its io-wq worker, which this process then cannot exit
+    // until, so a deadline here would answer while the command goes on.
     int transact(uint32_t dev_id, uint32_t cmd_op, void* buf, uint16_t len, uint64_t data0,
                 bool waits_for_openers = false) {
         ublksrv_ctrl_cmd c;
