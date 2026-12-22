@@ -1653,8 +1653,13 @@ struct UblkDeviceImpl : IBlkDevice {
             // park this process in the kernel for good; leave the registration
             // and give the lock back instead.
             ublksrv_ctrl_dev_info info;
-            if (ctrl.get_info((uint32_t)dev_id, &info) == 0 && info.state != UBLK_S_DEV_QUIESCED &&
-                info.state != UBLK_S_DEV_FAIL_IO) {
+            // Without the state the stop below cannot be judged safe, so an
+            // unreadable one is an error rather than a device assumed quiesced.
+            if (ctrl.get_info((uint32_t)dev_id, &info) != 0) {
+                release_lock();   // only claimed for this teardown; see above
+                LOG_ERRNO_RETURN(0, -1, "ublk GET_DEV_INFO failed, dev `", dev_id);
+            }
+            if (info.state != UBLK_S_DEV_QUIESCED && info.state != UBLK_S_DEV_FAIL_IO) {
                 release_lock();   // only claimed for this teardown; see above
                 LOG_ERROR_RETURN(EBUSY, -1,
                                  "ublk device ` is LIVE with I/O pending and nothing serving it, "
