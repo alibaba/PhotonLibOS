@@ -402,15 +402,20 @@ endif ()
 # Link photon shared lib
 add_library(photon_shared SHARED $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_shared PROPERTIES OUTPUT_NAME photon)
+# The libraries are the shared library's own dependencies: it records them as
+# NEEDED entries, so they are PRIVATE here and a consumer of photon_shared
+# links neither them nor their transitive closure. Only the headers are a
+# usage requirement of the consumer. (photon_static below needs them PUBLIC.)
 if (NOT APPLE)
     target_link_libraries(photon_shared
             PRIVATE ${version_scripts} -Wl,--whole-archive ${static_deps} -Wl,--no-whole-archive
-            PUBLIC ${shared_deps} photon_headers
+                    ${shared_deps}
+            PUBLIC photon_headers
     )
 else ()
     target_link_libraries(photon_shared
-            PUBLIC ${shared_deps} photon_headers
-            PRIVATE -Wl,-force_load ${static_deps}
+            PUBLIC photon_headers
+            PRIVATE ${shared_deps} -Wl,-force_load ${static_deps}
     )
 endif ()
 if (WIN32)
