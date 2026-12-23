@@ -1640,7 +1640,17 @@ struct UblkDeviceImpl : IBlkDevice {
             // re-serve and still gets the contractual EBUSY below. If the
             // re-attach fails, fall through and stop the quiesced device
             // directly (best effort).
-            if (attach_existing() == 0)
+            // The re-attach only settles the device before its removal, so it
+            // serves from the calling thread rather than cfg.pool: a caller
+            // that ends the daemon task to get a detached device quiesced --
+            // the only way on a kernel that quiesces on the daemon's exit
+            // alone, such as 6.6 -- has destroyed that pool first, and the
+            // pointer no longer stands for anything.
+            photon::WorkPool* pool = cfg.pool;
+            cfg.pool = nullptr;
+            int reattached = attach_existing();
+            cfg.pool = pool;
+            if (reattached == 0)
                 started = true;
         }
         if (dev_id >= 0 && !started) {
