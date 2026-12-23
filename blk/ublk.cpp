@@ -1654,9 +1654,18 @@ struct UblkDeviceImpl : IBlkDevice {
             // and give the lock back instead.
             ublksrv_ctrl_dev_info info;
             // Without the state the stop below cannot be judged safe, so an
-            // unreadable one is an error rather than a device assumed quiesced.
+            // unreadable one is an error rather than a device assumed quiesced --
+            // except ENODEV: the device is gone, removed by whoever adopted it,
+            // so there is nothing left to stop and this is a normal shutdown.
             if (ctrl.get_info((uint32_t)dev_id, &info) != 0) {
+                int err = errno;
                 release_lock();   // only claimed for this teardown; see above
+                if (err == ENODEV) {
+                    LOG_INFO("ublk device ` is gone already", dev_id);
+                    set_dev_id(-1);
+                    return 0;
+                }
+                errno = err;
                 LOG_ERRNO_RETURN(0, -1, "ublk GET_DEV_INFO failed, dev `", dev_id);
             }
             if (info.state == UBLK_S_DEV_LIVE) {

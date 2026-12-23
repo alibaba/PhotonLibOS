@@ -1132,6 +1132,11 @@ TEST_F(UblkTest, detach_reattach) {
     });
     ASSERT_EQ(0, rc);
     EXPECT_EQ(0, memcmp(pattern(0x11).data(), rbuf.data(), IO_LEN));
+    // Once the new owner has removed the device, the original object finds it
+    // gone (GET_DEV_INFO answers ENODEV): nothing is left to stop, and the
+    // shutdown succeeds rather than reporting an error.
+    ASSERT_EQ(0, dev2->shutdown());
+    EXPECT_EQ(0, dev->shutdown());
 }
 
 // BlkAdoption::Full is documented as checking the geometry AND the registered feature
