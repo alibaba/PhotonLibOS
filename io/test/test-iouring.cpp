@@ -810,16 +810,40 @@ TEST(wrong_engine, entry_points_refuse) {
 // Reap one CQE per batch to exercise every completion order deterministically.
 namespace {
 
+class iouring_completion : public testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
+    }
+    void TearDown() override { photon::fini(); }
+};
+
+static photon::iouring_args cascading_args(unsigned depth) {
+    photon::iouring_args args;
+    args.is_master = false;
+    args.queue_depth = depth;
+    args.register_files = false;
+    return args;
+}
+
 struct CompletionRing {
     static constexpr unsigned CAPACITY = 8;
     photon::iouringEngine engine;
+    photon::iouringEngine::SubmitWaitFunc saved_submit = engine.m_submit_wait_func;
     io_uring ring{};
     io_uring_sqe sqes[CAPACITY]{};
     io_uring_cqe cqes[CAPACITY]{};
-    unsigned sqHead = 0, cqHead = 0, cqTail = 0;
+    unsigned sqHead = 0, sqTail = 0, sqFlags = 0;
+    unsigned cqHead = 0, cqTail = 0;
 
     CompletionRing() {
+        // Completions are injected directly. Only submit when publishing the SQ tail.
+        engine.m_submit_wait_func = [](io_uring* ring, __kernel_timespec* ts) {
+            return ts ? 0 : io_uring_submit(ring);
+        };
+        ring.sq.kflags = &sqFlags;
         ring.sq.khead = &sqHead;
+        ring.sq.ktail = &sqTail;
         ring.sq.ring_mask = CAPACITY - 1;
         ring.sq.ring_entries = CAPACITY;
         ring.sq.sqes = sqes;
@@ -832,8 +856,17 @@ struct CompletionRing {
     }
 
     ~CompletionRing() {
+        engine.m_submit_wait_func = saved_submit;
         // The memory ring is owned by this fixture, not by liburing.
         engine.m_ring = nullptr;
+    }
+
+    void interrupt(photon::thread* waiter) {
+        // Let liburing publish the SQ tail without a real ring.
+        ring.flags = IORING_SETUP_SQPOLL;
+        photon::thread_interrupt(waiter, EINTR);
+        photon::thread_yield();
+        EXPECT_EQ(ring.sq.sqe_tail, sqTail);
     }
 
     void complete(unsigned sqeIndex, int result) {
@@ -842,21 +875,43 @@ struct CompletionRing {
         cqe.user_data = sqes[sqeIndex].user_data;
         cqe.res = result;
         ++cqTail;
-        EXPECT_EQ(0, engine.reap_events());
+        EXPECT_EQ(cqe.user_data ? 1 : 0, engine.wait_and_fire_events(0));
         photon::thread_yield();
     }
 };
 
-TEST(iouring_completion, timeout_queue_full_neutralizes_io_sqe) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+TEST_F(iouring_completion, inline_reap_leaves_fd_event_for_waiter) {
     CompletionRing fixture;
-    for (unsigned i = 0; i + 1 < CompletionRing::CAPACITY; ++i) {
-        auto sqe = fixture.engine._get_sqe();
-        ASSERT_NE(nullptr, sqe);
-        io_uring_prep_nop(sqe);
-        io_uring_sqe_set_data(sqe, nullptr);
-    }
+    fixture.engine.m_args.is_master = false;
+    photon::iouringEngine::eventCtx ctx{{0, photon::EVENT_READ, &fixture}, false, {false, true}};
+    fixture.sqFlags = IORING_SQ_CQ_OVERFLOW;
+    // Only the fd event goes into data[], even when the same batch wakes a waiter.
+    photon::iouringEngine::ioCtx io(false, false);
+    fixture.cqes[1].user_data = (__u64) &ctx.io_ctx;
+    fixture.cqes[2].user_data = (__u64) &io;
+    fixture.cqTail = 3;
+    fixture.ring.flags = IORING_SETUP_SQPOLL;
+    fixture.ring.sq.sqe_tail = CompletionRing::CAPACITY;
+    fixture.engine.m_submit_wait_func = [](io_uring* ring, __kernel_timespec*) {
+        // After reaping the NOP, SQPOLL frees two slots in separate rounds.
+        if (*ring->cq.khead && *ring->sq.khead < 2) ++*ring->sq.khead;
+        return 1;
+    };
+    ASSERT_NE(nullptr, fixture.engine._get_sqe(2));
+    // The fd event at the CQ head now blocks further inline progress.
+    ASSERT_EQ(nullptr, fixture.engine._get_sqe(2));
+    EXPECT_EQ(EBUSY, errno);
+    ASSERT_EQ(1U, fixture.cqHead);
+    void* data = nullptr;
+    ASSERT_EQ(1, fixture.engine.wait_for_events(&data, 1, 0));
+    EXPECT_EQ(&fixture, data);
+    EXPECT_TRUE(io.done);
+    EXPECT_EQ(3U, fixture.cqHead);
+}
+
+TEST_F(iouring_completion, timeout_queue_full_neutralizes_io_sqe) {
+    CompletionRing fixture;
+    fixture.ring.sq.sqe_tail = CompletionRing::CAPACITY - 1;
     auto sqe = fixture.engine._get_sqe();
     ASSERT_NE(nullptr, sqe);
     io_uring_prep_openat(sqe, AT_FDCWD, "/dev/null", O_CLOEXEC, 0);
@@ -871,12 +926,42 @@ TEST(iouring_completion, timeout_queue_full_neutralizes_io_sqe) {
     EXPECT_EQ(0, sqe->flags);
     EXPECT_EQ(0U, sqe->rw_flags);
     EXPECT_EQ(0U, sqe->user_data);
-    for (unsigned i = 0; i + 1 < CompletionRing::CAPACITY; ++i) {
-        EXPECT_EQ(IORING_OP_NOP, fixture.sqes[i].opcode);
-        EXPECT_EQ(0, fixture.sqes[i].flags);
-        EXPECT_EQ(0U, fixture.sqes[i].user_data);
-    }
     fixture.complete(CompletionRing::CAPACITY - 1, 0);
+}
+
+TEST_F(iouring_completion, async_io_rejects_undersized_sq) {
+    CompletionRing fixture;
+    fixture.ring.flags = IORING_SETUP_SQPOLL;
+    fixture.ring.sq.ring_entries = 1;
+    fixture.ring.sq.ring_mask = 0;
+    // Even an untimed request checks for two slots before prep.
+    auto result = fixture.engine.async_io([](io_uring_sqe*) {
+        FAIL() << "prep called on a one-entry SQ";
+    }, photon::Timeout(), 0);
+    int error = errno;
+    EXPECT_EQ(-1, result);
+    EXPECT_EQ(EBUSY, error);
+    EXPECT_EQ(0U, fixture.ring.sq.sqe_tail);
+}
+
+TEST_F(iouring_completion, sqpoll_waits_for_two_slots) {
+    photon::iouringEngine engine;
+    auto args = cascading_args(2);
+    args.setup_sqpoll = true;
+    ASSERT_EQ(0, engine.init(args));
+    // Start with one free slot, then a full SQ. Neither can fit a linked pair.
+    for (unsigned pending : {1U, 2U}) {
+        auto sqe = io_uring_get_sqe(engine.m_ring);
+        ASSERT_NE(nullptr, sqe);
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data(sqe, nullptr);
+        ASSERT_EQ(pending, io_uring_sq_ready(engine.m_ring));
+        sqe = engine._get_sqe(2);
+        ASSERT_NE(nullptr, sqe);
+        EXPECT_EQ(1U, io_uring_sq_space_left(engine.m_ring));
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data(sqe, nullptr);
+    }
 }
 
 static void interrupted_completion_order(const unsigned* order, unsigned count,
@@ -896,11 +981,14 @@ static void interrupted_completion_order(const unsigned* order, unsigned count,
     auto join = photon::thread_enable_join(waiter);
     photon::thread_yield();
     EXPECT_EQ(timed ? 2U : 1U, fixture.ring.sq.sqe_tail);
-    if (fullQueue)
+    if (fullQueue) {
+        // Fail the SQPOLL wakeup so the waiter must drain without a cancel.
         fixture.ring.sq.sqe_tail = CompletionRing::CAPACITY;
+        fixture.ring.enter_ring_fd = -1;
+        fixture.sqFlags = IORING_SQ_NEED_WAKEUP;
+    }
 
-    photon::thread_interrupt(waiter, EINTR);
-    photon::thread_yield(); // enter the cancellation drain
+    fixture.interrupt(waiter);
     EXPECT_FALSE(returned);
     if (!fullQueue) {
         EXPECT_EQ(timed ? 3U : 2U, fixture.ring.sq.sqe_tail); // async cancel
@@ -930,9 +1018,7 @@ static void interrupted_completion_order(const unsigned* order, unsigned count,
     EXPECT_EQ(EINTR, error); // preserve the original external interruption
 }
 
-TEST(iouring_completion, interrupted_all_completion_orders) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+TEST_F(iouring_completion, interrupted_all_completion_orders) {
     for (int ioResult : {1, -ECANCELED}) {
         for (int cancelResult : {0, -ENOENT, -ECANCELED}) {
             unsigned order[] = {0, 1, 2};
@@ -946,9 +1032,7 @@ TEST(iouring_completion, interrupted_all_completion_orders) {
     }
 }
 
-TEST(iouring_completion, untimed_completion_orders) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+TEST_F(iouring_completion, untimed_completion_orders) {
     for (int ioResult : {1, -ECANCELED}) {
         for (int cancelResult : {0, -ENOENT, -ECANCELED}) {
             unsigned order[] = {0, 1};
@@ -962,9 +1046,7 @@ TEST(iouring_completion, untimed_completion_orders) {
     }
 }
 
-TEST(iouring_completion, full_submission_queue_completion_orders) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+TEST_F(iouring_completion, full_submission_queue_completion_orders) {
     for (int ioResult : {1, -ECANCELED}) {
         unsigned order[] = {0, 1};
         do {
@@ -975,9 +1057,7 @@ TEST(iouring_completion, full_submission_queue_completion_orders) {
     }
 }
 
-TEST(iouring_completion, normal_all_completion_orders) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+TEST_F(iouring_completion, normal_all_completion_orders) {
     for (int ioResult : {1, -EIO, -ECANCELED}) {
         unsigned order[] = {0, 1};
         do {
@@ -1013,9 +1093,7 @@ TEST(iouring_completion, normal_all_completion_orders) {
     }
 }
 
-TEST(iouring_completion, interrupted_after_partial_normal_completion) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+TEST_F(iouring_completion, interrupted_after_partial_normal_completion) {
     for (int ioResult : {1, -EIO, -ECANCELED}) {
         for (unsigned first : {0U, 1U}) {
             unsigned order[] = {1U - first, 2};
@@ -1041,8 +1119,7 @@ TEST(iouring_completion, interrupted_after_partial_normal_completion) {
                     photon::thread_join(join);
                     continue; // do not deliver CQEs to expired stack contexts
                 }
-                photon::thread_interrupt(waiter, EINTR);
-                photon::thread_yield();
+                fixture.interrupt(waiter);
                 EXPECT_EQ(3U, fixture.ring.sq.sqe_tail);
                 EXPECT_FALSE(returned);
                 for (unsigned index : order) {
@@ -1065,9 +1142,7 @@ TEST(iouring_completion, interrupted_after_partial_normal_completion) {
     }
 }
 
-TEST(iouring_completion, normal_untimed_completion) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+TEST_F(iouring_completion, normal_untimed_completion) {
     for (int ioResult : {1, -EIO}) {
         CompletionRing fixture;
         bool returned = false;
@@ -1093,14 +1168,104 @@ TEST(iouring_completion, normal_untimed_completion) {
     }
 }
 
-TEST(iouring_completion, eager_normal_completion_on_kernel_ring) {
-    ASSERT_EQ(0, photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE));
-    DEFER(photon::fini());
+static void cancel_waiters_on_kernel_ring(int fd, unsigned count, bool eager, bool timed,
+                                          unsigned depth = 8) {
+    SCOPED_TRACE(testing::Message() << "eager_submit=" << eager
+        << " timed=" << timed << " count=" << count << " depth=" << depth);
     photon::iouringEngine engine;
-    photon::iouring_args args;
-    args.is_master = false;
+    auto args = cascading_args(depth);
+    args.eager_submit = eager;
+    ASSERT_EQ(0, engine.init(args));
+    auto* ring = engine.m_ring;
+    std::vector<photon::thread*> waiters;
+    waiters.reserve(count);
+    unsigned finished = 0;
+    DEFER({
+        // On failure stop reaping before releasing any outstanding waiters.
+        if (finished != count) {
+            engine.abandon();
+            for (auto th : waiters) photon::thread_interrupt(th, EINTR);
+        }
+        for (auto th : waiters) photon::thread_join((photon::join_handle*) th);
+    });
+
+    for (unsigned i = 0; i < count; ++i) {
+        auto th = photon::thread_create11([&] {
+            auto timeout = timed ? photon::Timeout(10000000) : photon::Timeout();
+            int ret = engine.async_io(&io_uring_prep_poll_add, timeout, 0, fd, POLLIN);
+            int error = errno;
+            EXPECT_EQ(-1, ret);
+            EXPECT_EQ(EINTR, error);
+            ++finished;
+        });
+        ASSERT_NE(nullptr, th);
+        photon::thread_enable_join(th);
+        waiters.push_back(th);
+        ASSERT_EQ(0, photon::thread_yield_to(th));
+        if (!eager) {
+            ASSERT_EQ(timed ? 2 : 1, io_uring_submit(ring));
+        }
+    }
+
+    // Also exercise a full SQ at the start of a cancellation burst.
+    if (!eager && count > depth) {
+        while (auto* sqe = io_uring_get_sqe(ring)) {
+            io_uring_prep_nop(sqe);
+            io_uring_sqe_set_data(sqe, nullptr);
+        }
+    }
+    for (auto th : waiters) photon::thread_interrupt(th, EINTR);
+    photon::thread_yield();
+    // Every cancel must be submitted before the pump runs, even on an idle ring.
+    ASSERT_EQ(0U, io_uring_sq_ready(ring));
+    photon::Timeout deadline(1000000);
+    while (finished < count && !deadline.expired()) {
+        ASSERT_EQ(0, engine.wait_for_events(nullptr, 0, 1000));
+        photon::thread_yield();
+    }
+    ASSERT_EQ(count, finished) << "CQ overflow=" << io_uring_cq_has_overflow(ring);
+}
+
+TEST_F(iouring_completion, immediate_cancel_on_kernel_ring) {
+    int fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    DEFER(::close(fd));
+    cancel_waiters_on_kernel_ring(fd, 1, false, false, 2);
+    for (bool eager : {true, false}) {
+        cancel_waiters_on_kernel_ring(fd, 32, eager, false);
+        cancel_waiters_on_kernel_ring(fd, 31, eager, true);
+    }
+}
+
+TEST_F(iouring_completion, reap_overflow_on_kernel_ring) {
+    photon::iouringEngine engine;
+    ASSERT_EQ(0, engine.init(cascading_args(8)));
+    auto* ring = engine.m_ring;
+    // Submit one more NOP than fits in the CQ.
+    for (unsigned i = 0; i <= ring->cq.ring_entries; ++i) {
+        auto* sqe = io_uring_get_sqe(ring);
+        ASSERT_NE(nullptr, sqe);
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data(sqe, nullptr);
+        ASSERT_EQ(1, io_uring_submit(ring));
+    }
+    EXPECT_EQ(ring->cq.ring_entries + 1, engine.reap_events());
+    EXPECT_FALSE(io_uring_cq_has_overflow(ring));
+    EXPECT_EQ(0U, io_uring_cq_ready(ring));
+}
+
+TEST_F(iouring_completion, eager_normal_completion_on_kernel_ring) {
+    photon::iouringEngine engine;
+    auto args = cascading_args(8);
     args.eager_submit = true;
     ASSERT_EQ(0, engine.init(args));
+    // Leave one slot free. The next poll and its timeout must be submitted together.
+    while (io_uring_sq_space_left(engine.m_ring) > 1) {
+        auto* sqe = engine._get_sqe();
+        ASSERT_NE(nullptr, sqe);
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data(sqe, nullptr);
+    }
     bool stop = false;
     auto pump = photon::thread_create11([&] {
         void* data[1];
