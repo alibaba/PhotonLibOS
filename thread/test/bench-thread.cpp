@@ -21,6 +21,7 @@ limitations under the License.
 //   paused_under_stealers  -> 2 paused fibers switching on passive-WS vCPU with active stealers
 //   scoped_pause_nested    -> outer + inner SCOPED_PAUSE_WORK_STEALING guard overhead
 //   batch_steal            -> multi-vCPU batch task creation + active stealing throughput
+//   migration              -> non-current READY thread migration to another vCPU
 
 #include <unistd.h>
 
@@ -46,10 +47,13 @@ using namespace photon;
 
 DEFINE_string(pattern, "all",
               "yield_no_ws | yield_passive_ws | single_under_stealers | "
-              "paused_under_stealers | scoped_pause_nested | batch_steal | all");
+              "paused_under_stealers | scoped_pause_nested | batch_steal | "
+              "migration | all");
 DEFINE_uint64(iters, 2000000, "iterations per microbenchmark");
 DEFINE_uint64(batch_tasks, 200000, "total tasks for batch_steal");
 DEFINE_uint64(batch_size, 64, "tasks per batch for batch_steal");
+DEFINE_uint64(migration_threads, 2048,
+              "READY threads migrated per run for migration");
 DEFINE_uint64(stealers, 4, "number of background active+passive stealer vCPUs");
 DEFINE_uint64(runs, 5, "repetitions per case (reports median ns/op)");
 
@@ -325,6 +329,71 @@ static void bench_scoped_pause_nested() {
     host.join();
 }
 
+static void bench_migration() {
+    std::thread host([&] {
+        photon::vcpu_init(photon::VCPU_ENABLE_PASSIVE_WORK_STEALING);
+        DEFER(photon::vcpu_fini());
+
+        struct TargetVCpu {
+            std::thread os_thread;
+            std::atomic<bool> ready{false};
+            std::atomic<bool> drain{false};
+            std::atomic<bool> stop{false};
+            photon::vcpu_base* vcpu = nullptr;
+        } target;
+
+        target.os_thread = std::thread([&] {
+            photon::vcpu_init(0);
+            DEFER(photon::vcpu_fini());
+            target.vcpu = photon::get_vcpu();
+            target.ready.store(true, std::memory_order_release);
+            while (!target.stop.load(std::memory_order_acquire)) {
+                if (target.drain.load(std::memory_order_acquire))
+                    photon::thread_yield();
+                else
+                    ::usleep(100);
+            }
+        });
+        while (!target.ready.load(std::memory_order_acquire))
+            ::usleep(50);
+
+        uint64_t n = std::max<uint64_t>(1, FLAGS_migration_threads);
+        auto measure = [&, n]() -> uint64_t {
+            std::vector<photon::thread*> ths(n);
+            for (uint64_t i = 0; i < n; i++) {
+                ths[i] = photon::thread_create(
+                    +[](void*) -> void* { return nullptr; },
+                    nullptr, 64 * 1024, 0, photon::THREAD_JOINABLE);
+                if (!ths[i]) {
+                    std::fprintf(stderr, "BUG: migration thread_create failed\n");
+                    std::abort();
+                }
+            }
+
+            auto t0 = clk::now();
+            for (auto th : ths) {
+                if (photon::thread_migrate(th, target.vcpu) != 0) {
+                    std::fprintf(stderr, "BUG: migration failed\n");
+                    std::abort();
+                }
+            }
+            uint64_t ns = elapsed_ns(t0);
+
+            target.drain.store(true, std::memory_order_release);
+            for (auto th : ths)
+                photon::thread_join((photon::join_handle*)th);
+            target.drain.store(false, std::memory_order_release);
+            return ns;
+        };
+
+        run_median("migration_non_current", n, measure);
+
+        target.stop.store(true, std::memory_order_release);
+        target.os_thread.join();
+    });
+    host.join();
+}
+
 static void bench_batch_steal() {
     std::thread host([&] {
         photon::GlobalStackPoolOptions opt;
@@ -401,6 +470,9 @@ int main(int argc, char** argv) {
     }
     if (want("batch_steal")) {
         bench_batch_steal();
+    }
+    if (want("migration")) {
+        bench_migration();
     }
     return 0;
 }

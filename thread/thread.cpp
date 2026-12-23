@@ -2409,11 +2409,36 @@ insert_list:
     }
 
     struct migrate_args {thread* th; vcpu_base* v;};
-    static int do_thread_migrate(thread* th, vcpu_base* v, bool from_running = false);
+
+    // caller must hold th->lock
+    static int migrate_thread_locked(thread* th, vcpu_t* target, bool from_running) {
+        RunQ rq;
+        auto current = rq.current->get_vcpu();
+        if (unlikely(th->vcpu.load(std::memory_order_relaxed) != current))
+            LOG_ERROR_RETURN(EINVAL, -1, "Try to migrate thread `, which is not on current vcpu.", th);
+        // For self-migration, th is still RUNNING until READY is published
+        // under the runq lock after switching away from its stack.
+        if (!from_running &&
+            unlikely(th->state.load(std::memory_order_relaxed) != READY))
+            LOG_ERROR_RETURN(EINVAL, -1, "Try to migrate thread `, which is not ready.", th);
+        {
+            AtomicRunQ arq;
+            assert(target != arq.vcpu);
+            if (from_running)
+                th->state.store(states::READY, std::memory_order_release);
+            arq.remove_from_list(th);
+            arq.vcpu->nthreads--;
+            th->state.store(states::STANDBY, std::memory_order_relaxed);
+            th->vcpu.store(target, std::memory_order_release);
+            target->nthreads++;
+        }
+        target->move_to_standbyq_atomic(th);
+        return 0;
+    }
     static void do_defer_migrate(void* m_) {
         auto m = (migrate_args*)m_;
         SCOPED_LOCK(m->th->lock);
-        do_thread_migrate(m->th, m->v, true);
+        migrate_thread_locked(m->th, (vcpu_t*)m->v, true);
     }
     static int defer_migrate_current(vcpu_base* v) {
         auto sw = AtomicRunQ().goto_next();
@@ -2434,32 +2459,7 @@ insert_list:
         if (th == rq.current)
             return defer_migrate_current(v);
         SCOPED_LOCK(th->lock);
-        if (th->vcpu.load(std::memory_order_relaxed) != rq.current->vcpu)
-            LOG_ERROR_RETURN(EINVAL, -1, "Try to migrate thread `, which is not on current vcpu.", th);
-        if (th->state.load(std::memory_order_relaxed) != READY)
-            LOG_ERROR_RETURN(EINVAL, -1, "Try to migrate thread `, which is not ready.", th);
-        return do_thread_migrate(th, v);
-    }
-    static int do_thread_migrate(thread* th, vcpu_base* vb, bool from_running) {
-        // caller must hold th->lock
-        auto vcpu = (vcpu_t*)vb;
-        {
-            AtomicRunQ arq;
-            assert(vb != arq.vcpu);
-            if (from_running) {
-                th->state.store(states::READY, std::memory_order_release);
-            }
-            if (th->state.load(std::memory_order_relaxed) != READY ||
-                th->vcpu.load(std::memory_order_relaxed) != arq.vcpu)
-                LOG_ERROR_RETURN(EINVAL, -1, "thread ` state changed during migrate", th);
-            arq.remove_from_list(th);
-            arq.vcpu->nthreads--;
-            th->state.store(states::STANDBY, std::memory_order_relaxed);
-            th->vcpu.store(vcpu, std::memory_order_release);
-            vcpu->nthreads++;
-        }
-        vcpu->move_to_standbyq_atomic(th);
-        return 0;
+        return migrate_thread_locked(th, (vcpu_t*)v, false);
     }
 
     static std::atomic<uint32_t> _n_vcpu{0};
