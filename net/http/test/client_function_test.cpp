@@ -1895,7 +1895,7 @@ public:
     std::vector<std::string> auth;
     int calls = 0;
     StringSocketStream* last = nullptr;
-    ISocketStream* dial(const DialTarget& target, uint64_t) override {
+    ISocketStream* dial(const DialTarget& target, photon::Timeout) override {
         auth.emplace_back(target.proxy_auth);
         last = new_string_socket_stream();
         last->set_input(calls < (int)responses.size() ? responses[calls] :
@@ -1987,7 +1987,7 @@ public:
     BodyCleanupState* state;
 
     explicit BodyCleanupDialer(BodyCleanupState* state) : state(state) {}
-    ISocketStream* dial(const DialTarget&, uint64_t) override {
+    ISocketStream* dial(const DialTarget&, photon::Timeout) override {
         return new BodyCleanupStream(state);
     }
 };
@@ -2319,11 +2319,11 @@ TEST(http_client, dialer_injection) {
         int dials = 0;
         bool saw_proxy = false, saw_secure = false;
         ~CountingDialer() override { delete cli; }
-        ISocketStream* dial(const DialTarget& t, uint64_t timeout) override {
+        ISocketStream* dial(const DialTarget& t, photon::Timeout timeout) override {
             dials++;
             saw_proxy = t.via_proxy();
             saw_secure = t.secure;
-            cli->timeout(timeout);
+            cli->timeout(timeout.timeout());
             IPAddr addr("127.0.0.1");   // no DNS in this test dialer
             return cli->connect(EndPoint(addr, t.port));
         }
@@ -2595,7 +2595,7 @@ TEST(http_client, cross_vcpu_client_destruction) {
             inner.reset();
             ++*retired;
         }
-        ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
+        ISocketStream* dial(const DialTarget& target, photon::Timeout timeout) override {
             return inner->dial(target, timeout);
         }
     };

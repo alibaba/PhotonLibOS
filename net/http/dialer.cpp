@@ -191,12 +191,11 @@ public:
           m_tcp(new_tcp_socket_client(m_bind_ips.data(), m_bind_ips.size())),
           m_uds(new_uds_client()) {}
 
-    ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
-        Timeout tmo(timeout);
+    ISocketStream* dial(const DialTarget& target, Timeout timeout) override {
         if (!target.uds_path.empty()) {
             if (!m_uds)
                 LOG_ERROR_RETURN(ENOMEM, nullptr, "failed to create the UDS client");
-            m_uds->timeout(timeout);
+            m_uds->timeout(timeout.timeout());
             auto stream = m_uds->connect(target.uds_path.data(),
                                          target.uds_path.size());
             if (!stream)
@@ -212,12 +211,12 @@ public:
         auto resolver = get_resolver(target);
         if (!resolver)
             LOG_ERRNO_RETURN(0, nullptr, "failed to create the DNS resolver");
-        auto address = resolver->resolve(host, tmo);
+        auto address = resolver->resolve(host, timeout);
         if (address.undefined())
             LOG_ERRNO_RETURN(0, nullptr, "DNS resolve failed, name = `", host);
 
         EndPoint endpoint(address, port);
-        m_tcp->timeout(tmo.timeout());
+        m_tcp->timeout(timeout.timeout());
         auto stream = m_tcp->connect(endpoint);
         if (stream) {
             LOG_DEBUG("Connected ` ", endpoint, VALUE(host));
@@ -257,7 +256,7 @@ public:
         if (m_context_ownership) delete m_context;
     }
 
-    ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
+    ISocketStream* dial(const DialTarget& target, Timeout timeout) override {
         auto stream = m_underlay->dial(target, timeout);
         if (!stream || !applies(target)) return stream;
         std::unique_ptr<ISocketStream> owner(stream);
@@ -301,11 +300,11 @@ class ConnectTunnelDialer : public ForwardDialer {
 public:
     using ForwardDialer::ForwardDialer;
 
-    ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
+    ISocketStream* dial(const DialTarget& target, Timeout timeout) override {
         auto stream = m_underlay->dial(target, timeout);
         if (!stream || !target.need_tunnel()) return stream;
         std::unique_ptr<ISocketStream> owner(stream);
-        stream->timeout(timeout);
+        stream->timeout(timeout.timeout());
         if (handshake(stream, target) < 0) return nullptr;
         return owner.release();
     }
@@ -453,7 +452,7 @@ public:
     PoolDialer(std::unique_ptr<IDialer> underlay, uint64_t expiration)
         : m_state(std::make_shared<PoolDialerState>(std::move(underlay), expiration)) {}
 
-    ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
+    ISocketStream* dial(const DialTarget& target, Timeout timeout) override {
         auto key = make_key(target);
         // The socket pool asserts key.size() < UINT16_MAX. Enforce that
         // bound in release builds too, before _key_len could truncate.
@@ -464,7 +463,7 @@ public:
             return m_state->underlay->dial(target, timeout);
         }));
         if (!stream) return nullptr;
-        stream->timeout(timeout);
+        stream->timeout(timeout.timeout());
         auto result = new LeasedPoolStream(stream.get(), m_state);
         stream.release();
         return result;
@@ -510,7 +509,7 @@ class VCPULocalDialer : public IDialer {
 public:
     explicit VCPULocalDialer(Delegate<IDialer*> factory) : m_local(factory) {}
 
-    ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
+    ISocketStream* dial(const DialTarget& target, Timeout timeout) override {
         auto dialer = m_local.get();
         if (!dialer)
             LOG_ERROR_RETURN(ENOMEM, nullptr,
