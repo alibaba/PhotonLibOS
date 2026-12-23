@@ -186,14 +186,14 @@ namespace photon
 
     struct thread_list;
     struct thread : public intrusive_list_node<thread> {
-        volatile vcpu_t* vcpu;
+        std::atomic<vcpu_base*> vcpu;
         Stack stack;
 // offset 32B
         int idx = -1;                       /* index in the sleep queue array */
         int error_number = 0;
         thread_list* waitq = nullptr;       /* the q if WAITING in a queue */
         uint32_t flags = 0;
-        uint16_t state = states::READY;
+        std::atomic<uint16_t> state{states::READY};
         spinlock lock, _;                   // Current usage of thread.lock:
                                             //  interrupt()
                                             //  die()
@@ -304,13 +304,13 @@ namespace photon
         void dequeue_ready_atomic(states newstat = states::READY,
                                   bool waitq_locked = false);
         vcpu_t* get_vcpu() {
-            return (vcpu_t*)vcpu;
+            return (vcpu_t*)vcpu.load(std::memory_order_relaxed);
         }
         bool operator < (const thread &rhs) {
             return this->ts_wakeup < rhs.ts_wakeup;
         }
         void dispose() {
-            assert(state == states::DONE);
+            assert(state.load(std::memory_order_relaxed) == states::DONE);
             // `buf` and `stack_size` will always store on register
             // when calling deallocating.
             ASAN_UNPOISON_STACK(buf, stack_size);
@@ -519,15 +519,15 @@ namespace photon
             auto tail = lst->back();
             standbyq.push_back(std::move(*lst));
             for (auto th = head; th != tail; th = th->next()) {
-                assert(this == th->vcpu);
+                assert(this == th->vcpu.load(std::memory_order_relaxed));
                 th->lock.unlock();
             }
-            assert(this == tail->vcpu);
+            assert(this == tail->vcpu.load(std::memory_order_relaxed));
             tail->lock.unlock();
         }
         void _move_to_standbyq_atomic(thread* th)
         {
-            assert(this == th->vcpu);
+            assert(this == th->vcpu.load(std::memory_order_relaxed));
             SCOPED_LOCK(standbyq.lock);
             standbyq.push_back(th);
         }
@@ -616,8 +616,8 @@ namespace photon
             auto to = from->remove_from_list();
             set_current(to);
             prefetch_context(from, to);
-            from->state = new_state;
-            to->state = states::RUNNING;
+            from->state.store(new_state, std::memory_order_release);
+            to->state.store(states::RUNNING, std::memory_order_release);
             return {from, to};
         }
         Switch _do_goto(thread* to) const {
@@ -627,7 +627,7 @@ namespace photon
             // saved and execution has switched onto `to`'s stack (via either
             // `_photon_switch_context_ready` or a `switch_context_defer`
             // callback), so no stealer can resume `from` mid-switch.
-            to->state = states::RUNNING;
+            to->state.store(states::RUNNING, std::memory_order_release);
             set_current(to);
             return {from, to};
         }
@@ -636,7 +636,7 @@ namespace photon
             return _do_goto(current->next());
         }
         Switch try_goto(thread* th) const {
-            assert(th->vcpu == vcpu);
+            assert(th->vcpu.load(std::memory_order_relaxed) == vcpu);
             th->remove_from_list();
             current->insert_before(th);
             return _do_goto(th);
@@ -658,8 +658,8 @@ namespace photon
             list.node = nullptr;
         }
         void remove_from_list(thread* th) const {
-            assert(th->state == states::READY);
-            assert(th->vcpu == vcpu);
+            assert(th->state.load(std::memory_order_relaxed) == states::READY);
+            assert(th->vcpu.load(std::memory_order_relaxed) == vcpu);
             assert(th != current);
             th->remove_from_list();
         }
@@ -692,7 +692,7 @@ namespace photon
         } else {
             assert(this->single());
         }
-        state = newstat;
+        state.store(newstat, std::memory_order_relaxed);
     }
 
     __thread thread* CURRENT;
@@ -700,8 +700,9 @@ namespace photon
     static void spinlock_unlock(void* m_);
 
     inline void prepare_switch(thread* from, thread* to) {
-        assert(from->vcpu == to->vcpu);
-        assert(to->state == states::RUNNING);
+        assert(from->vcpu.load(std::memory_order_relaxed) ==
+               to->vcpu.load(std::memory_order_relaxed));
+        assert(to->state.load(std::memory_order_relaxed) == states::RUNNING);
         auto& cnt = to->get_vcpu()->switch_count;
         (*(uint64_t*)&cnt)++;   // increment of volatile variable is deprecated
     }
@@ -710,7 +711,8 @@ namespace photon
     static_assert(offsetof(thread, arg)   == 0x40, "...");
     static_assert(offsetof(thread, start) == 0x48, "...");
     static_assert(states::READY == 0, "...");
-    static_assert(sizeof(std::declval<thread>().state) == sizeof(uint16_t), "...");
+    static_assert(sizeof(std::atomic<vcpu_base*>) == sizeof(void*), "...");
+    static_assert(sizeof(std::atomic<uint16_t>) == sizeof(uint16_t), "...");
     static_assert(offsetof(thread, state) - offsetof(thread, stack) == 0x1c, "...");
 
 #if defined(__has_feature)
@@ -723,8 +725,7 @@ namespace photon
 
     static void mark_thread_ready(void* th_) {
         auto th = (thread*)th_;
-        __atomic_store_n(&th->state, static_cast<uint16_t>(states::READY),
-                         __ATOMIC_RELEASE);
+        th->state.store(states::READY, std::memory_order_release);
     }
 
     // switch_context() and switch_context_defer() hide a function call inside
@@ -1124,7 +1125,7 @@ R"(
         // thread in run-queue. To keep going, wake up waiter before remove
         // current from run-queue.
         lock.lock();
-        state = states::DONE;
+        state.store(states::DONE, std::memory_order_release);
         cond.notify_one();
         get_vcpu()->nthreads--;
         auto sw = AtomicRunQ().remove_current(states::DONE);
@@ -1199,7 +1200,7 @@ R"(
         auto sp = align_down(p - reserved_space, 64);
         th->stack.init((void*)sp, &_photon_thread_stub, th);
         AtomicRunQ arq(rq);
-        th->vcpu = arq.vcpu;
+        th->vcpu.store(arq.vcpu, std::memory_order_relaxed);
         arq.vcpu->nthreads++;
         arq.insert_tail(th);
         return th;
@@ -1392,8 +1393,8 @@ R"(
         // threads interrupted by other vcpus were not popped from sleepq
         if ((list.node = standbyq.eject_whole_atomic())) {
             for (auto th: list) {
-                assert(th->state == states::STANDBY);
-                th->state = states::READY;
+                assert(th->state.load(std::memory_order_relaxed) == states::STANDBY);
+                th->state.store(states::READY, std::memory_order_release);
                 sleepq.pop(th);
                 count++;
             }
@@ -1408,13 +1409,13 @@ R"(
             if (th->ts_wakeup > now) break;
             SCOPED_LOCK(th->lock);
             sleepq.pop_front();
-            if (likely(th->state == states::SLEEPING)) {
+            if (likely(th->state.load(std::memory_order_relaxed) == states::SLEEPING)) {
                 th->dequeue_ready_atomic();
                 list.push_back(th);
                 count++;
             } else assert(({ // th got interrupted just after standbyq.eject_whole_atomic()
                 SCOPED_LOCK(standbyq.lock);      // we should leave it in standbyq
-                th->state == states::STANDBY &&  // and process it in batch next time
+                th->state.load(std::memory_order_relaxed) == states::STANDBY &&  // and process it in batch next time
                 standbyq.contains(th);
             }));
         } while(!sleepq.empty());
@@ -1431,7 +1432,7 @@ insert_list:
 
     states thread_stat(thread* th)
     {
-        return (states) th->state;
+        return (states) th->state.load(std::memory_order_acquire);
     }
 
     int thread_yield()
@@ -1444,7 +1445,9 @@ insert_list:
             AtomicRunQ arq(rq);
             // Under passive work-stealing, another vCPU may have stolen the
             // last READY thread(s) from this vCPU's runq between idler's check
-            // and entering `thread_yield()`.
+            // and entering `thread_yield()`. There is nothing to switch to in
+            // that case; self-switching would publish the running thread as
+            // READY and corrupt the runq.
             if (unlikely(arq.single())) {
                 return 0;
             }
@@ -1477,45 +1480,48 @@ insert_list:
             return 0;
         }
         auto vcpu = rq.current->get_vcpu();
-        if (unlikely((vcpu_t*)__atomic_load_n(&th->vcpu, __ATOMIC_ACQUIRE) != vcpu))
-            LOG_ERROR_RETURN(EINVAL, -1, "target thread ` must be run by the same vcpu as CURRENT!", th);
-        auto st = __atomic_load_n(&th->state, __ATOMIC_ACQUIRE);
-        if (unlikely(st != states::READY && st != states::STANDBY))
-            LOG_ERROR_RETURN(EINVAL, -1, "target thread ` must be READY!", th);
-
         Switch sw;
         if (unlikely(vcpu->flags & VCPU_ENABLE_PASSIVE_WORK_STEALING)) {
+            if (unlikely(th->vcpu.load(std::memory_order_acquire) != vcpu))
+                LOG_ERROR_RETURN(EINVAL, -1, "target thread ` must be run by the same vcpu as CURRENT!", th);
+            auto st = th->state.load(std::memory_order_acquire);
+            if (unlikely(st != states::READY && st != states::STANDBY))
+                LOG_ERROR_RETURN(EINVAL, -1, "target thread ` must be READY!", th);
             for (;;) {
                 if (unlikely(st == states::STANDBY)) {
-                    while ((vcpu_t*)__atomic_load_n(&th->vcpu, __ATOMIC_ACQUIRE) == vcpu &&
-                           __atomic_load_n(&th->state, __ATOMIC_ACQUIRE) == states::STANDBY) {
+                    while (th->vcpu.load(std::memory_order_acquire) == vcpu &&
+                           th->state.load(std::memory_order_acquire) == states::STANDBY) {
                         if (resume_threads(vcpu, rq) == 0)
                             spin_wait();
                     }
                 }
                 SCOPED_LOCK(th->lock);
-                if (unlikely(th->vcpu != vcpu)) {
+                if (unlikely(th->vcpu.load(std::memory_order_relaxed) != vcpu)) {
                     if_update_now();
                     return 0;
                 }
-                st = __atomic_load_n(&th->state, __ATOMIC_ACQUIRE);
+                st = th->state.load(std::memory_order_relaxed);
+                // The thread may have been migrated back to this vCPU's
+                // standbyq while we were waiting for its lock.
                 if (unlikely(st == states::STANDBY))
                     continue;
-                if (unlikely(st != states::READY)) {
-                    if_update_now();
-                    return 0;
-                }
+                assert(st == states::READY);
                 AtomicRunQ arq(rq);
                 sw = (arq.current->next() == th) ? arq.goto_next() : arq.try_goto(th);
                 break;
             }
         } else {
+            if (unlikely(th->vcpu.load(std::memory_order_relaxed) != vcpu))
+                LOG_ERROR_RETURN(EINVAL, -1, "target thread ` must be run by the same vcpu as CURRENT!", th);
+            auto st = th->state.load(std::memory_order_relaxed);
+            if (unlikely(st != states::READY && st != states::STANDBY))
+                LOG_ERROR_RETURN(EINVAL, -1, "target thread ` must be READY!", th);
             if (unlikely(st == states::STANDBY)) {
-                while (__atomic_load_n(&th->state, __ATOMIC_ACQUIRE) == states::STANDBY) {
+                while (th->state.load(std::memory_order_relaxed) == states::STANDBY) {
                     if (resume_threads(vcpu, rq) == 0)
                         spin_wait();
                 }
-                assert(th->state == states::READY);
+                assert(th->state.load(std::memory_order_relaxed) == states::READY);
             }
             AtomicRunQ arq(rq);
             sw = (arq.current->next() == th) ? arq.goto_next() : arq.try_goto(th);
@@ -1631,7 +1637,7 @@ insert_list:
                                            bool waitq_locked = false)
     {
         vcpu_t* vcpu = th->get_vcpu();
-        assert(th && th->state == states::SLEEPING);
+        assert(th && th->state.load(std::memory_order_relaxed) == states::SLEEPING);
         assert("th->lock is locked");
         assert(th != CURRENT);
         th->error_number = error_number;
@@ -1649,7 +1655,7 @@ insert_list:
     {
         if (unlikely(!th))
             LOG_ERROR_RETURN(EINVAL, , "invalid parameter");
-        auto state = th->state;
+        auto state = th->state.load(std::memory_order_acquire);
         if (unlikely(state != states::SLEEPING)) {
         out: // may have thread_yield()-ed
             if (state == states::READY && th->error_number == 0)
@@ -1657,7 +1663,7 @@ insert_list:
             return;
         }
         SCOPED_LOCK(th->lock);
-        state = th->state;
+        state = th->state.load(std::memory_order_relaxed);
         if (unlikely(state != states::SLEEPING)) goto out;
 
         prelocked_thread_interrupt(th, error_number);
@@ -1666,7 +1672,8 @@ insert_list:
     static void do_stack_pages_gc(void* arg) {
 #if !defined(_WIN64) && !defined(__aarch64__)
         auto th = (thread*)arg;
-        assert(th->vcpu == CURRENT->vcpu);
+        assert(th->vcpu.load(std::memory_order_relaxed) ==
+               CURRENT->vcpu.load(std::memory_order_relaxed));
         auto buf = th->buf;
         if (buf == nullptr) {
             // th is the main thread of the vcpu
@@ -1694,6 +1701,7 @@ insert_list:
             Switch sw;
             {
                 AtomicRunQ arq(rq);
+                // Nothing else is READY if the other threads were stolen.
                 if (unlikely(arq.single()))
                     return 0;
                 sw = arq.goto_next();
@@ -1702,9 +1710,9 @@ insert_list:
             return 0;
         }
         SCOPED_LOCK(th->lock);
-        if (unlikely(th->vcpu != vcpu))
+        if (unlikely(th->vcpu.load(std::memory_order_relaxed) != vcpu))
             LOG_ERROR_RETURN(EINVAL, -1, "target thread ` must be run on CURRENT vCPU", th);
-        auto st = __atomic_load_n(&th->state, __ATOMIC_ACQUIRE);
+        auto st = th->state.load(std::memory_order_relaxed);
         if (unlikely(st != states::READY && st != states::SLEEPING && st != states::STANDBY))
             LOG_ERROR_RETURN(EINVAL, -1, "target thread ` cannot be GCed in ", th, VALUE(st));
         do_stack_pages_gc(th);
@@ -1741,7 +1749,7 @@ insert_list:
             LOG_ERROR_RETURN(ENOSYS, nullptr, "join is not enabled for thread ", th);
 
         th->lock.lock();
-        while (th->state != states::DONE) {
+        while (th->state.load(std::memory_order_relaxed) != states::DONE) {
             th->cond.wait(th->lock);
         }
         auto retval = th->retval;
@@ -1763,7 +1771,7 @@ insert_list:
             LOG_ERROR_RETURN(EINVAL, -1, "invalid thread");
 
         th->set_shutting_down(flag);
-        if (th->state == states::SLEEPING)
+        if (th->state.load(std::memory_order_acquire) == states::SLEEPING)
             thread_interrupt(th, EPERM);
         return 0;
     }
@@ -2198,15 +2206,16 @@ insert_list:
         CURRENT->get_vcpu()->reset_master_event_engine_default();
     }
     inline __attribute__((always_inline))
-    thread* ws_scan_q(vcpu_t* v, vcpu_t* u, thread* first, bool possibly_running) {
+    thread* ws_scan_q(vcpu_t* v, thread* first, bool possibly_running) {
         if (possibly_running)
             assert(!first->stealable());
+        auto u = first->get_vcpu();
         thread_list stolen;
         uint32_t count = 0;
         auto th = first->next();
         while(th != first) {
             if ((possibly_running &&
-                 __atomic_load_n(&th->state, __ATOMIC_RELAXED) != states::READY) ||
+                 th->state.load(std::memory_order_relaxed) != states::READY) ||
                 !th->stealable()) {
                 th = th->next();
                 continue;
@@ -2222,7 +2231,7 @@ insert_list:
                 continue;
             }
             DEFER(lk->unlock());
-            auto st = __atomic_load_n(&th->state, __ATOMIC_ACQUIRE);
+            auto st = th->state.load(std::memory_order_acquire);
             if ((possibly_running && st != states::READY) ||
                                     !th->stealable()) {
                 // sleeping threads interrupted by another vCPU are inserted to
@@ -2232,10 +2241,9 @@ insert_list:
                 // they are not in a sleeping q, so they are able to be stolen.
             } else {
                 auto next = th->remove_from_list();
-                __atomic_store_n(&th->vcpu, v, __ATOMIC_RELEASE);
+                th->vcpu.store(v, std::memory_order_release);
                 if (!possibly_running) {
-                    __atomic_store_n(&th->state, static_cast<uint16_t>(states::READY),
-                                     __ATOMIC_RELEASE);
+                    th->state.store(states::READY, std::memory_order_release);
                 }
                 stolen.push_back(th);
                 count++;
@@ -2255,7 +2263,7 @@ insert_list:
         SCOPED_LOCK(q.lock);
         if (q.empty()) return nullptr;
         if (!q.front()->stealable())
-            return ws_scan_q(v, u, q.front(), false);
+            return ws_scan_q(v, q.front(), false);
 
         thread_list stolen;
         uint32_t count = 0;
@@ -2268,9 +2276,8 @@ insert_list:
             if (!th->stealable())
                 break;
             q.pop_front();
-            __atomic_store_n(&th->vcpu, v, __ATOMIC_RELEASE);
-            __atomic_store_n(&th->state, static_cast<uint16_t>(states::READY),
-                             __ATOMIC_RELEASE);
+            th->vcpu.store(v, std::memory_order_release);
+            th->state.store(states::READY, std::memory_order_release);
             stolen.push_back(th);
             count++;
         } while (!q.empty() && q.front()->stealable());
@@ -2288,13 +2295,12 @@ insert_list:
         // RUNNING}` (2 nodes with `idle_worker` in READY state).
         auto idle = u->idle_worker;
         auto next = __atomic_load_n(&idle->__next_ptr, __ATOMIC_RELAXED);
+        auto prev = __atomic_load_n(&idle->__prev_ptr, __ATOMIC_RELAXED);
+        if (next != prev)
+            return true;
         if (next == static_cast<__intrusive_list_node*>(idle))
             return false;
-        auto prev = __atomic_load_n(&idle->__prev_ptr, __ATOMIC_RELAXED);
-        if (next == prev &&
-            __atomic_load_n(&idle->state, __ATOMIC_RELAXED) == states::READY)
-            return false;
-        return true;
+        return idle->state.load(std::memory_order_relaxed) != states::READY;
     }
     inline __attribute__((always_inline))
     thread* ws_scan_runq(vcpu_t* v, vcpu_t* u) {
@@ -2302,7 +2308,7 @@ insert_list:
         if (!ws_runq_may_have_stealable(u)) return nullptr;
         if (u->runq_lock.try_lock() < 0) return nullptr;
         DEFER(u->runq_lock.unlock());
-        return ws_scan_q(v, u, u->idle_worker, true);
+        return ws_scan_q(v, u->idle_worker, true);
     }
     static bool try_work_stealing(vcpu_t* vcpu) {
         assert(CURRENT->get_vcpu() == vcpu);
@@ -2406,6 +2412,7 @@ insert_list:
     static int do_thread_migrate(thread* th, vcpu_base* v, bool from_running = false);
     static void do_defer_migrate(void* m_) {
         auto m = (migrate_args*)m_;
+        SCOPED_LOCK(m->th->lock);
         do_thread_migrate(m->th, m->v, true);
     }
     static int defer_migrate_current(vcpu_base* v) {
@@ -2416,37 +2423,39 @@ insert_list:
         return 0;
     }
     int thread_migrate(thread* th, vcpu_base* v) {
-        if (!th || !v)
-            LOG_ERROR_RETURN(EINVAL, -1, "target thread / vcpu must be specified");
+        if (!th || !v) {
+            LOG_ERROR_RETURN(EINVAL, -1, "target thread / vcpu must be specified")
+        }
         RunQ rq;
         if (unlikely(!rq.current))
             LOG_ERROR_RETURN(ENOSYS, -1, "Photon not initialized in this thread");
-        if (v == rq.current->vcpu)
+        if (v == rq.current->vcpu.load(std::memory_order_relaxed))
             return 0;
         if (th == rq.current)
             return defer_migrate_current(v);
-        if ((vcpu_t*)__atomic_load_n(&th->vcpu, __ATOMIC_ACQUIRE) != rq.current->vcpu)
+        SCOPED_LOCK(th->lock);
+        if (th->vcpu.load(std::memory_order_relaxed) != rq.current->vcpu)
             LOG_ERROR_RETURN(EINVAL, -1, "Try to migrate thread `, which is not on current vcpu.", th);
-        if (__atomic_load_n(&th->state, __ATOMIC_ACQUIRE) != READY)
+        if (th->state.load(std::memory_order_relaxed) != READY)
             LOG_ERROR_RETURN(EINVAL, -1, "Try to migrate thread `, which is not ready.", th);
         return do_thread_migrate(th, v);
     }
     static int do_thread_migrate(thread* th, vcpu_base* vb, bool from_running) {
-        SCOPED_LOCK(th->lock);
+        // caller must hold th->lock
         auto vcpu = (vcpu_t*)vb;
         {
             AtomicRunQ arq;
             assert(vb != arq.vcpu);
             if (from_running) {
-                th->state = states::READY;
+                th->state.store(states::READY, std::memory_order_release);
             }
-            if (th->state != READY || th->vcpu != arq.vcpu)
+            if (th->state.load(std::memory_order_relaxed) != READY ||
+                th->vcpu.load(std::memory_order_relaxed) != arq.vcpu)
                 LOG_ERROR_RETURN(EINVAL, -1, "thread ` state changed during migrate", th);
             arq.remove_from_list(th);
             arq.vcpu->nthreads--;
-            __atomic_store_n(&th->state, static_cast<uint16_t>(states::STANDBY),
-                             __ATOMIC_RELAXED);
-            __atomic_store_n(&th->vcpu, vcpu, __ATOMIC_RELEASE);
+            th->state.store(states::STANDBY, std::memory_order_relaxed);
+            th->vcpu.store(vcpu, std::memory_order_release);
             vcpu->nthreads++;
         }
         vcpu->move_to_standbyq_atomic(th);
@@ -2502,8 +2511,8 @@ insert_list:
             LOG_ERROR_RETURN(err, -1, "Failed to allocate vcpu ", ERRNO(err));
 
         auto th = *rq.pc = new thread;
-        th->vcpu = (vcpu_t*)ptr;
-        th->state = states::RUNNING;
+        th->vcpu.store((vcpu_t*)ptr, std::memory_order_relaxed);
+        th->state.store(states::RUNNING, std::memory_order_relaxed);
         th->init_main_thread_stack();
         auto vcpu = new (ptr) vcpu_t(uint8_t(flags & FLAGS));
         vcpu->idle_worker = thread_create(&idler, nullptr);
@@ -2530,7 +2539,7 @@ insert_list:
         vcpu->go_offline();
         vcpu->state = states::DONE;  // instruct idle_worker to exit
         thread_join(vcpu->idle_worker);
-        rq.current->state = states::DONE;
+        rq.current->state.store(states::DONE, std::memory_order_release);
         vcpu_destroy(rq.current, rq.pc, vcpu);
         return --_n_vcpu;
     }

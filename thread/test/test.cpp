@@ -1432,9 +1432,9 @@ void wait_to_be_interrupt() {
 TEST(photon, yield_to_standby) {
     auto th = photon::thread_enable_join(photon::thread_create11(wait_to_be_interrupt));
     photon::thread_yield_to((photon::thread*)th);
-    while(((photon::thread*)th)->state != states::STANDBY)
+    while(((photon::thread*)th)->state.load(std::memory_order_relaxed) != states::STANDBY)
         ::sched_yield();
-    EXPECT_EQ(states::STANDBY, ((photon::thread*)th)->state);
+    EXPECT_EQ(states::STANDBY, ((photon::thread*)th)->state.load(std::memory_order_relaxed));
     photon::thread_yield_to((photon::thread*)th);
     photon::thread_join(th);
 }
@@ -1491,7 +1491,7 @@ TEST(smp, join_on_smp) {
                 sem.signal(1);
             }
             cv.wait_no_lock();
-            LOG_INFO("STD thread done, ", VALUE(::CURRENT->vcpu->nthreads.load()));
+            LOG_INFO("STD thread done, ", VALUE(::CURRENT->get_vcpu()->nthreads.load()));
         });
     }
     sem.wait(3);
@@ -2459,7 +2459,7 @@ TEST(WorkStealing, standbyq_stolen_threads_marked_ready) {
 // (_tlv_bootstrap), compilers mark TLS address lookup pure/const and hoist
 // `&photon::CURRENT` out of loops across fiber steals/migrations.
 static inline photon::vcpu_base* load_thread_vcpu(photon::thread* th) {
-    return (photon::vcpu_base*)__atomic_load_n(&th->vcpu, __ATOMIC_RELAXED);
+    return th->vcpu.load(std::memory_order_relaxed);
 }
 
 __attribute__((noinline))
