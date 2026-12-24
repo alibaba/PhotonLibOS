@@ -639,7 +639,6 @@ public:
     io_uring_sqe* _get_sqe(unsigned required = 1) {
         if (likely(io_uring_sq_space_left(m_ring) >= required))
             return io_uring_get_sqe(m_ring);
-        assert(required <= m_ring->sq.ring_entries);
         if (unlikely(required > m_ring->sq.ring_entries))
             LOG_ERROR_RETURN(EBUSY, nullptr, "iouring: submission queue too small");
         // Rounds to endure a CQ overflow by yielding before backing off.
