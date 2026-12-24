@@ -32,7 +32,14 @@ namespace blk {
 // Op support bits for BlkDevInfo::features
 static constexpr uint64_t FEATURE_FLUSH         = 1ull << 0;
 static constexpr uint64_t FEATURE_DISCARD       = 1ull << 1;
-static constexpr uint64_t FEATURE_WRITE_ZEROES  = 1ull << 2;
+// A discarded range reads back as zeros. Only meaningful together with
+// FEATURE_DISCARD, which validate_info() enforces. This is what lets a
+// transport tell an initiator it may turn a zeroing into a deallocation:
+// tcmu's LBPRZ and virtio-blk's write_zeroes_may_unmap are published only
+// while it is in force, and a write zeroes carrying the UNMAP flag is
+// answered by trim() only then, by clearing the range otherwise.
+static constexpr uint64_t FEATURE_DISCARD_AS_ZEROES = 1ull << 2;
+static constexpr uint64_t FEATURE_WRITE_ZEROES  = 1ull << 3;
 
 // The four lifecycle axes below exist because the transports do not agree, and a
 // caller used to have to know which factory built its device to predict what
@@ -144,13 +151,14 @@ struct BlkDevInfo {
     uint64_t features = 0;          // FEATURE_*, REQUESTED -- see offered/negotiated below
 
     // `features` is what was asked for; these are what exists. `offered` is what this
-    // implementation can serve at all, and the two differ: vhost-user and vduse accept
-    // FEATURE_DISCARD and FEATURE_WRITE_ZEROES in a config and offer neither, because
-    // their virtio command set serves IN/OUT/FLUSH/GET_ID only. `offered` never depends
-    // on what was asked for, but it can depend on the platform: nbd offers
-    // FEATURE_WRITE_ZEROES everywhere and FEATURE_DISCARD only where IFile::trim's
+    // implementation can serve at all, and the two differ: a virtio frontend accepts
+    // a subset of the offer, so `offered` on vduse and vhost-user is what their command
+    // set serves. `offered` never depends on what was asked for, but it can depend on
+    // the platform: nbd, vduse and vhost-user offer FEATURE_WRITE_ZEROES everywhere
+    // and FEATURE_DISCARD, with FEATURE_DISCARD_AS_ZEROES, only where IFile::trim's
     // fallocate punch-hole exists, because zeroing has a portable spelling and
-    // discarding does not. So `features & ~offered` shows the requests a transport
+    // discarding does not; a punched hole reads back as zeros by definition, so the
+    // second bit is offered wherever the first is. So `features & ~offered` shows the requests a transport
     // accepted and cannot honour only where it accepts them -- nbd turns `features`
     // straight into transmission flags, which a client takes as a whole session or not
     // at all, so its factory refuses an unoffered bit with EINVAL and the expression is

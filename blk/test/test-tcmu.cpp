@@ -593,7 +593,8 @@ TEST_F(TcmuTest, capabilities_descriptor) {
     // unconditionally -- so detach(false) leaves the backlog alone and still waits for
     // the requests already dispatched.
     EXPECT_EQ(false, i.detach_no_wait);
-    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES, i.offered);
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES,
+              i.offered);
     EXPECT_EQ(0ull, i.negotiated);   // nothing registered yet
 
     ASSERT_EQ(0, dev->start(file));
@@ -1714,6 +1715,179 @@ TEST_F(TcmuTest, data_cdb_count_must_match_the_transfer) {
 // refused (no logical/physical block data), while true NDOB (0x01) still zero-fills.
 // Killing mutation: read ndob from 0x10 (ANCHOR then zero-fills and returns GOOD
 // instead of INVALID FIELD) or drop either the 0x06 or the 0x10 rejection.
+// A WRITE SAME with a data-out block that is not all zeros repeats the block over
+// the range; 2100 blocks is more than IOV_MAX (1024) entries, so this covers the
+// batching of the pwritev as well. SBC gives WRITE SAME no FUA bit, so with
+// FEATURE_FLUSH negotiated the completion carries no durability promise: no sync.
+TEST_F(TcmuTest, write_same_repeats_a_data_block_over_the_range) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    const uint32_t nblocks = 2100;
+    const size_t len = (size_t) nblocks * 512;
+    std::vector<char> block(512);
+    for (size_t i = 0; i < block.size(); i++) block[i] = (char)(i * 29 + 3);
+    std::vector<char> before(len, 0x5a);
+    struct iovec biov{before.data(), before.size()};
+    ASSERT_EQ((ssize_t) before.size(), file->pwritev(&biov, 1, IO_OFF));
+
+    const uint64_t lba = IO_OFF / 512;
+    SgResult r;
+    int rc = -1;
+    test::run_off_vcpu([&] {
+        uint8_t cdb[16];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x93;   // WRITE SAME(16)
+        for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+        cdb[10] = (uint8_t)(nblocks >> 24); cdb[11] = (uint8_t)(nblocks >> 16);
+        cdb[12] = (uint8_t)(nblocks >> 8);  cdb[13] = (uint8_t) nblocks;
+        rc = sg_io(sd, cdb, sizeof(cdb), block.data(), block.size(), SG_DXFER_TO_DEV, r);
+    });
+    ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) with a data block did not return GOOD";
+    EXPECT_EQ(0, probe.datasyncs.load());
+
+    std::vector<char> after(len);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (uint32_t b = 0; b < nblocks; b++)
+        ASSERT_EQ(0, memcmp(block.data(), after.data() + (size_t) b * 512, 512))
+            << "block " << b << " does not hold the pattern";
+}
+
+// A data-out block that is all zeros clears the range through zero_range
+// instead of writing the zeros, so the result is the same and nothing is
+// written: no sync is owed, and the backend holds zeros.
+TEST_F(TcmuTest, write_same_with_a_zero_block_clears_the_range) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    const uint32_t nblocks = 8;
+    std::vector<char> pattern(nblocks * 512);
+    for (size_t i = 0; i < pattern.size(); i++) pattern[i] = (char)(i * 11 + 1);
+    struct iovec piov{pattern.data(), pattern.size()};
+    ASSERT_EQ((ssize_t) pattern.size(), file->pwritev(&piov, 1, IO_OFF));
+    const std::vector<char> zero_block(512, 0);
+
+    const uint64_t lba = IO_OFF / 512;
+    SgResult r;
+    int rc = -1;
+    test::run_off_vcpu([&] {
+        uint8_t cdb[16];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x93;
+        for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+        cdb[13] = (uint8_t) nblocks;
+        rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(zero_block.data()), zero_block.size(),
+                   SG_DXFER_TO_DEV, r);
+    });
+    ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) with a zero block did not return GOOD";
+    // FEATURE_FLUSH negotiated: no sync is owed; nothing was written either
+    EXPECT_EQ(0, probe.datasyncs.load());
+
+    std::vector<char> after(pattern.size(), 0x5a);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (size_t i = 0; i < after.size(); i++)
+        ASSERT_EQ(0, after[i]) << "backend not zeroed at byte " << i;
+}
+
+// VPD 0xB2 (logical block provisioning) answers the same question as RC16 byte 14:
+// LBPRZ, bit 2 of byte 5, says reads after an unmap return zeros. It follows
+// FEATURE_DISCARD_AS_ZEROES, not FEATURE_DISCARD alone, so that the two
+// advertisements cannot disagree.
+TEST_F(TcmuTest, vpd_b2_lbprz_follows_discard_as_zeroes) {
+    if (skip_reason) return;
+    auto read_b2 = [&](uint64_t features, uint8_t* b2, SgResult& r) -> int {
+        auto cfg = make_cfg(/*loopback=*/true);
+        cfg.info.features = features;
+        auto dev = sys->new_device(cfg);
+        if (!dev) return EINVAL;
+        DEFER(delete dev);
+        if (dev->start(file) != 0) return EIO;
+        DEFER(dev->shutdown());
+        std::string sd = wait_photon_sd(IMG_SIZE / 512);
+        if (sd.empty()) return ENODEV;
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            uint8_t icdb[6] = {0x12, 0x01, 0xb2, 0x00, 8, 0x00};
+            rc = sg_io(sd, icdb, sizeof(icdb), b2, 8, SG_DXFER_FROM_DEV, r);
+        });
+        return rc;
+    };
+    uint8_t b2[8] = {};
+    SgResult r;
+    ASSERT_EQ(0, read_b2(FEATURE_FLUSH | FEATURE_DISCARD, b2, r));
+    ASSERT_EQ(0x00, (int) r.status) << "INQUIRY VPD 0xB2 did not return GOOD";
+    ASSERT_EQ(0xb2, (int) b2[1]);
+    EXPECT_TRUE(b2[5] & 0x80) << "LBPU not set with FEATURE_DISCARD";
+    EXPECT_FALSE(b2[5] & 0x04) << "LBPRZ set without FEATURE_DISCARD_AS_ZEROES";
+
+    memset(b2, 0, sizeof(b2));
+    ASSERT_EQ(0, read_b2(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES, b2, r));
+    ASSERT_EQ(0x00, (int) r.status);
+    EXPECT_TRUE(b2[5] & 0x04) << "LBPRZ not set with FEATURE_DISCARD_AS_ZEROES";
+}
+
+// The data-out buffer of a WRITE SAME is one logical block; one of another size
+// names a block this device cannot repeat, whether or not it holds zeros.
+TEST_F(TcmuTest, write_same_with_a_data_block_of_another_size_is_invalid) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(file));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    std::vector<char> before(4096, 0x3c);
+    struct iovec biov{before.data(), before.size()};
+    ASSERT_EQ((ssize_t) before.size(), file->pwritev(&biov, 1, IO_OFF));
+    std::vector<char> short_block(256, 0x7e);
+    std::vector<char> short_zeros(256, 0);
+
+    const uint64_t lba = IO_OFF / 512;
+    for (const std::vector<char>* payload : {&short_block, &short_zeros}) {
+        SgResult r;
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            uint8_t cdb[16];
+            memset(cdb, 0, sizeof(cdb));
+            cdb[0] = 0x93;
+            for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+            cdb[13] = 8;
+            rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(payload->data()), payload->size(),
+                       SG_DXFER_TO_DEV, r);
+        });
+        ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+        EXPECT_INVALID_FIELD(r);   // the pattern payload, then the all-zero one
+
+        std::vector<char> after(4096, 0);
+        struct iovec aiov{after.data(), after.size()};
+        ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+        EXPECT_EQ(0, memcmp(before.data(), after.data(), before.size()));
+    }
+}
+
 TEST_F(TcmuTest, write_same_rejects_anchor_and_block_data_bits) {
     if (skip_reason) return;
     auto cfg = make_cfg(/*loopback=*/true);

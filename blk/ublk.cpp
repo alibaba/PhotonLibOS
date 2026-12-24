@@ -648,7 +648,8 @@ struct UblkDeviceImpl : IBlkDevice {
         // liveness check to consult is destroy_orphan(), whose DEL_DEV is a different
         // operation carrying a different contract; it used to be cited here, which put
         // the descriptor one level below the axis blk.h asks about.
-        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES |
+                          FEATURE_WRITE_ZEROES;
         cfg.info.backlog = BlkBacklog::KernelSide;
         cfg.info.shutdown_refusal = BlkShutdownRefusal::RefusesWhenAttached;
         cfg.info.resize_effect = BlkResizeEffect::NotifiedOrFailed;

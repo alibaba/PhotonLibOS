@@ -418,7 +418,8 @@ struct NbdDeviceImpl : NbdDevice {
     // will not serve -- and unlike a per-request backend failure it is a property of
     // this platform handler that no backend can fix.
 #ifdef __linux__
-    static constexpr uint64_t PLATFORM_FEATURES = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
+    static constexpr uint64_t PLATFORM_FEATURES =
+        FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
 #else
     static constexpr uint64_t PLATFORM_FEATURES = FEATURE_FLUSH | FEATURE_WRITE_ZEROES;
 #endif
