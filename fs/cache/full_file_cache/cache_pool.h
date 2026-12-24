@@ -120,10 +120,25 @@ public:
     void removeOpenFile(FileNameMap::iterator iter);
     void forceRecycle();
     void updateLru(FileNameMap::iterator iter);
-    // Updates size accounting for `iter`, doing the fstat inside m_lock_ so
-    // "read on-disk size + store it" is atomic against concurrent writers to the
-    // same file.
-    int64_t updateSpace(FileNameMap::iterator iter, photon::fs::IFile* localFile);
+    // A successful write transfers the reservation to totalUsed_ in updateSpace().
+    // Destruction rolls back a reservation not consumed by a write.
+    struct SpaceReservation {
+        SpaceReservation() = default;
+        SpaceReservation(const SpaceReservation&) = delete;
+        SpaceReservation& operator=(const SpaceReservation&) = delete;
+        SpaceReservation(SpaceReservation&& o) : pool_(o.pool_), bytes_(o.bytes_) { o.pool_ = nullptr; }
+        ~SpaceReservation();
+        bool held() const { return pool_ != nullptr; }
+    private:
+        friend class FileCachePool;
+        SpaceReservation(FileCachePool* pool, uint64_t bytes) : pool_(pool), bytes_(bytes) {}
+        void releaseLocked();
+        FileCachePool* pool_ = nullptr;
+        uint64_t bytes_ = 0;
+    };
+    SpaceReservation reserveSpace(size_t need);
+    int64_t updateSpace(FileNameMap::iterator iter, photon::fs::IFile* localFile,
+                        SpaceReservation* reservation = nullptr);
 
     // True if the media filesystem supports fiemap. Decided once at Init()
     // time by probing a named file. When false, FileCacheStore tracks filled
@@ -141,8 +156,7 @@ protected:
     virtual void eviction();
     uint64_t calcWaterMark(uint64_t capacity, uint64_t maxFreeSpace);
 
-    // Throttled real disk-free-space probe used on the write path.
-    bool diskSpaceLow();
+    int64_t checkDiskBudgetLocked();
     static const uint64_t kDiskCheckIntervalUs = 200'000; // 200ms
 
     photon::fs::IFileSystem *mediaFs_; //  owned by current class
@@ -151,13 +165,13 @@ protected:
     uint64_t diskAvailInBytes_;
     size_t refillUnit_;
     int64_t totalUsed_;
+    // Bytes reserved by writes in flight; guarded by m_lock_.
+    uint64_t reserved_ = 0;
     int64_t riskMark_;
     uint64_t waterMark_;
 
-    // Write-path disk-check throttle state.
-    uint64_t diskCheckStepBytes_ = 0; // bytes written between forced probes
-    uint64_t bytesSinceDiskCheck_ = 0;
-    uint64_t lastDiskCheckUs_ = 0;
+    uint64_t diskBudget_ = 0;
+    uint64_t diskBudgetUpdatedUs_ = 0;
 
     photon::Timer *timer_;
     std::atomic<bool> running_;
@@ -173,8 +187,6 @@ protected:
 
     // Opens+truncates+finalizes. MUST be called without m_lock_.
     bool evictOpenedFile(const std::string& name);
-    // Acquires m_lock_ and finalizes eviction bookkeeping.
-    bool finalizeEvicted(const std::string& name);
     // With m_lock_ held.
     virtual bool afterFtrucate(FileNameMap::iterator iter);
 
