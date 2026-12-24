@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 
-#include <gtest/gtest.h>
+#include "../../../test/gtest.h"
 
 #include <fcntl.h>
 #include <sys/types.h>
