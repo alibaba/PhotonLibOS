@@ -386,12 +386,26 @@ st_netfd_t st_open(const char *path, int oflags, mode_t mode) {
 
 int st_poll(struct pollfd *pds, int npds, st_utime_t timeout) {
     if (!pds || !npds) return 0;
+    if (npds < 0)
+        LOG_ERROR_RETURN(EINVAL, -1, "invalid poll count ", npds);
+    for (int i = 0; i < npds; ++i) {
+        if (pds[i].fd < 0)
+            LOG_ERROR_RETURN(EINVAL, -1, "invalid fd ", pds[i].fd);
+    }
+#ifndef _WIN32
+    // A full batch of level-triggered events can repeat indefinitely.
+    if (!timeout) {
+        int ret;
+        do {
+            ret = ::poll(pds, npds, 0);
+        } while (ret < 0 && errno == EINTR);
+        return ret;
+    }
+#endif
     auto eng = photon::new_default_cascading_engine();
     DEFER(delete eng);
     for (int i = 0; i < npds; ++i) {
         auto& p = pds[i];
-        if (p.fd < 0)
-            LOG_ERROR_RETURN(EINVAL, -1, "invalid fd ", p.fd);
         auto events = to_photon_events(p.events);
         eng->add_interest({p.fd, events, (void*)(int64_t)i});
     }
