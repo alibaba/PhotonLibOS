@@ -481,7 +481,7 @@ public:
     // Reaps one CQ batch and returns its event count as defined by reap_events.
     ssize_t reap_batch(void** data, size_t count) {
         io_uring_cqe* cqe;
-        uint32_t head = 0, num = 0, n = 0;
+        uint32_t head = 0, num = 0, n = 0, fire = 0;
         DEFER( io_uring_cq_advance(m_ring, n) );
         io_uring_for_each_cqe(m_ring, head, cqe) {
             n++;
@@ -505,7 +505,7 @@ public:
                 assert(!ctx->is_event);
                 ctx->done = true;
                 photon::thread_interrupt(ctx->th_id, EOK);
-                if (m_args.is_master) ++num;
+                ++fire;
                 continue;
             }
 
@@ -533,7 +533,7 @@ public:
                     if (!ctx->draining) continue;
                 }
                 photon::thread_interrupt(ctx->th_id, EOK);
-                if (m_args.is_master) ++num;
+                ++fire;
 
             } else /* if (ctx->is_event) */ {
 
@@ -546,7 +546,7 @@ public:
                     m_event_contexts.erase(fd_interest);
             }
         }
-        return num;
+        return unlikely(num) ? num : fire;    // master's num is always 0
     }
 
     ssize_t wait_and_fire_events(uint64_t timeout) override {
