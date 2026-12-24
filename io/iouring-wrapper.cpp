@@ -458,7 +458,7 @@ public:
     // Return the number of events: the master counts wakeups. A cascading
     // engine counts only entries written to data[].
     ssize_t reap_events(void** data = nullptr, size_t count = 0) {
-        size_t events = 0;
+        size_t num = 0;
         for (;;) {
             if (!io_uring_cq_ready(m_ring)) {
                 if (!io_uring_cq_has_overflow(m_ring)) break;
@@ -470,21 +470,21 @@ public:
             auto cq_head = *m_ring->cq.khead;
             auto fired = reap_batch(data, count);
             if (fired < 0) return -1;
-            events += fired;
+            num += fired;
             // A batch that consumed nothing is held back by a pending fd event.
-            if (*m_ring->cq.khead == cq_head || (count && events) ||
+            if (*m_ring->cq.khead == cq_head || (count && num) ||
                 !io_uring_cq_has_overflow(m_ring)) break;
         }
-        return events;
+        return num;
     }
 
     // Reaps one CQ batch and returns its event count as defined by reap_events.
     ssize_t reap_batch(void** data, size_t count) {
         io_uring_cqe* cqe;
-        uint32_t head = 0, consumed = 0, events = 0;
-        DEFER( io_uring_cq_advance(m_ring, consumed) );
+        uint32_t head = 0, num = 0, n = 0;
+        DEFER( io_uring_cq_advance(m_ring, n) );
         io_uring_for_each_cqe(m_ring, head, cqe) {
-            consumed++;
+            n++;
             auto ctx = (ioCtx*) io_uring_cqe_get_data(cqe);
             if (!ctx) {
                 // Own timeout doesn't have user data
@@ -505,7 +505,7 @@ public:
                 assert(!ctx->is_event);
                 ctx->done = true;
                 photon::thread_interrupt(ctx->th_id, EOK);
-                if (m_args.is_master) ++events;
+                if (m_args.is_master) ++num;
                 continue;
             }
 
@@ -533,23 +533,20 @@ public:
                     if (!ctx->draining) continue;
                 }
                 photon::thread_interrupt(ctx->th_id, EOK);
-                if (m_args.is_master) ++events;
+                if (m_args.is_master) ++num;
 
             } else /* if (ctx->is_event) */ {
 
-                if (events >= count) {
-                    --consumed; // Leave this fd event for a caller with space.
-                    break;
-                }
+                if (num >= count) { --n; break; }
                 eventCtx* event_ctx = container_of(ctx, eventCtx, io_ctx);
                 fdInterest fd_interest{event_ctx->event.fd, (uint32_t)evmap.translate_bitwisely(event_ctx->event.interests)};
                 if (ctx->res != -ECANCELED)
-                    data[events++] = event_ctx->event.data;
+                    data[num++] = event_ctx->event.data;
                 if (ctx->res == -ECANCELED || event_ctx->one_shot)
                     m_event_contexts.erase(fd_interest);
             }
         }
-        return events;
+        return num;
     }
 
     ssize_t wait_and_fire_events(uint64_t timeout) override {
