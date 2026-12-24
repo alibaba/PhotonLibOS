@@ -50,6 +50,7 @@ limitations under the License.
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <limits.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -1705,10 +1706,35 @@ struct TcmuServer {
                 set_status(ent, SAM_GOOD);
             return;
         }
-        // recognized command but an unsupported (non-zero) pattern: report an
-        // invalid field, not an unknown opcode; the initiator falls back to
-        // plain writes either way
-        set_sense(ent, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+        // A data-out block that is not all zeros is repeated over the range: the
+        // block is gathered into one buffer (it may arrive scattered over several
+        // iovecs) and written with pwritev in batches of IOV_MAX entries, every
+        // entry pointing at that buffer. Durability follows the gate above, and for
+        // the same reason: no FUA exists for this command, so write_through alone
+        // decides whether this GOOD has to be a durable one.
+        if (data_len != block_size) {
+            set_sense(ent, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+            return;
+        }
+        std::vector<char> block(block_size);
+        iovector_view(iov, iov_cnt).memcpy_to(block.data(), block_size);
+        std::vector<struct iovec> vec(std::min<uint64_t>(nblocks, IOV_MAX));
+        for (size_t i = 0; i < vec.size(); i++)
+            vec[i] = iovec{block.data(), block_size};
+        for (uint64_t left = nblocks; left > 0;) {
+            size_t n = std::min<uint64_t>(left, vec.size());
+            ssize_t w = backend->pwritev(vec.data(), n, off);
+            if (w != (ssize_t)(n * block_size)) {
+                set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
+                return;
+            }
+            off += n * block_size;
+            left -= n;
+        }
+        if (write_through && backend->fdatasync() < 0)
+            set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
+        else
+            set_status(ent, SAM_GOOD);
     }
 };
 
