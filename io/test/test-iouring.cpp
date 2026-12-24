@@ -893,20 +893,43 @@ TEST_F(iouring_completion, inline_reap_leaves_fd_event_for_waiter) {
     fixture.ring.flags = IORING_SETUP_SQPOLL;
     fixture.ring.sq.sqe_tail = CompletionRing::CAPACITY;
     fixture.engine.m_submit_wait_func = [](io_uring* ring, __kernel_timespec*) {
-        // After reaping the NOP, SQPOLL frees two slots in separate rounds.
-        if (*ring->cq.khead && *ring->sq.khead < 2) ++*ring->sq.khead;
+        // While the CQ overflows, SQPOLL frees one slot per round of reaping;
+        // once the overflow is gone it consumes every SQE.
+        if (*ring->sq.kflags & IORING_SQ_CQ_OVERFLOW) {
+            if (*ring->cq.khead && *ring->sq.khead < 2) ++*ring->sq.khead;
+        } else {
+            *ring->sq.khead = CompletionRing::CAPACITY;
+        }
         return 1;
     };
     ASSERT_NE(nullptr, fixture.engine._get_sqe(2));
-    // The fd event at the CQ head now blocks further inline progress.
-    ASSERT_EQ(nullptr, fixture.engine._get_sqe(2));
-    EXPECT_EQ(EBUSY, errno);
+    // The fd event at the CQ head now blocks inline progress, but _get_sqe must
+    // keep yielding rather than give up: the fd event is for the waiter below.
+    bool acquired = false;
+    auto submitter = photon::thread_create11([&] { acquired = fixture.engine._get_sqe(2) != nullptr; });
+    ASSERT_NE(nullptr, submitter);
+    auto join = photon::thread_enable_join(submitter);
+    // A failed assertion must not leave the submitter spinning on a dead fixture.
+    DEFER({
+        fixture.sqFlags = 0;
+        photon::thread_join(join);
+    });
+    // Long enough to exhaust the yields and reach the logged sleep backoff.
+    for (int i = 0; i < 12; ++i)
+        photon::thread_yield();
+    EXPECT_FALSE(acquired);
     ASSERT_EQ(1U, fixture.cqHead);
     void* data = nullptr;
     ASSERT_EQ(1, fixture.engine.wait_for_events(&data, 1, 0));
     EXPECT_EQ(&fixture, data);
     EXPECT_TRUE(io.done);
     EXPECT_EQ(3U, fixture.cqHead);
+    // The kernel drains the overflow once the reaped CQ has room for it; the
+    // submitter may be inside its backoff sleep, so wait for it to come round.
+    fixture.sqFlags = 0;
+    for (int i = 0; i < 100 && !acquired; ++i)
+        photon::thread_usleep(100);
+    EXPECT_TRUE(acquired);
 }
 
 TEST_F(iouring_completion, timeout_queue_full_neutralizes_io_sqe) {
@@ -1249,7 +1272,8 @@ TEST_F(iouring_completion, reap_overflow_on_kernel_ring) {
         io_uring_sqe_set_data(sqe, nullptr);
         ASSERT_EQ(1, io_uring_submit(ring));
     }
-    EXPECT_EQ(ring->cq.ring_entries + 1, engine.reap_events());
+    engine.reap_events();
+    EXPECT_EQ(ring->cq.ring_entries + 1, *ring->cq.khead);
     EXPECT_FALSE(io_uring_cq_has_overflow(ring));
     EXPECT_EQ(0U, io_uring_cq_ready(ring));
 }
