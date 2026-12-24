@@ -47,9 +47,10 @@ struct ResolverState {
             if (owner != photon::get_vcpu()) ++state->wrong_vcpu;
             ++state->destroyed;
         }
-        IPAddr resolve(std::string_view) override { return IPAddr("127.0.0.1"); }
-        IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr>) override {
-            return resolve(host);
+        IPAddr resolve(std::string_view, Timeout = {}) override { return IPAddr("127.0.0.1"); }
+        IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr>,
+                              Timeout timeout = {}) override {
+            return resolve(host, timeout);
         }
         void discard_cache(std::string_view, IPAddr) override {}
     };
