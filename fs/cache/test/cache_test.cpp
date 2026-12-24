@@ -36,6 +36,7 @@ limitations under the License.
 #include <photon/photon.h>
 #include <photon/common/alog.h>
 #include <photon/fs/localfs.h>
+#include <photon/fs/forwardfs.h>
 #include <photon/fs/aligned-file.h>
 #include <photon/thread/thread.h>
 #include <photon/thread/std-compat.h>
@@ -325,7 +326,14 @@ void commonTest(bool cacheIsFull, bool enableDirControl, bool dirFull) {
 
   photon::thread_usleep(1000 * 1000ull);
   ok = ::stat(std::string(root + subDir + "testFile").c_str(), &st);
-  EXPECT_EQ(cacheIsFull || dirFull ? -1 : 0, ok);
+  if (cacheIsFull && !dirFull) {
+    // Zero capacity: the refilled file must stay empty on the media.
+    struct stat dataSt = {};
+    ASSERT_EQ(0, ::stat(std::string(root + prefix + "/testDir/file_1").c_str(), &dataSt));
+    EXPECT_EQ(0, dataSt.st_blocks);
+  } else {
+    EXPECT_EQ(dirFull ? -1 : 0, ok);
+  }
 
   if (enableDirControl) {
     auto ret = cachePool->evict(std::string(prefix + "/testDir").c_str());
@@ -786,6 +794,7 @@ struct FileCachePoolTest {
     return p->idleTier_.contains(n);
   }
   static bool scan_done(FileCachePool *p) { return p->scanDone_.load(); }
+  static uint64_t reserved(FileCachePool *p) { return p->reserved_; }
   static photon::mutex& pool_lock(FileCachePool* p) { return p->m_lock_; }
   static bool all_files_closed(FileCachePool* p) {
     SCOPED_LOCK(p->m_lock_);
@@ -1220,6 +1229,319 @@ TEST(CachePool, huge_capacity_does_not_overflow_water_marks) {
   EXPECT_EQ(0u, T::capacity_in_gb(pool));
   EXPECT_EQ(0u, T::water_mark(pool));
   EXPECT_EQ(0, T::risk_mark(pool));
+}
+
+// Writes one 1 MiB file through the pool and waits for its store to expire so
+// the file becomes evictable.
+static ssize_t writeCachedMiB(ICachePool* pool, IOAlloc* alloc, const std::string& name) {
+  ssize_t ret;
+  int err;
+  {
+    auto store = pool->open(name, O_CREAT | O_RDWR, 0644);
+    if (!store) return -1;
+    DEFER(store->release());
+    IOVector buffer(*alloc);
+    buffer.push_back(1024 * 1024);
+    ret = store->do_pwritev2(buffer.iovec(), buffer.iovcnt(), 0, 0);
+    err = errno;
+  }
+  photon::thread_usleep(20 * 1000);  // store TTL is 1ms in these pools
+  errno = err;  // errno does not survive a coroutine switch
+  return ret;
+}
+
+static uint64_t fsAvail(const char* path) {
+  struct statvfs st = {};
+  if (::statvfs(path, &st) != 0) return 0;
+  return static_cast<uint64_t>(st.f_bavail) * st.f_frsize;
+}
+
+TEST(CachePool, reservation_counts_towards_capacity) {
+  constexpr uint64_t kMiB = 1ull << 20;
+  constexpr uint64_t kCapacity = 1ull << 30;
+  const std::string root = "ease/cache/reserve_counts/";
+  SetupTestDir(root);
+  auto mediaFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  auto alignFs = new_aligned_fs_adaptor(mediaFs, 4096, true, true);
+  AlignedAlloc alloc(4096);
+  auto fs = new_full_file_cached_fs(nullptr, alignFs, kMiB, 1,
+      100 * 1000 * 1000, 0, &alloc, 0, nullptr, 1000);
+  ASSERT_NE(nullptr, fs);
+  DEFER(delete fs);
+  auto pool = static_cast<FileCachePool*>(fs->get_pool());
+  using T = FileCachePoolTest;
+
+  ASSERT_EQ((ssize_t)kMiB, writeCachedMiB(pool, &alloc, "/a"));
+  const auto used = T::total_used(pool);
+  EXPECT_FALSE(pool->reserveSpace(kCapacity + kMiB).held());
+  EXPECT_EQ(ENOSPC, errno);
+  EXPECT_EQ(used, T::total_used(pool));
+  EXPECT_EQ(0u, T::reserved(pool));
+
+  {
+    // Leave less than one refill free, but allow /a and /b to have
+    // different metadata overhead in st_blocks.
+    ASSERT_GT(used, 0);
+    const auto reserved = kCapacity - used - kMiB / 2;
+    auto inFlight = pool->reserveSpace(reserved);
+    ASSERT_TRUE(inFlight.held());
+    ASSERT_EQ((ssize_t)kMiB, writeCachedMiB(pool, &alloc, "/b"));
+    struct stat st = {};
+    ASSERT_EQ(0, mediaFs->stat("/a", &st));
+    EXPECT_EQ(0, st.st_blocks);
+    ASSERT_EQ(0, mediaFs->stat("/b", &st));
+    EXPECT_EQ(st.st_blocks * FileCachePool::kDiskBlockSize, T::total_used(pool));
+    EXPECT_EQ(reserved, T::reserved(pool));
+    EXPECT_LE(T::total_used(pool) + T::reserved(pool), kCapacity);
+  }
+  EXPECT_EQ(0u, T::reserved(pool));
+}
+
+TEST(CachePool, evict_reconciles_concurrent_refill) {
+  // A detached store can still write the same file under a different range
+  // lock. Complete its write after truncate(0), before eviction accounts it.
+  struct File : ForwardFile_Ownership {
+    ICacheStore* writer;
+    File(IFile* file, ICacheStore* writer) : ForwardFile_Ownership(file, true), writer(writer) {}
+    int ftruncate(off_t length) override {
+      int ret = m_file->ftruncate(length);
+      if (!ret && !length && writer) {
+        char page[4096] = {};
+        EXPECT_EQ(sizeof(page), writer->pwrite(page, sizeof(page), 0));
+        writer = nullptr;
+      }
+      return ret;
+    }
+  };
+  struct Media : ForwardFS_Ownership {
+    ICacheStore* writer = nullptr;
+    explicit Media(IFileSystem* fs) : ForwardFS_Ownership(fs, true) {}
+    IFile* open(const char* path, int flags, mode_t mode) override {
+      auto file = m_fs->open(path, flags, mode);
+      return file && writer ? new File(file, writer) : file;
+    }
+  };
+  const std::string root = "ease/cache/evict_refill/";
+  SetupTestDir(root);
+  auto media = new Media(new_localfs_adaptor(root.c_str(), ioengine_psync));
+  FileCachePool pool(media, 1, 100'000'000, 0, 4096);
+  pool.Init();
+  auto writer = pool.open("/data", O_CREAT | O_RDWR, 0644);
+  ASSERT_NE(nullptr, writer);
+  DEFER(writer->release());
+  char data[8192] = {};
+  ASSERT_EQ(sizeof(data), writer->pwrite(data, sizeof(data), 0));
+  auto handle = pool.open("/data", O_RDWR, 0644);
+  ASSERT_EQ(writer, handle);
+  handle->release(true);
+  media->writer = writer;
+  ASSERT_EQ(0, pool.evict("/data"));
+  struct stat st = {};
+  ASSERT_EQ(0, writer->fstat(&st));
+  ASSERT_GT(st.st_blocks, 0);
+  EXPECT_EQ(st.st_blocks * FileCachePool::kDiskBlockSize, FileCachePoolTest::total_used(&pool));
+  EXPECT_EQ(0u, FileCachePoolTest::reserved(&pool));
+
+  media->writer = nullptr;
+  ASSERT_EQ(0, pool.evict("/data"));
+  EXPECT_EQ(0, FileCachePoolTest::total_used(&pool));
+}
+
+TEST(CachePool, evict_open_failure_only_unlinks_closed_files) {
+  struct Media : ForwardFS_Ownership {
+    explicit Media(IFileSystem* fs) : ForwardFS_Ownership(fs, true) {}
+    IFile* open(const char* path, int flags, mode_t mode) override {
+      if (!(flags & O_CREAT) && strcmp(path, "/data") == 0) {
+        LOG_ERROR_RETURN(EIO, nullptr, "injected open failure");
+      }
+      return m_fs->open(path, flags, mode);
+    }
+    bool failUnlink = true;
+    int unlink(const char* path) override {
+      if (failUnlink && strcmp(path, "/data") == 0) {
+        failUnlink = false;
+        LOG_ERROR_RETURN(EBUSY, -1, "injected unlink failure");
+      }
+      return m_fs->unlink(path);
+    }
+  };
+  const std::string root = "ease/cache/evict_open_failure/";
+  SetupTestDir(root);
+  IFileSystem* media = new Media(new_localfs_adaptor(root.c_str(), ioengine_psync));
+  FileCachePool pool(media, 1, 100'000'000, 0, 4096);
+  pool.Init();
+  auto store = pool.open("/data", O_CREAT | O_RDWR, 0644);
+  ASSERT_NE(nullptr, store);
+  DEFER(if (store) store->release());
+  char page[4096] = {};
+  ASSERT_EQ(sizeof(page), store->pwrite(page, sizeof(page), 0));
+  auto used = FileCachePoolTest::total_used(&pool);
+  ASSERT_GT(used, 0);
+
+  // Force eviction to reopen the file while a detached store is still live.
+  auto handle = pool.open("/data", O_CREAT | O_RDWR, 0644);
+  ASSERT_EQ(store, handle);
+  handle->release(true);
+  EXPECT_EQ(-1, pool.evict("/data"));
+  EXPECT_EQ(EIO, errno);
+  EXPECT_EQ(used, FileCachePoolTest::total_used(&pool));
+  struct stat st = {};
+  ASSERT_EQ(0, media->stat("/data", &st));
+  EXPECT_EQ(sizeof(page), st.st_size);
+
+  store->release();
+  store = nullptr;
+  EXPECT_EQ(-1, pool.evict("/data"));
+  EXPECT_EQ(EBUSY, errno);
+  EXPECT_EQ(used, FileCachePoolTest::total_used(&pool));
+
+  // A full-capacity reservation must be able to retry the failed victim.
+  ASSERT_TRUE(pool.reserveSpace(1ull << 30).held());
+  EXPECT_EQ(0, FileCachePoolTest::total_used(&pool));
+  EXPECT_FALSE(FileCachePoolTest::active(&pool, "/data"));
+  EXPECT_EQ(-1, media->stat("/data", &st));
+  EXPECT_EQ(ENOENT, errno);
+}
+
+TEST(CachePool, evict_stat_failure_preserves_usage) {
+  struct Media : ForwardFS_Ownership {
+    bool failStat = false;
+    explicit Media(IFileSystem* fs) : ForwardFS_Ownership(fs, true) {}
+    int stat(const char* path, struct stat* st) override {
+      if (failStat && strcmp(path, "/data") == 0) {
+        LOG_ERROR_RETURN(EIO, -1, "injected stat failure");
+      }
+      return m_fs->stat(path, st);
+    }
+  };
+  const std::string root = "ease/cache/evict_stat_failure/";
+  SetupTestDir(root);
+  auto media = new Media(new_localfs_adaptor(root.c_str(), ioengine_psync));
+  FileCachePool pool(media, 1, 100'000'000, 0, 4096);
+  pool.Init();
+  auto store = pool.open("/data", O_CREAT | O_RDWR, 0644);
+  ASSERT_NE(nullptr, store);
+  DEFER(store->release());
+  char page[4096] = {};
+  ASSERT_EQ(sizeof(page), store->pwrite(page, sizeof(page), 0));
+  auto used = FileCachePoolTest::total_used(&pool);
+  ASSERT_GT(used, 0);
+  media->failStat = true;
+  EXPECT_EQ(-1, pool.evict("/data"));
+  EXPECT_EQ(EIO, errno);
+  EXPECT_EQ(used, FileCachePoolTest::total_used(&pool));
+  media->failStat = false;
+  ASSERT_EQ(0, pool.evict("/data"));
+  EXPECT_EQ(0, FileCachePoolTest::total_used(&pool));
+}
+
+// Only the free-space probe is simulated. The only reclaimable file is
+// the destination of the next refill.
+TEST(CachePool, reservation_can_evict_its_own_file) {
+  struct Media : ForwardFS_Ownership {
+    explicit Media(IFileSystem* fs) : ForwardFS_Ownership(fs, true) {}
+    int statvfs(const char*, struct statvfs* st) override {
+      struct stat data = {};
+      if (m_fs->stat("/data", &data) != 0) return -1;
+      *st = {};
+      st->f_frsize = 4096;
+      st->f_bavail = data.st_blocks ? 8 : 10;
+      return 0;
+    }
+  };
+  constexpr size_t kPage = 4096;
+  const std::string root = "ease/cache/reserve_self/";
+  SetupTestDir(root);
+  auto media = new Media(new_localfs_adaptor(root.c_str(), ioengine_psync));
+  AlignedAlloc alloc(kPage);
+  auto fs = new_full_file_cached_fs(nullptr, media, kPage, 1, 100'000'000, 8 * kPage, &alloc, 0);
+  ASSERT_NE(nullptr, fs);
+  DEFER(delete fs);
+  auto pool = static_cast<FileCachePool*>(fs->get_pool());
+  auto store = pool->open("/data", O_CREAT | O_RDWR, 0644);
+  ASSERT_NE(nullptr, store);
+  DEFER(store->release());
+  char data[2 * kPage];
+  memset(data, 'a', sizeof(data));
+  iovec buf{data, sizeof(data)};
+  ASSERT_EQ(sizeof(data), store->do_pwritev2(&buf, 1, 0, 0));
+  using T = FileCachePoolTest;
+  const auto used = T::total_used(pool);
+  ASSERT_GT(used, 0);
+  // An impossible request must not discard the old data.
+  EXPECT_FALSE(pool->reserveSpace(used + kPage).held());
+  EXPECT_EQ(ENOSPC, errno);
+  EXPECT_EQ(used, T::total_used(pool));
+
+  // A one-page refill fits after evicting the first two pages.
+  buf.iov_len = kPage;
+  memset(data, 'b', kPage);
+  ASSERT_EQ(kPage, store->do_pwritev2(&buf, 1, sizeof(data), 0));
+  EXPECT_EQ(0u, T::reserved(pool));
+  struct stat st = {};
+  ASSERT_EQ(0, store->fstat(&st));
+  EXPECT_EQ(st.st_blocks * FileCachePool::kDiskBlockSize, T::total_used(pool));
+  EXPECT_EQ(2 * kPage, store->queryRefillRange(0, 2 * kPage).second);
+  char result[kPage] = {};
+  iovec readBuf{result, sizeof(result)};
+  ASSERT_EQ(kPage, store->do_preadv2(&readBuf, 1, sizeof(data), 0));
+  EXPECT_EQ(0, memcmp(data, result, kPage));
+}
+
+// On a size-limited tmpfs the write path keeps free space at or above
+// diskAvailInBytes, evicting closed files or refusing the write.
+TEST(CachePool, write_path_keeps_disk_above_floor) {
+  // The tmpfs holds both the cache directory and files outside of it.
+  const std::string tmpRoot = "ease/cache/disk_floor/";
+  const std::string cacheRoot = tmpRoot + "cache/";
+  const uint64_t kMiB = 1024 * 1024;
+  const uint64_t kFloor = 8 * kMiB;
+  SetupTestDir(tmpRoot);
+  if (system(("mount -t tmpfs -o size=32m tmpfs " + tmpRoot).c_str()) != 0) {
+    fprintf(stderr, "  [ SKIPPED ] cannot mount tmpfs at %s\n", tmpRoot.c_str());
+    return;
+  }
+  DEFER({ EXPECT_NE(-1, system(("umount " + tmpRoot).c_str())); });
+  ASSERT_NE(-1, system(("mkdir -p " + cacheRoot).c_str()));
+
+  auto makePool = [&]() {
+    // tmpfs does not support O_DIRECT, so no libaio engine here.
+    auto mediaFs = new_localfs_adaptor(cacheRoot.c_str(), ioengine_psync);
+    auto alignFs = new_aligned_fs_adaptor(mediaFs, 4 * 1024, true, true);
+    return new_full_file_cached_fs(nullptr, alignFs, 1024 * 1024, 1,
+        1000 * 1000 * 1, kFloor, nullptr, 0, nullptr, 1000);
+  };
+  AlignedAlloc alloc(4 * 1024);
+  {
+    // 32 MiB disk, 8 MiB floor: 30 MiB of writes fit only by evicting.
+    auto roCachedFs = makePool();
+    DEFER(delete roCachedFs);
+    auto pool = roCachedFs->get_pool();
+    for (int i = 0; i < 30; i++) {
+      auto name = "/file_" + std::to_string(i);
+      EXPECT_EQ((ssize_t)kMiB, writeCachedMiB(pool, &alloc, name)) << name;
+      EXPECT_GE(fsAvail(tmpRoot.c_str()), kFloor) << "after writing " << name;
+    }
+  }
+  ASSERT_NE(-1, system(("rm -rf " + cacheRoot + "*").c_str()));
+  {
+    const std::string external = tmpRoot + "external";
+    ASSERT_EQ(0, system(("dd if=/dev/zero of=" + external + " bs=1M count=23").c_str()));
+    auto roCachedFs = makePool();
+    DEFER(delete roCachedFs);
+    auto pool = static_cast<FileCachePool*>(roCachedFs->get_pool());
+    {
+      auto inFlight = pool->reserveSpace(kMiB);
+      ASSERT_TRUE(inFlight.held());
+      EXPECT_EQ(-1, writeCachedMiB(pool, &alloc, "/x"));
+      EXPECT_EQ(ENOSPC, errno);
+      EXPECT_EQ(kMiB, FileCachePoolTest::reserved(pool));
+      EXPECT_EQ(0, FileCachePoolTest::total_used(pool));
+    }
+    EXPECT_EQ(0u, FileCachePoolTest::reserved(pool));
+    EXPECT_EQ((ssize_t)kMiB, writeCachedMiB(pool, &alloc, "/x"));
+    EXPECT_GE(fsAvail(tmpRoot.c_str()), kFloor);
+  }
 }
 
 TEST(CachePool, test_demote_threshold) {
@@ -1980,7 +2302,15 @@ TEST(CachePool, concurrent_stress) {
   // Drain, then check invariants once quiesced.
   pool->forceRecycle();
   EXPECT_EQ(0, open_failures.load());
-  EXPECT_GE(FileCachePoolTest::total_used(pool), 0);
+  EXPECT_EQ(0u, FileCachePoolTest::reserved(pool));
+  int64_t actual = 0;
+  for (int i = 0; i < kNameCount; i++) {
+    struct stat st = {};
+    auto name = "/f_" + std::to_string(i);
+    ASSERT_EQ(0, mediaFs->stat(name.c_str(), &st));
+    actual += st.st_blocks * FileCachePool::kDiskBlockSize;
+  }
+  EXPECT_EQ(actual, FileCachePoolTest::total_used(pool));
   // Each name lives in at most one tier.
   size_t totalEntries = FileCachePoolTest::active_size(pool) +
                         FileCachePoolTest::inactive_size(pool) +
@@ -2018,8 +2348,9 @@ static void readHitDuringEvict(bool useShm, int evictors, int regions) {
   auto mediaFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
   auto alignFs = new_aligned_fs_adaptor(mediaFs, kPage, true, true);
   auto cacheAllocator = new AlignedAlloc(kPage);
+  // This test needs a working set of only a few MiB, not a 128 MiB disk floor.
   auto roCachedFs = new_full_file_cached_fs(srcFs, alignFs, 1024 * 1024, 1,
-      1000 * 1000 * 1, 128ull * 1024 * 1024, cacheAllocator, 0);
+      1000 * 1000 * 1, 0, cacheAllocator, 0);
   DEFER({ delete cacheAllocator; delete roCachedFs; delete srcFs; });
 
   // Non-zero content so a zero-filled page is recognizable.
