@@ -82,49 +82,31 @@ public:
     }
 
     ISocketStream* dial(std::string_view host, uint16_t port, bool secure,
-<<<<<<< HEAD
                              uint64_t timeout = -1UL);
 
     template <typename T>
     ISocketStream* dial(const T& x, uint64_t timeout = -1UL) {
         return dial(x.host_no_port(), x.port(), x.secure(), timeout);
-=======
-                             Resolver* resolver, Timeout timeout = {});
-
-    template <typename T>
-    ISocketStream* dial(const T& x, Resolver* resolver, Timeout timeout = {}) {
-        return dial(x.host_no_port(), x.port(), x.secure(), resolver, timeout);
->>>>>>> 7cdf07d ([Backport][0.10 to 0.9] | fix(http): honor the request deadline during DNS resolution (#1842) (#1865) (#1871))
     }
 
-    ISocketStream* dial(std::string_view uds_path, Timeout timeout = {});
+    ISocketStream* dial(std::string_view uds_path, uint64_t timeout = -1UL);
 };
 
-<<<<<<< HEAD
 ISocketStream* PooledDialer::dial(std::string_view host, uint16_t port, bool secure, uint64_t timeout) {
     LOG_DEBUG("Dialing to `:`", host, port);
-    auto ipaddr = resolver->resolve(host);
-    if (ipaddr.undefined()) {
-        LOG_ERROR_RETURN(ENOENT, nullptr, "DNS resolve failed, name = `", host)
-    }
-=======
-ISocketStream* PooledDialer::dial(std::string_view host, uint16_t port, bool secure, Resolver* resolver, Timeout timeout) {
-    LOG_DEBUG("Dialing to `:`", host, port);
-    if (!resolver) resolver = this->resolver.get();  // fall back to the per-vCPU default resolver
-    auto ipaddr = resolver->resolve(host, timeout);
+    auto ipaddr = resolver->resolve(host, Timeout(timeout));
     if (ipaddr.undefined())
         LOG_ERRNO_RETURN(0, nullptr, "DNS resolve failed, name = `", host);
->>>>>>> 7cdf07d ([Backport][0.10 to 0.9] | fix(http): honor the request deadline during DNS resolution (#1842) (#1865) (#1871))
 
     EndPoint ep(ipaddr, port);
     LOG_DEBUG("Connecting ` ssl: `", ep, secure);
     ISocketStream *sock = nullptr;
     if (secure) {
-        tlssock->timeout(timeout.timeout());
+        tlssock->timeout(timeout);
         sock = tlssock->connect(ep);
         tls_stream_set_hostname(sock, estring_view(host).extract_c_str());
     } else {
-        tcpsock->timeout(timeout.timeout());
+        tcpsock->timeout(timeout);
         sock = tcpsock->connect(ep);
     }
     if (sock) {
@@ -138,8 +120,8 @@ ISocketStream* PooledDialer::dial(std::string_view host, uint16_t port, bool sec
     return nullptr;
 }
 
-ISocketStream* PooledDialer::dial(std::string_view uds_path, Timeout timeout) {
-    udssock->timeout(timeout.timeout());
+ISocketStream* PooledDialer::dial(std::string_view uds_path, uint64_t timeout) {
+    udssock->timeout(timeout);
     auto stream = udssock->connect(uds_path.data());
     if (!stream)
         LOG_ERRNO_RETURN(0, nullptr, "failed to dial to unix socket `", uds_path);
