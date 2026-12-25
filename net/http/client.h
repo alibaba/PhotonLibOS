@@ -187,8 +187,13 @@ public:
     void timeout_s(uint64_t tmo) { timeout(tmo * 1000UL * 1000UL); }
 
     // Per-attempt cap in microseconds on connection establishment, further
+<<<<<<< HEAD
     // capped by the remaining overall timeout. -1UL (default) adds no cap;
     // 0 is treated as -1UL. Does not cover DNS resolution or the origin TLS
+=======
+    // capped by the remaining overall timeout. -1ULL (default) adds no cap;
+    // 0 is treated as -1ULL. Includes DNS resolution but not the origin TLS
+>>>>>>> 60c4583 (fix(http): honor the request deadline during DNS resolution (#1842) (#1865))
     // handshake, which happens on first I/O under the overall timeout.
     void dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us ? timeout_us : -1UL; }
     void dial_timeout_ms(uint64_t tmo) { dial_timeout(tmo * 1000UL); }
