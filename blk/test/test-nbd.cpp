@@ -612,7 +612,7 @@ TEST_F(NbdTest, capabilities_descriptor) {
     // was then answered NBD_ENOTSUP. That caller is
     // a_feature_this_build_cannot_serve_yields_no_device below.
 #ifdef __linux__
-    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES, i.offered);
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, i.offered);
 #else
     EXPECT_EQ(FEATURE_FLUSH | FEATURE_WRITE_ZEROES, i.offered);
 #endif
@@ -642,7 +642,7 @@ TEST_F(NbdTest, capabilities_descriptor) {
 // build and advertised a command it could not serve.
 TEST_F(NbdTest, a_feature_this_build_cannot_serve_yields_no_device) {
     BlkDevInfo info = make_info();
-    info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
+    info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
     NbdConfig cfg(info);
     cfg.loopback_device = false;
     cfg.enable_tcp = true;
@@ -652,7 +652,7 @@ TEST_F(NbdTest, a_feature_this_build_cannot_serve_yields_no_device) {
     DEFER(delete dev);   // nullptr on the refusing platform, and delete(nullptr) is legal
 #ifdef __linux__
     ASSERT_NE(nullptr, dev);
-    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES, dev->get_info().offered);
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, dev->get_info().offered);
 #else
     EXPECT_EQ(nullptr, dev);
     EXPECT_EQ(EINVAL, errno);

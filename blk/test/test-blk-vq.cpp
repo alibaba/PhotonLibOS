@@ -522,14 +522,17 @@ public:
     // in a world where tables are permitted -- and none of their chains carries
     // VRING_DESC_F_INDIRECT, so nothing about them changes. Pinning the negotiation
     // gate (B4) therefore needs an EXPLICIT false; the default cannot do it.
+    // `unmap_zeroes` defaults to what the test device negotiated: discard reads back
+    // as zeros, so a write zeroes with the UNMAP flag may deallocate
     uint8_t serve(GuestChain& c, bool read_only, uint32_t* written,
                   bool write_through = false, fs::IFile* backend = nullptr,
-                  uint32_t ring_num = RING_NUM, bool allow_indirect = true) {
+                  uint32_t ring_num = RING_NUM, bool allow_indirect = true,
+                  bool unmap_zeroes = true) {
         VirtioBlkTranslate tr;
         tr.bind(&c, &chain_translate);
         return virtio_blk_serve_chain(backend ? backend : img.file, read_only, write_through,
-                                      allow_indirect, CHAIN_SERIAL, "vq", c.desc.data(), 0,
-                                      ring_num, CHAIN_CAPACITY, tr, written);
+                                      unmap_zeroes, allow_indirect, CHAIN_SERIAL, "vq",
+                                      c.desc.data(), 0, ring_num, CHAIN_CAPACITY, tr, written);
     }
     ssize_t read_back(void* dst, size_t n) {
         return img.file->pread(dst, n, (off_t) (CHAIN_SECTOR << 9));
@@ -552,6 +555,7 @@ public:
     // the WRITE payload as its own device-readable descriptor, following a header
     // placed by put_header(). The cases above deliberately share one descriptor
     // between header and payload; this is the ordinary split a driver emits.
+    void seed_range();
     void put_write_payload(GuestChain& c) {
         size_t off = c.place(pattern.data(), pattern.size());
         c.add(off, (uint32_t) pattern.size(), 0);
@@ -561,7 +565,7 @@ public:
     uint8_t serve_directed(DirectedGuest& g, uint32_t* written, bool allow_indirect = true) {
         VirtioBlkTranslate tr;
         tr.bind(&g, &directed_translate);
-        return virtio_blk_serve_chain(img.file, false, false, allow_indirect, CHAIN_SERIAL, "vq",
+        return virtio_blk_serve_chain(img.file, false, false, false, allow_indirect, CHAIN_SERIAL, "vq",
                                       g.c.desc.data(), 0, RING_NUM, CHAIN_CAPACITY,
                                       tr, written);
     }
@@ -571,7 +575,7 @@ public:
     uint8_t serve_racing(RacingGuest& g, uint32_t* written, fs::IFile* backend = nullptr) {
         VirtioBlkTranslate tr;
         tr.bind(&g, &racing_translate);
-        return virtio_blk_serve_chain(backend ? backend : img.file, false, false, true,
+        return virtio_blk_serve_chain(backend ? backend : img.file, false, false, true, true,
                                       CHAIN_SERIAL, "vq", g.c.desc.data(), 0, RING_NUM,
                                       CHAIN_CAPACITY, tr, written);
     }
@@ -1138,6 +1142,240 @@ TEST_F(ChainFixture, a_read_in_write_through_mode_does_not_persist) {
     // syncing for one would cost a whole-file flush per request
     EXPECT_EQ(0, backend.datasyncs.load());
     EXPECT_EQ(0, backend.syncs.load());
+}
+
+// ---- discard and write zeroes ------------------------------------------------
+//
+// Both name their range in a 16-byte readable payload after the header
+// (virtio 1.2 §5.2.5, §5.2.6): the start sector, the sector count and flags.
+
+static size_t put_range(GuestChain& c, uint64_t sector, uint32_t num_sectors, uint32_t flags = 0) {
+    virtio_blk_discard_write_zeroes r{};
+    r.sector = sector;
+    r.num_sectors = num_sectors;
+    r.flags = flags;
+    size_t off = c.place(&r, sizeof(r));
+    c.add(off, sizeof(r), 0);
+    return off;
+}
+
+// fills the two sectors a range request names, so that a served request has
+// something to act on and a refused one leaves the pattern in place
+void ChainFixture::seed_range() {
+    std::vector<uint8_t> two(1024);
+    memcpy(two.data(), pattern.data(), 512);
+    fill_pattern(two.data() + 512, 512, 0x22);
+    ASSERT_EQ((ssize_t) two.size(), img.file->pwrite(two.data(), two.size(), CHAIN_SECTOR << 9));
+}
+
+TEST_F(ChainFixture, a_discard_punches_the_range_out_of_the_backend) {
+    seed_range();
+    GuestChain c;
+    put_header(c, VIRTIO_BLK_T_DISCARD);
+    put_range(c, CHAIN_SECTOR, 2);
+    size_t st = put_status(c);
+    c.finish();
+
+    uint32_t written = 0;
+    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written));
+    EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
+    EXPECT_EQ(1u, written);   // the status is the whole answer
+
+    uint8_t back[1024];
+    ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+    const uint8_t zeros[1024] = {};
+    EXPECT_EQ(0, memcmp(zeros, back, sizeof(back)));
+}
+
+TEST_F(ChainFixture, a_write_zeroes_zeroes_the_range_and_is_persisted_under_write_through) {
+    seed_range();
+    GuestChain c;
+    put_header(c, VIRTIO_BLK_T_WRITE_ZEROES);
+    put_range(c, CHAIN_SECTOR, 2);
+    size_t st = put_status(c);
+    c.finish();
+
+    test::BackendProbe backend(img.file);
+    uint32_t written = 0;
+    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, true, &backend));
+    EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
+    uint8_t back[1024];
+    ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+    const uint8_t zeros[1024] = {};
+    EXPECT_EQ(0, memcmp(zeros, back, sizeof(back)));
+    // zeroing lands data, so under write-through it is persisted before the
+    // completion, exactly as a WRITE is
+    EXPECT_EQ(1, backend.datasyncs.load());
+}
+
+// With the UNMAP flag the range is deallocated through trim() and so reads
+// back as zeros; the sector outside the range is untouched.
+TEST_F(ChainFixture, a_write_zeroes_with_the_unmap_flag_may_deallocate_the_range) {
+    seed_range();
+    GuestChain c;
+    put_header(c, VIRTIO_BLK_T_WRITE_ZEROES);
+    put_range(c, CHAIN_SECTOR, 1, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP);
+    size_t st = put_status(c);
+    c.finish();
+
+    uint32_t written = 0;
+    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written));
+    EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
+    uint8_t back[1024];
+    ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+    const uint8_t zeros[512] = {};
+    EXPECT_EQ(0, memcmp(zeros, back, 512));
+    // the sector outside the range keeps its data
+    std::vector<uint8_t> tail(512);
+    fill_pattern(tail.data(), tail.size(), 0x22);
+    EXPECT_EQ(0, memcmp(tail.data(), back + 512, 512));
+}
+
+// Where the backend cannot trim, the UNMAP flag is answered by clearing the
+// range in place: zero_range is not available on this backend either (the
+// probe answers ENOSYS to both), so the zeros are written, and under
+// write-through they are persisted like any other data.
+TEST_F(ChainFixture, a_write_zeroes_with_the_unmap_flag_clears_the_range_where_trim_is_unsupported) {
+    seed_range();
+    GuestChain c;
+    put_header(c, VIRTIO_BLK_T_WRITE_ZEROES);
+    put_range(c, CHAIN_SECTOR, 1, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP);
+    size_t st = put_status(c);
+    c.finish();
+
+    test::BackendProbe backend(img.file);
+    uint32_t written = 0;
+    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, true, &backend));
+    EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
+    uint8_t back[1024];
+    ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+    const uint8_t zeros[512] = {};
+    EXPECT_EQ(0, memcmp(zeros, back, 512));
+    std::vector<uint8_t> tail(512);
+    fill_pattern(tail.data(), tail.size(), 0x22);
+    EXPECT_EQ(0, memcmp(tail.data(), back + 512, 512));
+    EXPECT_EQ(1, backend.datasyncs.load());
+}
+
+// virtio 1.2 §5.2.6: a discard's flags are reserved and a write zeroes defines
+// UNMAP alone. A request carrying any other bit is one this device does not
+// support: answered UNSUPP, and the backend is left alone.
+TEST_F(ChainFixture, a_range_request_with_an_unsupported_flag_is_unsupported) {
+    struct Case {
+        uint32_t type;
+        uint32_t flags;
+        const char* what;
+    };
+    for (const Case& k : std::vector<Case>{
+             {VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP, "discard with UNMAP"},
+             {VIRTIO_BLK_T_DISCARD, 0x02, "discard with an undefined bit"},
+             {VIRTIO_BLK_T_WRITE_ZEROES, 0x02, "write zeroes with an undefined bit"},
+             {VIRTIO_BLK_T_WRITE_ZEROES, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP | 0x80000000,
+              "write zeroes with UNMAP and an undefined bit"},
+         }) {
+        seed_range();
+        GuestChain c;
+        put_header(c, k.type);
+        put_range(c, CHAIN_SECTOR, 1, k.flags);
+        size_t st = put_status(c);
+        c.finish();
+
+        uint32_t written = 0;
+        EXPECT_EQ(VIRTIO_BLK_S_UNSUPP, serve(c, false, &written)) << k.what;
+        EXPECT_EQ(VIRTIO_BLK_S_UNSUPP, *c.at(st)) << k.what;
+        uint8_t back[512];
+        ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+        EXPECT_EQ(0, memcmp(pattern.data(), back, sizeof(back))) << k.what;
+    }
+}
+
+// Without FEATURE_DISCARD_AS_ZEROES the device makes no promise about a
+// discarded range, so the UNMAP flag is not honoured with trim(): the range is
+// cleared in place, which also leaves zeros.
+TEST_F(ChainFixture, the_unmap_flag_clears_the_range_in_place_without_discard_as_zeroes) {
+    seed_range();
+    GuestChain c;
+    put_header(c, VIRTIO_BLK_T_WRITE_ZEROES);
+    put_range(c, CHAIN_SECTOR, 1, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP);
+    size_t st = put_status(c);
+    c.finish();
+
+    uint32_t written = 0;
+    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, false, nullptr, RING_NUM, true, false));
+    EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
+    uint8_t back[1024];
+    ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+    const uint8_t zeros[512] = {};
+    EXPECT_EQ(0, memcmp(zeros, back, 512));
+    std::vector<uint8_t> tail(512);
+    fill_pattern(tail.data(), tail.size(), 0x22);
+    EXPECT_EQ(0, memcmp(tail.data(), back + 512, 512));
+}
+
+TEST_F(ChainFixture, a_range_request_past_the_end_is_refused_and_leaves_the_data) {
+    seed_range();
+    GuestChain c;
+    put_header(c, VIRTIO_BLK_T_DISCARD);
+    put_range(c, (CHAIN_CAPACITY >> 9) - 1, 2);
+    size_t st = put_status(c);
+    c.finish();
+
+    uint32_t written = 0;
+    EXPECT_EQ(VIRTIO_BLK_S_IOERR, serve(c, false, &written));
+    EXPECT_EQ(VIRTIO_BLK_S_IOERR, *c.at(st));
+    uint8_t back[512];
+    ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+    EXPECT_EQ(0, memcmp(pattern.data(), back, sizeof(back)));
+}
+
+TEST_F(ChainFixture, a_discard_and_a_write_zeroes_on_a_read_only_device_are_refused) {
+    for (uint32_t type : std::vector<uint32_t>{VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_WRITE_ZEROES}) {
+        seed_range();
+        GuestChain c;
+        put_header(c, type);
+        put_range(c, CHAIN_SECTOR, 1);
+        size_t st = put_status(c);
+        c.finish();
+
+        uint32_t written = 0;
+        EXPECT_EQ(VIRTIO_BLK_S_IOERR, serve(c, true, &written)) << "type " << type;
+        EXPECT_EQ(VIRTIO_BLK_S_IOERR, *c.at(st));
+        uint8_t back[512];
+        ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+        EXPECT_EQ(0, memcmp(pattern.data(), back, sizeof(back)));
+    }
+}
+
+// The range is one fixed-size payload: a request that offers fewer or more
+// readable bytes names a range this engine cannot read, and a writable buffer
+// other than the status has no meaning for an operation that returns no data.
+TEST_F(ChainFixture, a_range_request_with_the_wrong_payload_is_refused) {
+    for (uint32_t bytes : std::vector<uint32_t>{8u, 24u}) {
+        GuestChain c;
+        put_header(c, VIRTIO_BLK_T_DISCARD);
+        std::vector<uint8_t> payload(bytes);
+        size_t off = c.place(payload.data(), payload.size());
+        c.add(off, bytes, 0);
+        size_t st = put_status(c);
+        c.finish();
+
+        uint32_t written = 0;
+        EXPECT_EQ(VIRTIO_BLK_S_IOERR, serve(c, false, &written)) << "bytes " << bytes;
+        EXPECT_EQ(VIRTIO_BLK_S_IOERR, *c.at(st));
+    }
+    {
+        GuestChain c;
+        put_header(c, VIRTIO_BLK_T_DISCARD);
+        put_range(c, CHAIN_SECTOR, 1);
+        size_t stray = c.place(nullptr, 512);
+        c.add(stray, 512, VRING_DESC_F_WRITE);
+        size_t st = put_status(c);
+        c.finish();
+
+        uint32_t written = 0;
+        EXPECT_EQ(VIRTIO_BLK_S_IOERR, serve(c, false, &written));
+        EXPECT_EQ(VIRTIO_BLK_S_IOERR, *c.at(st));
+    }
 }
 
 TEST_F(ChainFixture, a_write_carrying_no_payload_does_not_persist) {

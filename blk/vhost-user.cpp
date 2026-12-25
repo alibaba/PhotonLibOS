@@ -58,8 +58,8 @@ limitations under the License.
 // descriptors offered (VIRTIO_RING_F_INDIRECT_DESC) and walked once negotiated --
 // one table per descriptor, MAX_INDIRECT_ENTRIES deep, no nesting -- alongside
 // VIRTIO_BLK_F_SEG_MAX so the driver can learn the segment bound;
-// IN/OUT/FLUSH/GET_ID served; FEATURE_DISCARD/WRITE_ZEROES accepted in cfg
-// but not offered. Each queue serves on one vcpu -- the caller's, or a pool
+// IN/OUT/FLUSH/GET_ID/DISCARD/WRITE_ZEROES served; FEATURE_DISCARD is offered
+// only where IFile::trim can punch a hole (Linux), FEATURE_WRITE_ZEROES always. Each queue serves on one vcpu -- the caller's, or a pool
 // vcpu when BlkConfig::pool is set -- while the control plane (the accept and
 // message loops) stays on the caller's; what that split costs in synchronization
 // is documented at vq_stop/vq_drain and at the quiesced handlers. The virtio-blk
@@ -394,6 +394,10 @@ struct VhostUserDeviceImpl : IBlkDevice {
                                                                      // GET_PROTOCOL_FEATURES
         if (cfg.info.features & FEATURE_FLUSH)
             offer_features |= (1ULL << VIRTIO_BLK_F_FLUSH);
+        if (cfg.info.features & FEATURE_DISCARD)
+            offer_features |= (1ULL << VIRTIO_BLK_F_DISCARD);
+        if (cfg.info.features & FEATURE_WRITE_ZEROES)
+            offer_features |= (1ULL << VIRTIO_BLK_F_WRITE_ZEROES);
         if (read_only)
             offer_features |= (1ULL << VIRTIO_BLK_F_RO);
         // virtio 1.2 §5.2.3: offering F_MQ commits us to a truthful
@@ -431,7 +435,14 @@ struct VhostUserDeviceImpl : IBlkDevice {
         // detach is held by the peer and comes back only when it reconnects -- there is
         // nothing on this side for a later start() to harvest. shutdown() is detach(true)
         // plus unlinking the socket, i.e. it ends the session rather than refusing.
-        cfg.info.offered = FEATURE_FLUSH;
+        // discard needs IFile::trim, whose fallocate punch-hole exists on Linux only;
+        // zeroing has the portable spelling zero_fill() falls back to
+#ifdef __linux__
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES |
+                          FEATURE_WRITE_ZEROES;
+#else
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_WRITE_ZEROES;
+#endif
         cfg.info.backlog = BlkBacklog::PeerSide;
         cfg.info.shutdown_refusal = BlkShutdownRefusal::Disconnects;
         cfg.info.resize_effect = BlkResizeEffect::BestEffortNotify;
@@ -1189,7 +1200,7 @@ struct VhostUserDeviceImpl : IBlkDevice {
             // The descriptor's copy of the same word, so that get_info() reports what
             // the peer accepted rather than what we offered. Written here and nowhere
             // else: this is the only place the session learns the settled features.
-            cfg.info.negotiated = (f & (1ULL << VIRTIO_BLK_F_FLUSH)) ? FEATURE_FLUSH : 0;
+            cfg.info.negotiated = negotiated_features(f, cfg.info.features);
             // From the NEGOTIATED word, not from offer_features: if the frontend
             // masked bit 29 off we must keep the flags semantics. Deciding from
             // our own offer would have us read a used_event nobody wrote.
@@ -1213,6 +1224,9 @@ struct VhostUserDeviceImpl : IBlkDevice {
                 // which is the one that says whether it will send FLUSH.
                 vqs[i]->srv.write_through.store(!(negotiated & (1ULL << VIRTIO_BLK_F_FLUSH)),
                                                 std::memory_order_relaxed);
+                vqs[i]->srv.unmap_zeroes.store(negotiated_features(f, cfg.info.features) &
+                                                   FEATURE_DISCARD_AS_ZEROES,
+                                               std::memory_order_relaxed);
             }
             LOG_INFO("vhost-user negotiated features ", HEX(negotiated));
             // Ring enablement is tied to this bit: SET_VRING_ENABLE "should be sent
@@ -1755,6 +1769,18 @@ struct VhostUserDeviceImpl : IBlkDevice {
         // VIRTIO_BLK_SEG_MAX_ADVERTISED for why this is the entry cap minus two.
         bc->seg_max = VIRTIO_BLK_SEG_MAX_ADVERTISED;
         bc->num_queues = (uint16_t)nqueues;
+        // read only while the matching feature is offered (§5.2.4); one
+        // contiguous range per request, aligned to one sector
+        bc->max_discard_sectors = (offer_features & (1ULL << VIRTIO_BLK_F_DISCARD)) ?
+                                  VIRTIO_BLK_MAX_DISCARD_SECTORS : 0;
+        bc->max_discard_seg = 1;
+        bc->discard_sector_alignment = 1;
+        bc->max_write_zeroes_sectors = (offer_features & (1ULL << VIRTIO_BLK_F_WRITE_ZEROES)) ?
+                                       VIRTIO_BLK_MAX_WRITE_ZEROES_SECTORS : 0;
+        bc->max_write_zeroes_seg = 1;
+        // a write zeroes with the UNMAP flag deallocates through the backend's
+        // trim, where the backend has one; elsewhere it clears the range in place
+        bc->write_zeroes_may_unmap = (cfg.info.features & FEATURE_DISCARD_AS_ZEROES) ? 1 : 0;
     }
 
     int start(fs::IFile* bk, bool ownership) override {
@@ -1843,6 +1869,7 @@ struct VhostUserDeviceImpl : IBlkDevice {
             // arrive. Being wrong here costs a sync per write until SET_FEATURES
             // re-derives it; defaulting the other way would cost durability.
             q->srv.write_through.store(true, std::memory_order_relaxed);
+            q->srv.unmap_zeroes.store(false, std::memory_order_relaxed);
             q->x.enabled.store(false, std::memory_order_relaxed);
         }
     }

@@ -83,6 +83,8 @@ namespace blk {
 #define F_BLK_RO        (1ULL << 5)
 #define F_BLK_SIZE      (1ULL << 6)
 #define F_BLK_FLUSH     (1ULL << 9)
+#define F_BLK_DISCARD   (1ULL << 13)
+#define F_BLK_WRITE_ZEROES (1ULL << 14)
 // virtio 1.2 §5.2.3: bit 12. §5.2.4 makes virtio_blk_config::num_queues
 // meaningful only when this is set, so the two are asserted together below.
 #define F_BLK_MQ        (1ULL << 12)
@@ -99,10 +101,13 @@ namespace blk {
 #define F_RING_EVENT_IDX  (1ULL << 29)
 // vhost-user protocol feature constants are in vhost-user-wire.h
 struct blk_outhdr { uint32_t type, ioprio; uint64_t sector; };
-struct blk_config { uint64_t capacity; uint32_t size_max, seg_max;
+struct __attribute__((packed)) blk_config { uint64_t capacity; uint32_t size_max, seg_max;
                     uint16_t cyl; uint8_t heads, sectors; uint32_t blk_size;
                     uint8_t topology[8]; uint8_t wce, unused;
-                    uint16_t num_queues; };
+                    uint16_t num_queues;
+                    uint32_t max_discard_sectors, max_discard_seg, discard_sector_alignment;
+                    uint32_t max_write_zeroes_sectors, max_write_zeroes_seg;
+                    uint8_t write_zeroes_may_unmap; uint8_t unused1[3]; };
 // Deliberately NOT the device's virtio_blk_config (sharing it is how a suite
 // becomes self-consistently wrong), so this models only the prefix the mock
 // reads: capacity at 0, blk_size at 20 and num_queues at 34. The device's
@@ -111,7 +116,10 @@ struct blk_config { uint64_t capacity; uint32_t size_max, seg_max;
 // after it, which is easy to miscompute by hand. Pinned so that reading any
 // LATER field from this mock cannot silently land on the wrong bytes.
 static_assert(offsetof(blk_config, capacity) == 0 && offsetof(blk_config, blk_size) == 20 &&
-              offsetof(blk_config, num_queues) == 34,
+              offsetof(blk_config, num_queues) == 34 &&
+              offsetof(blk_config, max_discard_sectors) == 36 &&
+              offsetof(blk_config, max_write_zeroes_sectors) == 48 &&
+              offsetof(blk_config, write_zeroes_may_unmap) == 56 && sizeof(blk_config) == 60,
               "mock blk_config offsets must match virtio_blk_config for the fields it reads");
 struct vdesc { uint64_t addr; uint32_t len; uint16_t flags, next; };
 #define DESC_F_NEXT 1
@@ -750,6 +758,25 @@ struct MockFrontend {
         blk_config bc;
         memcpy(&bc, r.payload.config.region, sizeof(bc));
         return bc.seg_max;
+    }
+
+    // the discard / write zeroes limits, read the same way: guarded by their
+    // features (§5.2.4), so a device that offers neither has to keep them 0
+    void config_discard(uint32_t* max_discard, uint32_t* alignment, uint32_t* max_write_zeroes,
+                        uint8_t* may_unmap) {
+        vhost_user_msg m, r;
+        memset(&m, 0, sizeof(m));
+        m.request = VHOST_USER_GET_CONFIG;
+        m.size = offsetof(vhost_user_config, region) + sizeof(blk_config);
+        m.payload.config.offset = 0;
+        m.payload.config.size = sizeof(blk_config);
+        if (!transact(&m, &r)) return;
+        blk_config bc;
+        memcpy(&bc, r.payload.config.region, sizeof(bc));
+        *max_discard = bc.max_discard_sectors;
+        *alignment = bc.discard_sector_alignment;
+        *max_write_zeroes = bc.max_write_zeroes_sectors;
+        *may_unmap = bc.write_zeroes_may_unmap;
     }
 
     // size_max sits next to seg_max in the same struct, and this reads it for the same
@@ -1613,6 +1640,13 @@ TEST_F(VhostUserTest, config_validation) {
     EXPECT_EQ(nullptr, ctl->new_device(bad));
     EXPECT_EQ(EINVAL, errno);
 
+    // a discard that reads back as zeros is a property of a discard
+    bad = cfg;
+    bad.info.features = FEATURE_FLUSH | FEATURE_DISCARD_AS_ZEROES;
+    errno = 0;
+    EXPECT_EQ(nullptr, ctl->new_device(bad));
+    EXPECT_EQ(EINVAL, errno);
+
     bad = cfg;
     bad.info.size = 513;
     errno = 0;
@@ -1701,26 +1735,111 @@ TEST_F(VhostUserTest, capabilities_descriptor) {
     // avail backlog is what wait_pending controls
     EXPECT_EQ(false, i.detach_no_wait);
 
-    // This transport's virtio command set serves IN/OUT/FLUSH/GET_ID, so FLUSH is all it
-    // can offer -- and it accepts the other two in a config without serving them. That
-    // gap is the point of keeping `offered` independent of what was requested.
-    EXPECT_EQ(FEATURE_FLUSH, i.offered);
+    // FLUSH is what was asked for; discard with its read-zero guarantee and write
+    // zeroes are served by the shared engine too and offered on this platform, so
+    // `offered` names all four
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, i.offered);
     EXPECT_EQ(0ull, i.negotiated);   // no frontend has settled anything yet
 }
 
-// The requested/offered split as a caller sees it: asking for DISCARD and WRITE_ZEROES
-// is accepted at construction, and the descriptor is what says they will not be served.
-TEST_F(VhostUserTest, offered_exposes_requests_the_transport_cannot_honour) {
+// DISCARD and WRITE_ZEROES are served by the shared engine and offered when asked
+// for, so nothing a caller asks for is left outside `offered` on this platform.
+TEST_F(VhostUserTest, discard_and_write_zeroes_are_offered_when_asked_for) {
+    VhostUserController::Config cfg(make_info());
+    cfg.sock_path = SOCK_PATH;
+    cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+    auto dev = ctl->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    const BlkDevInfo& i = dev->get_info();
+    EXPECT_EQ(cfg.info.features, i.offered & cfg.info.features);
+    EXPECT_EQ(0ull, i.features & ~i.offered);
+}
+
+// The limits a frontend reads before it may send a discard or a write zeroes
+// are published in the config space only while the matching feature is offered,
+// and a frontend that accepts the features settles them in the descriptor.
+TEST_F(VhostUserTest, discard_and_write_zeroes_are_published_and_negotiated) {
+    test::BackendProbe probe(file);
+    VhostUserController::Config cfg(make_info());
+    cfg.sock_path = SOCK_PATH;
+    cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+    auto dev = ctl->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    uint32_t max_discard = 0, alignment = 0, max_write_zeroes = 0;
+    uint8_t may_unmap = 0;
+    int rc = run_frontend([&](MockFrontend& fe) -> int {
+        if (!fe.connect_to(SOCK_PATH)) return ECONNREFUSED;
+        fe.config_discard(&max_discard, &alignment, &max_write_zeroes, &may_unmap);
+        if (!fe.negotiate(false)) return EPROTO;
+        if (!(fe.features & (F_BLK_DISCARD | F_BLK_WRITE_ZEROES))) return EPROTONOSUPPORT;
+        return 0;
+    });
+    ASSERT_EQ(0, rc);
+    // 2^22 sectors = 2 GiB per request, the engine's VIRTIO_BLK_MAX_*_SECTORS
+    EXPECT_EQ(1u << 22, max_discard);
+    EXPECT_EQ(1u, alignment);
+    EXPECT_EQ(1u << 22, max_write_zeroes);
+    EXPECT_EQ(1, may_unmap);   // discard is offered, so write zeroes may unmap
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, dev->get_info().negotiated);
+}
+
+// discard without the read-zero guarantee: the feature bit is offered and settled,
+// but write_zeroes_may_unmap stays 0, so a driver never turns a zeroing into a
+// deallocation it is not promised the result of.
+TEST_F(VhostUserTest, discard_without_discard_as_zeroes_publishes_no_unmap) {
+    test::BackendProbe probe(file);
     VhostUserController::Config cfg(make_info());
     cfg.sock_path = SOCK_PATH;
     cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
     auto dev = ctl->new_device(cfg);
-    ASSERT_NE(nullptr, dev);   // accepted: validate_info checks geometry, not features
+    ASSERT_NE(nullptr, dev);
     DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
     const BlkDevInfo& i = dev->get_info();
-    EXPECT_EQ(FEATURE_FLUSH, i.offered);
-    EXPECT_EQ(cfg.info.features, i.features);   // the request is recorded, not rewritten
-    EXPECT_EQ(FEATURE_DISCARD | FEATURE_WRITE_ZEROES, i.features & ~i.offered);
+    EXPECT_TRUE(i.offered & FEATURE_DISCARD_AS_ZEROES);   // the platform can serve it
+    EXPECT_EQ(0ull, i.features & FEATURE_DISCARD_AS_ZEROES);   // but it was not asked for
+
+    uint32_t max_discard = 0, alignment = 0, max_write_zeroes = 0;
+    uint8_t may_unmap = 1;
+    int rc = run_frontend([&](MockFrontend& fe) -> int {
+        if (!fe.connect_to(SOCK_PATH)) return ECONNREFUSED;
+        fe.config_discard(&max_discard, &alignment, &max_write_zeroes, &may_unmap);
+        if (!fe.negotiate(false)) return EPROTO;
+        return 0;
+    });
+    ASSERT_EQ(0, rc);
+    EXPECT_NE(0u, max_discard);
+    EXPECT_EQ(0, may_unmap);
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES, dev->get_info().negotiated);
+}
+
+// Without the features, the limits stay 0: a frontend reading them anyway must
+// not take a stale offer for one.
+TEST_F(VhostUserTest, discard_limits_stay_zero_without_the_features) {
+    test::BackendProbe probe(file);
+    VhostUserController::Config cfg(make_info());
+    cfg.sock_path = SOCK_PATH;
+    auto dev = ctl->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    uint32_t max_discard = 1, alignment = 1, max_write_zeroes = 1;
+    uint8_t may_unmap = 1;
+    int rc = run_frontend([&](MockFrontend& fe) -> int {
+        if (!fe.connect_to(SOCK_PATH)) return ECONNREFUSED;
+        fe.config_discard(&max_discard, &alignment, &max_write_zeroes, &may_unmap);
+        return 0;
+    });
+    ASSERT_EQ(0, rc);
+    EXPECT_EQ(0u, max_discard);
+    EXPECT_EQ(0u, max_write_zeroes);
+    EXPECT_EQ(0, may_unmap);
 }
 
 // blk.h's start() contract, the half test::CountingFile exists to witness: an OWNED
@@ -2120,7 +2239,8 @@ TEST_F(VhostUserTest, declining_flush_puts_the_device_in_write_through) {
     // are two fields rather than one: this transport still OFFERS FLUSH, while what the
     // frontend accepted is a subset that excludes it. A caller that could read only the
     // request or only the offer would conclude the device is in write-back.
-    EXPECT_EQ(FEATURE_FLUSH, dev->get_info().offered);
+    // `offered` names what this platform serves, not what this frontend declined.
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, dev->get_info().offered);
     EXPECT_EQ(0ull, dev->get_info().negotiated);
     EXPECT_EQ(0, verify_backend(1 << 20, wbuf));
     // no FLUSH was sent, so the only thing that could have asked for this sync is

@@ -66,8 +66,8 @@ limitations under the License.
 // than one, split ring only (no RING_PACKED -- not offered, so the driver must not
 // use it), indirect descriptors implemented in the shared engine but NOT offered
 // here, with the three reasons at offer_features, IN/OUT/FLUSH/GET_ID requests, FEATURE_FLUSH +
-// read_only + logical block size; FEATURE_DISCARD/WRITE_ZEROES are accepted in
-// cfg.info.features but not offered yet. Serving runs on the caller's vcpu
+// read_only + logical block size; FEATURE_DISCARD is offered only where IFile::trim
+// can punch a hole (Linux), FEATURE_WRITE_ZEROES always. Serving runs on the caller's vcpu
 // unless BlkConfig::pool names one, in which case each queue's loop coroutine
 // is migrated into it. All virtio fields are little-endian (VERSION_1) and
 // this file, like nbd/tcmu/ublk, assumes an LE host (x86_64/aarch64).
@@ -932,6 +932,10 @@ struct VduseDeviceImpl : IBlkDevice {
                          (1ULL << VIRTIO_BLK_F_BLK_SIZE);
         if (cfg.info.features & FEATURE_FLUSH)
             offer_features |= (1ULL << VIRTIO_BLK_F_FLUSH);
+        if (cfg.info.features & FEATURE_DISCARD)
+            offer_features |= (1ULL << VIRTIO_BLK_F_DISCARD);
+        if (cfg.info.features & FEATURE_WRITE_ZEROES)
+            offer_features |= (1ULL << VIRTIO_BLK_F_WRITE_ZEROES);
         if (read_only)
             offer_features |= (1ULL << VIRTIO_BLK_F_RO);
         // virtio 1.2 §5.2.3: offering F_MQ commits us to a truthful
@@ -942,7 +946,6 @@ struct VduseDeviceImpl : IBlkDevice {
         // the device is multiqueue.
         if (nqueues >= 2)
             offer_features |= (1ULL << VIRTIO_BLK_F_MQ);
-        // FEATURE_DISCARD / FEATURE_WRITE_ZEROES: accepted but not offered yet
         vqs.reserve(nqueues);
         for (uint32_t i = 0; i < nqueues; i++) {
             auto* q = new Vq;
@@ -969,7 +972,14 @@ struct VduseDeviceImpl : IBlkDevice {
         // adopt then succeeds with a capacity other than the one the guest already has,
         // and the guest keeps its own. The descriptor says so instead of leaving it to be
         // discovered.
-        cfg.info.offered = FEATURE_FLUSH;
+        // discard needs IFile::trim, whose fallocate punch-hole exists on Linux only;
+        // zeroing has the portable spelling zero_fill() falls back to
+#ifdef __linux__
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES |
+                          FEATURE_WRITE_ZEROES;
+#else
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_WRITE_ZEROES;
+#endif
         cfg.info.backlog = BlkBacklog::KernelSide;
         cfg.info.shutdown_refusal = BlkShutdownRefusal::RefusesWhenAttached;
         cfg.info.resize_effect = BlkResizeEffect::BestEffortNotify;
@@ -999,7 +1009,7 @@ struct VduseDeviceImpl : IBlkDevice {
     // the three this transport offers.
     void publish_negotiated(uint64_t f) {
         negotiated = f;
-        cfg.info.negotiated = (f & (1ULL << VIRTIO_BLK_F_FLUSH)) ? FEATURE_FLUSH : 0;
+        cfg.info.negotiated = negotiated_features(f, cfg.info.features);
     }
 
     // Always nullptr: the /dev/vdX is created by an EXTERNAL consumer (`vdpa dev
@@ -1124,6 +1134,9 @@ struct VduseDeviceImpl : IBlkDevice {
                         // word is known; the engine only acts on the decision.
                         vqs[i]->srv.write_through.store(!(negotiated & (1ULL << VIRTIO_BLK_F_FLUSH)),
                                                         std::memory_order_relaxed);
+                        vqs[i]->srv.unmap_zeroes.store(negotiated_features(negotiated, cfg.info.features) &
+                                                           FEATURE_DISCARD_AS_ZEROES,
+                                                       std::memory_order_relaxed);
                     }
                 }
             }
@@ -2205,6 +2218,18 @@ struct VduseDeviceImpl : IBlkDevice {
         // deliberate, and it is what this suite's full regression checks.
         bc->seg_max = VIRTIO_BLK_SEG_MAX_ADVERTISED;
         bc->num_queues = (uint16_t)nqueues;
+        // read only while the matching feature is offered (§5.2.4); one
+        // contiguous range per request, aligned to one sector
+        bc->max_discard_sectors = (offer_features & (1ULL << VIRTIO_BLK_F_DISCARD)) ?
+                                  VIRTIO_BLK_MAX_DISCARD_SECTORS : 0;
+        bc->max_discard_seg = 1;
+        bc->discard_sector_alignment = 1;
+        bc->max_write_zeroes_sectors = (offer_features & (1ULL << VIRTIO_BLK_F_WRITE_ZEROES)) ?
+                                       VIRTIO_BLK_MAX_WRITE_ZEROES_SECTORS : 0;
+        bc->max_write_zeroes_seg = 1;
+        // a write zeroes with the UNMAP flag deallocates through the backend's
+        // trim, where the backend has one; elsewhere it clears the range in place
+        bc->write_zeroes_may_unmap = (cfg.info.features & FEATURE_DISCARD_AS_ZEROES) ? 1 : 0;
     }
 
     int create_dev() {
@@ -2822,6 +2847,9 @@ struct VduseDeviceImpl : IBlkDevice {
                                                 std::memory_order_relaxed);
                 vqs[i]->srv.write_through.store(!(negotiated & (1ULL << VIRTIO_BLK_F_FLUSH)),
                                                 std::memory_order_relaxed);
+                vqs[i]->srv.unmap_zeroes.store(negotiated_features(negotiated, cfg.info.features) &
+                                                   FEATURE_DISCARD_AS_ZEROES,
+                                               std::memory_order_relaxed);
             }
         }
         // EVERY queue, not just queue 0: an adopted device receives no further

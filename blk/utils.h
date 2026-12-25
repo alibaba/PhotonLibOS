@@ -93,6 +93,11 @@ int validate_info(const BlkDevInfo& info, bool virtio);
 // Linux-only even though its WRITE_ZEROES one, served by this helper, does not.
 int zero_fill(fs::IFile* backend, uint64_t off, uint64_t len);
 
+// The sector ranges one discard or write zeroes request may name, as published in
+// virtio_blk_config when the matching feature is offered (in 512-byte sectors).
+static constexpr uint32_t VIRTIO_BLK_MAX_DISCARD_SECTORS = 1u << 22;
+static constexpr uint32_t VIRTIO_BLK_MAX_WRITE_ZEROES_SECTORS = 1u << 22;
+
 // Take the exclusive lock for `name` inside the lock dir, creating the dir and the
 // file as needed. *fd_out receives the fd to keep for the lifetime of the serving
 // session. `dir` is never null or empty: no controller has a default directory, so
@@ -540,10 +545,30 @@ struct GenlSock {
 // which is exactly what the two virtio transports did not do before.
 #define VIRTIO_BLK_F_MQ      12
 
+#define VIRTIO_BLK_F_DISCARD       13
+#define VIRTIO_BLK_F_WRITE_ZEROES   14
+
+// The FEATURE_* bits in force once a frontend accepted the virtio feature word
+// `f`: each maps to the one request type it gates.
+// `requested` is the device's cfg.info.features: virtio-blk has one bit for
+// discard, so whether a discard reads back as zeros is the device's own
+// claim, settled when the frontend accepts that bit.
+inline uint64_t negotiated_features(uint64_t f, uint64_t requested) {
+    uint64_t discard = (f & (1ULL << VIRTIO_BLK_F_DISCARD)) ? FEATURE_DISCARD : 0;
+    return ((f & (1ULL << VIRTIO_BLK_F_FLUSH)) ? FEATURE_FLUSH : 0) | discard |
+           ((discard && (requested & FEATURE_DISCARD_AS_ZEROES)) ? FEATURE_DISCARD_AS_ZEROES : 0) |
+           ((f & (1ULL << VIRTIO_BLK_F_WRITE_ZEROES)) ? FEATURE_WRITE_ZEROES : 0);
+}
+
 #define VIRTIO_BLK_T_IN     0
 #define VIRTIO_BLK_T_OUT    1
 #define VIRTIO_BLK_T_FLUSH  4
 #define VIRTIO_BLK_T_GET_ID 8
+#define VIRTIO_BLK_T_DISCARD 11
+#define VIRTIO_BLK_T_WRITE_ZEROES 13
+
+// flags of a discard / write zeroes request
+#define VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP 0x00000001
 
 // the width of the field VIRTIO_BLK_T_GET_ID fills, and so the number of bytes
 // a device writes for it however short the serial is: the tail is NUL, not
@@ -664,6 +689,14 @@ static_assert(offsetof(virtio_blk_config, max_discard_sectors) == 36, "virtio_bl
 static_assert(offsetof(virtio_blk_config, write_zeroes_may_unmap) == 56, "virtio_blk_config write-zeroes offset");
 static_assert(sizeof(virtio_blk_config) == 60, "virtio_blk_config size");
 
+// the payload of a VIRTIO_BLK_T_DISCARD or VIRTIO_BLK_T_WRITE_ZEROES request,
+// readable for the device, after the header
+struct __attribute__((packed)) virtio_blk_discard_write_zeroes {
+    uint64_t sector;       // first sector, 512 bytes each
+    uint32_t num_sectors;
+    uint32_t flags;
+};
+
 struct virtio_blk_outhdr {
     uint32_t type;
     uint32_t ioprio;
@@ -772,8 +805,8 @@ using VirtioBlkTranslate = TempDelegate<void*, uint64_t, size_t, bool>;
 // A refusal is written into the status byte whenever the chain was walked to its
 // end, so the driver is told instead of being left with whatever it put there.
 uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_through,
-                               bool allow_indirect, const char* serial, const char* tag,
-                               const vring_desc* desc, uint16_t head,
+                               bool unmap_zeroes, bool allow_indirect, const char* serial,
+                               const char* tag, const vring_desc* desc, uint16_t head,
                                uint32_t ring_num, uint64_t capacity,
                                VirtioBlkTranslate translate, uint32_t* written);
 
@@ -1000,6 +1033,9 @@ public:
     // transport that never derives this is slow, whereas one that defaults the
     // other way is lossy, and the slow one is the one a test notices.
     std::atomic<bool> write_through{true};
+    // whether a discarded range is promised to read back as zeros (FEATURE_DISCARD_AS_ZEROES
+    // negotiated): only then does a write zeroes with the UNMAP flag deallocate the range
+    std::atomic<bool> unmap_zeroes{false};
     // VIRTIO_RING_F_EVENT_IDX state, per queue. Set by the transport from the
     // NEGOTIATED features, never from what we offered: if the peer masks bit 29
     // off we must fall back to the flags semantics, and deciding from our own

@@ -50,6 +50,7 @@ limitations under the License.
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <limits.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -1294,6 +1295,10 @@ struct TcmuServer {
         buf[1] = 0xB2;
         put_be16(buf + 2, 4);                // page length 4 -> total 8
         buf[5] = 0x80 | 0x40;                // LBPU | LBPWS
+        // LBPRZ (bit 2) answers the same question as RC16 byte 14: reads after an
+        // unmap return zeros only while FEATURE_DISCARD_AS_ZEROES is in force
+        if (features & FEATURE_DISCARD_AS_ZEROES)
+            buf[5] |= 0x04;
         return 8;
     }
 
@@ -1327,7 +1332,9 @@ struct TcmuServer {
             put_be64(buf, last);
             put_be32(buf + 8, block_size);
             if (features & FEATURE_DISCARD)
-                buf[14] = 0xC0;   // LBPME | LBPRZ
+                buf[14] = 0x80;   // LBPME
+            if (features & FEATURE_DISCARD_AS_ZEROES)
+                buf[14] |= 0x40;  // LBPRZ
             iovector_view(iov, iov_cnt).memcpy_from(buf, 32);
         } else {
             uint8_t buf[8] = {};
@@ -1670,7 +1677,15 @@ struct TcmuServer {
             set_status(ent, SAM_GOOD);
             return;
         }
-        if (ndob || data_len == 0 || iovector_view(iov, iov_cnt).is_zero()) {
+        // The data-out buffer is one logical block, and that is checked before
+        // the zero shortcut: a short buffer that happens to hold zeros only is
+        // not a block of zeros, and clearing the range on it would read a
+        // block this device never received.
+        if (!ndob && data_len != block_size) {
+            set_sense(ent, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+            return;
+        }
+        if (ndob || iovector_view(iov, iov_cnt).is_zero()) {
             if (zero_fill(backend, off, len) < 0) {
                 set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
                 return;
@@ -1705,10 +1720,31 @@ struct TcmuServer {
                 set_status(ent, SAM_GOOD);
             return;
         }
-        // recognized command but an unsupported (non-zero) pattern: report an
-        // invalid field, not an unknown opcode; the initiator falls back to
-        // plain writes either way
-        set_sense(ent, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+        // A data-out block that is not all zeros is repeated over the range. The
+        // block arrives in the initiator's iovecs, possibly split over several of
+        // them; those entries are laid out again and again into one array, filled
+        // once, and each pwritev writes a prefix of it holding a whole number of
+        // blocks. Nothing of the block is copied. Durability follows the gate above,
+        // and for the same reason: no FUA exists for this command, so write_through
+        // alone decides whether this GOOD has to be a durable one.
+        struct iovec vec[IOV_MAX];
+        uint32_t per_call = IOV_MAX / iov_cnt;   // whole blocks per pwritev
+        for (uint32_t b = 0; b < per_call; b++)
+            memcpy(vec + b * iov_cnt, iov, iov_cnt * sizeof(struct iovec));
+        for (uint64_t left = nblocks; left > 0;) {
+            uint32_t n = std::min<uint64_t>(left, per_call);
+            ssize_t w = backend->pwritev(vec, n * iov_cnt, off);
+            if (w != (ssize_t)(n * block_size)) {
+                set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
+                return;
+            }
+            off += n * block_size;
+            left -= n;
+        }
+        if (write_through && backend->fdatasync() < 0)
+            set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
+        else
+            set_status(ent, SAM_GOOD);
     }
 };
 
@@ -2021,7 +2057,8 @@ struct TcmuDeviceImpl : IBlkDevice {
         // runs. That rmdir's EBUSY (destroy_backstore) therefore fires only for a LUN an
         // EXTERNAL initiator attached, which shutdown() neither owns nor disconnects --
         // so the refusal is real but covers only that external case, not the owned LUN.
-        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES |
+                          FEATURE_WRITE_ZEROES;
         cfg.info.backlog = BlkBacklog::KernelSide;
         cfg.info.shutdown_refusal = BlkShutdownRefusal::Disconnects;
         cfg.info.resize_effect = BlkResizeEffect::NotifiedOrFailed;
