@@ -435,16 +435,10 @@ if (PHOTON_BUILD_TESTING)
     add_library(ci-tools STATIC test/ci-tools.cpp)
     target_include_directories(ci-tools PRIVATE include)
 
-<<<<<<< HEAD
-    link_libraries(${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES} ci-tools)
-=======
-    link_libraries(ci-tools)
-    include_directories(${CURL_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
-    # Every test uses gtest and the gflags-based ci-tools, and some use curl;
-    # the system libraries (pthread, dl, rt) are what photon_shared used to
-    # propagate, and ci-tools calls pthread_setaffinity_np() itself.
-    link_libraries(${GOOGLETEST_LIBRARIES} ${GFLAGS_LIBRARIES} ${CURL_LIBRARIES} ${PHOTON_SYSTEM_DEPS})
->>>>>>> b89595b ([Backport][0.10 to 0.9] | build: link the shared library's dependencies privately (#1859) (#1861) (#1872))
+    # The tests use gtest and the gflags-based ci-tools, and some use curl;
+    # photon_shared no longer propagates its dependencies. The system libraries
+    # (pthread, dl, rt) come after ci-tools, which calls pthread_setaffinity_np().
+    link_libraries(${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES} ci-tools ${CURL_LIBRARIES} ${PHOTON_SYSTEM_DEPS})
 
     add_subdirectory(common/checksum/test)
     add_subdirectory(common/test)
