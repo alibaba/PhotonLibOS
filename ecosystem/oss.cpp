@@ -574,26 +574,12 @@ class FilteredResolver : public photon::net::Resolver {
 
   explicit FilteredResolver(Delegate<bool, photon::net::IPAddr> filter) : filter(filter) {}
 
-<<<<<<< HEAD
-  photon::net::IPAddr resolve(std::string_view host) override {
-    return inner->resolve_filter(host, filter);
-  }
-  // The HTTP client only calls resolve(); enforce the same filter here.
-  photon::net::IPAddr resolve_filter(std::string_view host, Delegate<bool, photon::net::IPAddr>) override {
-    return inner->resolve_filter(host, filter);
-=======
   photon::net::IPAddr resolve(std::string_view host, photon::Timeout timeout = {}) override {
-    errno = 0;
-    auto* resolver = inner.get();
-    if (!resolver)
-      LOG_ERROR_RETURN(errno ? errno : ENOMEM, photon::net::IPAddr(),
-                       "failed to create the filtered OSS resolver");
-    return resolver->resolve_filter(host, filter, timeout);
+    return inner->resolve_filter(host, filter, timeout);
   }
   photon::net::IPAddr resolve_filter(std::string_view host, Delegate<bool, photon::net::IPAddr>,
                                     photon::Timeout timeout = {}) override {
-    return resolve(host, timeout);
->>>>>>> 60c4583 (fix(http): honor the request deadline during DNS resolution (#1842) (#1865))
+    return inner->resolve_filter(host, filter, timeout);
   }
   void discard_cache(std::string_view host, photon::net::IPAddr ip) override {
     inner->discard_cache(host, ip);

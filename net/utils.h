@@ -157,13 +157,8 @@ class Resolver : public Object {
 public:
     // When failed, return an Undefined IPAddr
     // Normally dns servers return multiple ips in random order, choosing the first one should suffice.
-<<<<<<< HEAD
-    virtual IPAddr resolve(std::string_view host) = 0;
-    void resolve(std::string_view host, Delegate<void, IPAddr> func) { func(resolve(host)); }
-=======
     virtual IPAddr resolve(std::string_view host, Timeout timeout = {}) = 0;
-    void resolve(std::string_view host, TempDelegate<void, IPAddr> func) { func(resolve(host)); }
->>>>>>> 60c4583 (fix(http): honor the request deadline during DNS resolution (#1842) (#1865))
+    void resolve(std::string_view host, Delegate<void, IPAddr> func) { func(resolve(host)); }
     // If filter callback returns false, the IP will be abandoned.
     virtual IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr> filter,
                                   Timeout timeout = {}) = 0;
