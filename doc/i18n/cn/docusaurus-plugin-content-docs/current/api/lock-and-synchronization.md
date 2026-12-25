@@ -137,9 +137,9 @@ public:
 2. 竞争路径：多次 `thread_yield()` 重试。
 3. 仍竞争：把当前协程推入等待队列，调用 `thread_usleep_defer()`，在不需要额外上下文切换的情况下释放内部 spinlock。
 
-### 基于 defer 的睡眠时解锁
+### 条件变量
 
-`thread_usleep_defer(timeout, defer, arg)` 在上下文切换后立即执行 `defer` 回调。这正是 `mutex::unlock()` 能在协程进入睡眠时释放内部 spinlock 的原因 —— 不需要经过调度器的额外往返。
+等待者先入队，再发布 `SLEEPING` 状态。通知方原子读取队头，队列为空时可直接返回。若队列非空，通知方获取队列锁并重新读取队头后，才能访问等待者。
 
 ### 非对称 spinlock
 
