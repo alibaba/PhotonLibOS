@@ -70,12 +70,19 @@ public:
 };
 
 ISocketStream* PooledDialer::dial(std::string_view host, uint16_t port, bool secure, uint64_t timeout) {
+<<<<<<< HEAD
     LOG_DEBUG("Dial to ` `", host, port);
     std::string strhost(host);
     auto ipaddr = resolver->resolve(strhost.c_str());
     if (ipaddr.undefined()) {
         LOG_ERROR_RETURN(ENOENT, nullptr, "DNS resolve failed, name = `", host)
     }
+=======
+    LOG_DEBUG("Dialing to `:`", host, port);
+    auto ipaddr = resolver->resolve(host, Timeout(timeout));
+    if (ipaddr.undefined())
+        LOG_ERRNO_RETURN(0, nullptr, "DNS resolve failed, name = `", host);
+>>>>>>> 762afe4 ([Backport][0.9 to 0.8] | | fix(http): honor the request deadline during DNS resolution (#1842) (#1865) (#1871) (#1874))
 
     EndPoint ep(ipaddr, port);
     LOG_DEBUG("Connecting ` ssl: `", ep, secure);
