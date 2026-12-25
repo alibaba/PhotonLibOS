@@ -1665,7 +1665,7 @@ public:
     std::vector<std::string> auth;
     int calls = 0;
     StringSocketStream* last = nullptr;
-    ISocketStream* dial(const DialTarget& target, uint64_t) override {
+    ISocketStream* dial(const DialTarget& target, photon::Timeout) override {
         auth.emplace_back(target.proxy_auth);
         last = new_string_socket_stream();
         last->set_input(calls < (int)responses.size() ? responses[calls] :
@@ -1757,7 +1757,7 @@ public:
     BodyCleanupState* state;
 
     explicit BodyCleanupDialer(BodyCleanupState* state) : state(state) {}
-    ISocketStream* dial(const DialTarget&, uint64_t) override {
+    ISocketStream* dial(const DialTarget&, photon::Timeout) override {
         return new BodyCleanupStream(state);
     }
 };
@@ -2089,11 +2089,11 @@ TEST(http_client, dialer_injection) {
         int dials = 0;
         bool saw_proxy = false, saw_secure = false;
         ~CountingDialer() override { delete cli; }
-        ISocketStream* dial(const DialTarget& t, uint64_t timeout) override {
+        ISocketStream* dial(const DialTarget& t, photon::Timeout timeout) override {
             dials++;
             saw_proxy = t.via_proxy();
             saw_secure = t.secure;
-            cli->timeout(timeout);
+            cli->timeout(timeout.timeout());
             IPAddr addr("127.0.0.1");   // no DNS in this test dialer
             return cli->connect(EndPoint(addr, t.port));
         }
@@ -2129,11 +2129,12 @@ public:
         delete inner;
         if (destroyed) ++*destroyed;
     }
-    IPAddr resolve(std::string_view host) override {
-        return inner->resolve_filter(host, filter);
+    IPAddr resolve(std::string_view host, photon::Timeout timeout = {}) override {
+        return inner->resolve_filter(host, filter, timeout);
     }
-    IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr>) override {
-        return inner->resolve_filter(host, filter);
+    IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr>,
+                          photon::Timeout timeout = {}) override {
+        return inner->resolve_filter(host, filter, timeout);
     }
     void discard_cache(std::string_view host, IPAddr ip) override {
         inner->discard_cache(host, ip);
@@ -2274,8 +2275,8 @@ TEST(http_client, owned_resolver_last_request_lease_reclaims_on_owner) {
             : TestFilteredResolver({nullptr, &resolve_filter_accept_all}, destroyed),
               entered(entered), release(release) {}
         ~BlockingResolver() override { EXPECT_EQ(owner, photon::get_vcpu()); }
-        IPAddr resolve(std::string_view host) override {
-            auto result = inner->resolve(host);
+        IPAddr resolve(std::string_view host, photon::Timeout timeout = {}) override {
+            auto result = inner->resolve(host, timeout);
             entered->signal(1);
             release->wait(1);
             return result;
@@ -2364,7 +2365,7 @@ TEST(http_client, cross_vcpu_client_destruction) {
             inner.reset();
             ++*retired;
         }
-        ISocketStream* dial(const DialTarget& target, uint64_t timeout) override {
+        ISocketStream* dial(const DialTarget& target, photon::Timeout timeout) override {
             return inner->dial(target, timeout);
         }
     };
