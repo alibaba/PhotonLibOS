@@ -2373,15 +2373,22 @@ static void readHitDuringEvict(bool useShm, int evictors, int regions) {
   store->set_allocator(cacheAllocator);
   store->set_actual_size(kFileSize);
 
-  std::atomic<uint64_t> hits{0}, bad{0};
+  std::atomic<uint64_t> hits{0};
   auto check = [&](IOVector& buf, off_t off) {
     size_t j = 0;
     for (auto& iov : buf) {
       auto p = (const uint8_t*)iov.iov_base;
       for (size_t k = 0; k < iov.iov_len; k++, j++) {
-        if (p[k] != byte_at(off + j)) { bad.fetch_add(1); return; }
+        auto expected = byte_at(off + j);
+        if (p[k] != expected) {
+          ADD_FAILURE() << "Cache hit data mismatch: offset=" << off + j
+                        << ", expected byte=" << static_cast<int>(expected)
+                        << ", actual byte=" << static_cast<int>(p[k]);
+          return false;
+        }
       }
     }
+    return true;
   };
   // Readers and evictors on their own vCPUs so they truly overlap each other.
   ASSERT_EQ(0, photon_std::work_pool_init(kReaders + evictors));
@@ -2403,7 +2410,7 @@ static void readHitDuringEvict(bool useShm, int evictors, int regions) {
         auto r = store->try_preadv2(buf.iovec(), buf.iovcnt(), off, 0);
         if (r.refill_size == 0 && r.size == (ssize_t)kPage) {
           hits.fetch_add(1);
-          check(buf, off);
+          if (!check(buf, off)) break;
         }
       }
     };
@@ -2417,9 +2424,21 @@ static void readHitDuringEvict(bool useShm, int evictors, int regions) {
         for (auto& iov : refill)
           for (size_t k = 0; k < iov.iov_len; k++)
             ((uint8_t*)iov.iov_base)[k] = byte_at(off + k);
-        if (store->evict(off, kHole) != 0 ||
-            store->do_pwritev2(refill.iovec(), refill.iovcnt(), off, 0) != (ssize_t)kHole) {
-          bad.fetch_add(1);
+        auto ret = store->evict(off, kHole);
+        if (ret != 0) {
+          int err = errno;
+          ADD_FAILURE() << "Hole punch failed: offset=" << off << ", length=" << kHole
+                        << ", ret=" << ret << ", errno=" << err;
+          break;
+        }
+        auto written = store->do_pwritev2(refill.iovec(), refill.iovcnt(), off, 0);
+        if (written != (ssize_t)kHole) {
+          int err = errno;
+          ::testing::Message detail;
+          detail << "Cache refill failed: offset=" << off << ", expected bytes=" << kHole
+                 << ", ret=" << written;
+          if (written < 0) detail << ", errno=" << err;
+          ADD_FAILURE() << detail;
           break;
         }
       }
@@ -2431,7 +2450,6 @@ static void readHitDuringEvict(bool useShm, int evictors, int regions) {
   }
 
   EXPECT_GT(hits.load(), 0U);
-  EXPECT_EQ(0U, bad.load());
 }
 
 TEST(CachePool, read_hit_during_evict_keeps_data) {
