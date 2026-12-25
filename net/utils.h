@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include <photon/common/callback.h>
+#include <photon/common/timeout.h>
 #include <photon/thread/thread11.h>
 #include <photon/common/string_view.h>
 #include <photon/net/socket.h>
@@ -156,10 +157,11 @@ class Resolver : public Object {
 public:
     // When failed, return an Undefined IPAddr
     // Normally dns servers return multiple ips in random order, choosing the first one should suffice.
-    virtual IPAddr resolve(std::string_view host) = 0;
+    virtual IPAddr resolve(std::string_view host, Timeout timeout = {}) = 0;
     void resolve(std::string_view host, Delegate<void, IPAddr> func) { func(resolve(host)); }
     // If filter callback returns false, the IP will be abandoned.
-    virtual IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr> filter) = 0;
+    virtual IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr> filter,
+                                  Timeout timeout = {}) = 0;
     // Discard cache of a hostname, ip can be specified
     virtual void discard_cache(std::string_view host, IPAddr ip = IPAddr()) = 0;
 };
