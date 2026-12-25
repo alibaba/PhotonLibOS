@@ -72,10 +72,9 @@ public:
 ISocketStream* PooledDialer::dial(std::string_view host, uint16_t port, bool secure, uint64_t timeout) {
     LOG_DEBUG("Dial to ` `", host, port);
     std::string strhost(host);
-    auto ipaddr = resolver->resolve(strhost.c_str());
-    if (ipaddr.undefined()) {
-        LOG_ERROR_RETURN(ENOENT, nullptr, "DNS resolve failed, name = `", host)
-    }
+    auto ipaddr = resolver->resolve(strhost.c_str(), timeout);
+    if (ipaddr.undefined())
+        LOG_ERRNO_RETURN(0, nullptr, "DNS resolve failed, name = `", host);
 
     EndPoint ep(ipaddr, port);
     LOG_DEBUG("Connecting ` ssl: `", ep, secure);
