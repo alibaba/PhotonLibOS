@@ -416,11 +416,13 @@ public:
     }
 };
 
-// Whether list_orphans() reports `id` within 15s. ublk quiesces a device only
-// once the task that issued its FETCH commands -- the worker of the pool the
-// device was served from -- has exited, and notices that within its monitor
-// period of 5s; so a test that detached a device ends that task (by destroying
-// the pool) and then waits here for the quiesce instead of assuming it.
+// Whether list_orphans() reports `id` within 15s. On a kernel that quiesces a device
+// only once the task that issued its FETCH commands -- the worker of the pool the
+// device was served from -- has exited, and notices that within its monitor period of
+// 5s, a test that detached a device ends that task (by destroying the pool, with the
+// device object, see DeleteBeforePoolExit) and then waits here for the quiesce instead
+// of assuming it. Elsewhere the quiesce is done by the time detach() returns, and
+// the first poll answers.
 static bool listed_as_orphan(UblkController* ctl, uint32_t id) {
     for (int i = 0; i < 30; i++) {
         for (auto& r : ctl->list_orphans())
@@ -430,6 +432,21 @@ static bool listed_as_orphan(UblkController* ctl, uint32_t id) {
     }
     return false;
 }
+
+// Deletes a device object at the end of the scope it is declared in, when `on` --
+// declared right after the pool the device was served from, so that the object is
+// always gone before that pool is (blk.h's pool contract), whichever way the scope is
+// left. detach_reattach says when that is the shape a detached device must take.
+struct DeleteBeforePoolExit {
+    IBlkDevice*& dev;
+    bool on;
+    ~DeleteBeforePoolExit() {
+        if (on && dev) {
+            delete dev;
+            dev = nullptr;
+        }
+    }
+};
 
 class UblkTest : public test::SkippableTest {
 public:
@@ -464,17 +481,32 @@ public:
         ctl = nullptr;
     }
 
-    // Whether the kernel quiesces a device once its cdev closes (7.0 does), or
-    // only once the daemon task exits (6.6: its monitor quiesces on PF_EXITING).
-    // Probed once: a device served from a pool of its own is detached, and the
-    // orphan list is polled while the pool -- and so the daemon task -- is
-    // still alive. The pool's exit then quiesces the device on either kernel,
-    // so the probe leaves nothing behind for the fixture's sweep.
-    bool quiesces_on_close() {
+    // How this kernel quiesces a DETACHED device, which decides what a case may do
+    // with one. blk.h's pool contract is the other half: a device object may not
+    // outlive its pool, because the shutdown() of a detached object re-attaches --
+    // and serves -- first, on that pool.
+    //    1   once the cdev closes (7.0 does): the device needs no pool, so its object
+    //        simply stays alive, detached, for as long as a case needs the registration
+    //    0   only once the task that issued its FETCH commands has exited (6.6: its
+    //        monitor quiesces on PF_EXITING): the device is served from a pool of its
+    //        own, the object is destroyed WITH that pool, and the pool's exit is what
+    //        quiesces it
+    //   -1   the probe itself failed. A start() or detach() that failed says nothing
+    //        about the kernel, so a case that cannot tell the two apart fails here
+    //        rather than skipping on an answer it never got.
+    //
+    // Probed once: a device served from a pool of its own is detached, and the orphan
+    // list is polled while the pool -- and so the daemon task -- is still alive. The
+    // pool's exit then quiesces the device on either kernel, so the probe leaves
+    // nothing behind for the fixture's sweep.
+    int quiesces_on_close() {
         static int cached = -1;
         if (cached >= 0)
-            return cached != 0;
-        cached = 0;
+            return cached;
+        auto failed = [&](const char* what, int e) {
+            quiesce_probe_failure = std::string(what) + " failed, errno " + std::to_string(e);
+            return -1;
+        };
         uint32_t id = UINT32_MAX;
         {
             test::TestPool pool(1);
@@ -483,17 +515,28 @@ public:
             cfg.mgmt_timeout = 100'000;
             auto dev = ctl->new_device(cfg);
             if (!dev)
-                return false;
-            if (dev->start(file) == 0) {
-                const char* n = dev->get_device_node();
-                if (n)
-                    id = node_dev_id(n);
-                if (id != UINT32_MAX && dev->detach(true) == 0)
-                    cached = listed_as_orphan(ctl, id) ? 1 : 0;
-            }
-            delete dev;
+                return failed("new_device()", errno);
+            DEFER(delete dev);
+            if (dev->start(file) < 0)
+                return failed("start()", errno);
+            const char* n = dev->get_device_node();
+            if (!n || (id = node_dev_id(n)) == UINT32_MAX)
+                return failed("the device has no node", 0);
+            if (dev->detach(true) < 0)
+                return failed("detach()", errno);
+            cached = listed_as_orphan(ctl, id) ? 1 : 0;
         }
-        return cached != 0;
+        return cached;
+    }
+    std::string quiesce_probe_failure;
+
+    // quiesces_on_close() for a case that branches on it, with a failed probe recorded
+    // as a failure of that case rather than read as an answer about the kernel.
+    int quiesces_on_close_checked() {
+        int q = quiesces_on_close();
+        if (q < 0)
+            ADD_FAILURE() << "the quiesce probe failed: " << quiesce_probe_failure;
+        return q;
     }
 
     // remove leftovers from crashed runs. Two forms: QUIESCED orphans
@@ -1159,15 +1202,18 @@ TEST_F(UblkTest, detach_reattach) {
     std::string node;
     uint32_t id;
     IBlkDevice* dev = nullptr;
-    DEFER(delete dev);   // outlives the handoff: see the shutdown() check at the end
+    // The kernel decides the shape (quiesces_on_close()): where only the daemon task's
+    // exit quiesces the device, it is served from a pool of its own and the object dies
+    // with that pool -- the object may not outlive it (blk.h) -- and the pool's exit is
+    // what makes the task go away without ending the process. Where the cdev's close
+    // quiesces it, the device needs no pool and the object simply stays detached.
+    const bool exit_only = quiesces_on_close_checked() == 0;
+    DEFER(delete dev);
     {
-        // The kernel quiesces a device only once the task that issued its FETCH
-        // commands (its ubq_daemon) exits, so the device is served from a pool of
-        // its own: destroying the pool after detach() is what makes that task go
-        // away without ending the process. The monitor notices within 5s.
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev, exit_only};
         UblkController::Config cfg(make_info());
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg.mgmt_timeout = 1'000'000;   // the quiesce comes with the pool's exit, not before
         dev = ctl->new_device(cfg);
         ASSERT_NE(nullptr, dev);
@@ -1208,9 +1254,14 @@ TEST_F(UblkTest, detach_reattach) {
     EXPECT_EQ(0, memcmp(pattern(0x11).data(), rbuf.data(), IO_LEN));
     // Once the new owner has removed the device, the original object finds it
     // gone (GET_DEV_INFO answers ENODEV): nothing is left to stop, and the
-    // shutdown succeeds rather than reporting an error.
+    // shutdown succeeds rather than reporting an error. Only where that object
+    // still exists: on a kernel that quiesces only on the daemon task's exit it
+    // died with its pool (above). A fresh object is no stand-in -- an object's
+    // dev_id comes from its own start(), never from its config.
     ASSERT_EQ(0, dev2->shutdown());
-    EXPECT_EQ(0, dev->shutdown());
+    if (dev) {
+        EXPECT_EQ(0, dev->shutdown());
+    }
 }
 
 // BlkAdoption::Full is documented as checking the geometry AND the registered feature
@@ -1234,16 +1285,17 @@ TEST_F(UblkTest, adoption_refuses_a_feature_set_the_registration_does_not_have) 
         {DW, F,  "ask for less than the registration has"},
         {D,  W,  "swap one capability for another"},
     };
+    const bool exit_only = quiesces_on_close_checked() == 0;
     for (const auto& row : rows) {
         std::string node;
         uint32_t id = UINT32_MAX;
         IBlkDevice* dev = nullptr;
         DEFER(delete dev);   // the device is gone by then: dev3's shutdown removed it
         {
-            // served from a pool of its own, ended by detach: see listed_as_orphan()
             test::TestPool pool(1);
+            DeleteBeforePoolExit with_pool{dev, exit_only};
             UblkController::Config cfg(make_info());
-            cfg.pool = pool;
+            cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
             cfg.mgmt_timeout = 1'000'000;
             cfg.info.features = row.created;
             dev = ctl->new_device(cfg);
@@ -1252,7 +1304,7 @@ TEST_F(UblkTest, adoption_refuses_a_feature_set_the_registration_does_not_have) 
             node = node_of(dev);
             id = node_dev_id(node.c_str());
             ASSERT_NE(UINT32_MAX, id) << row.what;
-            ASSERT_EQ(0, dev->detach(true)) << row.what;   // lock free; quiesced once the pool exits
+            ASSERT_EQ(0, dev->detach(true)) << row.what;
         }
         ASSERT_TRUE(listed_as_orphan(ctl, id)) << row.what;
 
@@ -1307,12 +1359,12 @@ TEST_F(UblkTest, orphan_list) {
     uint32_t id;
     IBlkDevice* dev = nullptr;
     DEFER(delete dev);   // after the adoption below: the device is gone by then
+    const bool exit_only = quiesces_on_close_checked() == 0;
     {
-        // Served from a pool of its own; leaving the scope ends the daemon task,
-        // and listed_as_orphan() waits for the quiesce that follows it.
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev, exit_only};
         UblkController::Config cfg(make_info());
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         dev = ctl->new_device(cfg);
         ASSERT_NE(nullptr, dev);
         ASSERT_EQ(0, dev->start(file));
@@ -1320,7 +1372,7 @@ TEST_F(UblkTest, orphan_list) {
         id = node_dev_id(node.c_str());
         ASSERT_NE(UINT32_MAX, id);
         ASSERT_EQ(0, device_io(node, pattern(0x22), true));
-        ASSERT_EQ(0, dev->detach(true));   // lock free; quiesced once the pool exits
+        ASSERT_EQ(0, dev->detach(true));
     }
     ASSERT_TRUE(listed_as_orphan(ctl, id));
 
@@ -1348,26 +1400,28 @@ TEST_F(UblkTest, orphan_list) {
 }
 
 // Start a device and leave it quiesced with its flock free, which is what a
-// daemon that died mid-life leaves behind, and hand back the dev_id. The device
-// object stays the caller's: its destructor re-claims the flock, so it will
-// RE-CREATE the tombstone file on the way out. Every assertion about a tombstone
-// being gone therefore has to be made before that runs, and a stale lock file is
-// what residue() already expects rather than residue -- devlock_release() never
-// unlinks.
+// daemon that died mid-life leaves behind, and hand back the dev_id.
+//
+// The device object is handed back too, except with `exit_only` (quiesces_on_close()
+// == 0): where the kernel quiesces only once the daemon task has exited, the device is
+// served from a pool of its own and the object is destroyed with that pool -- an
+// object may not outlive its pool (blk.h), since its shutdown() re-attaches on it --
+// and the pool's exit is what quiesces the device. Where the object does come back,
+// its destructor re-claims the flock, so it will RE-CREATE the tombstone file on the
+// way out. Every assertion about a tombstone being gone therefore has to be made
+// before that runs, and a stale lock file is what residue() already expects rather
+// than residue -- devlock_release() never unlinks.
 static std::string detach_into_orphan(UblkController* ctl, fs::IFile* file,
-                                      const BlkDevInfo& info, IBlkDevice** dev_out) {
+                                      const BlkDevInfo& info, IBlkDevice** dev_out,
+                                      bool exit_only) {
     *dev_out = nullptr;
     IBlkDevice* dev = nullptr;
     uint32_t id = UINT32_MAX;
     {
-        // Served from a pool of its own, destroyed before returning: ending its
-        // worker is what makes the kernel quiesce the device (see
-        // listed_as_orphan()). The object keeps serving from the calling thread
-        // afterwards, should its shutdown() have to re-attach -- do_shutdown()
-        // does not use this pool.
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev, exit_only};
         UblkController::Config cfg(info);
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg.mgmt_timeout = 1'000'000;
         dev = ctl->new_device(cfg);
         if (!dev)
@@ -1388,8 +1442,10 @@ static std::string detach_into_orphan(UblkController* ctl, fs::IFile* file,
         }
     }
     if (!listed_as_orphan(ctl, id)) {
-        dev->shutdown();
-        delete dev;
+        if (dev) {
+            dev->shutdown();
+            delete dev;
+        }
         return "";
     }
     *dev_out = dev;
@@ -1399,10 +1455,10 @@ static std::string detach_into_orphan(UblkController* ctl, fs::IFile* file,
 TEST_F(UblkTest, destroy_orphan_removes_a_dead_registration) {
     if (skip_reason) return;
     IBlkDevice* dev = nullptr;
-    std::string id = detach_into_orphan(ctl, file, make_info(), &dev);
+    std::string id = detach_into_orphan(ctl, file, make_info(), &dev,
+                                        quiesces_on_close_checked() == 0);
     ASSERT_FALSE(id.empty()) << "could not fabricate an orphan";
-    ASSERT_NE(nullptr, dev);
-    DEFER(delete dev);
+    DEFER(delete dev);   // null where the object died with its pool: see detach_into_orphan
     std::string cn = "/dev/ublkc" + id;
     std::string bn = "/dev/ublkb" + id;
     std::string lp = std::string(SUITE_LOCKS) + "/ublk-" + id + ".lock";
@@ -1489,9 +1545,9 @@ TEST_F(UblkTest, destroy_orphan_refuses_a_live_device) {
 TEST_F(UblkTest, destroy_orphan_validates_the_identity) {
     if (skip_reason) return;
     IBlkDevice* dev = nullptr;
-    std::string id = detach_into_orphan(ctl, file, make_info(), &dev);
+    std::string id = detach_into_orphan(ctl, file, make_info(), &dev,
+                                        quiesces_on_close_checked() == 0);
     ASSERT_FALSE(id.empty()) << "could not fabricate an orphan";
-    ASSERT_NE(nullptr, dev);
     DEFER(delete dev);
     std::string cn = "/dev/ublkc" + id;
     ASSERT_EQ(0, ::access(cn.c_str(), F_OK));
@@ -1551,9 +1607,9 @@ TEST_F(UblkTest, destroy_orphan_validates_the_identity) {
 TEST_F(UblkTest, destroy_orphan_refuses_a_directory_tombstone) {
     if (skip_reason) return;
     IBlkDevice* dev = nullptr;
-    std::string id = detach_into_orphan(ctl, file, make_info(), &dev);
+    std::string id = detach_into_orphan(ctl, file, make_info(), &dev,
+                                        quiesces_on_close_checked() == 0);
     ASSERT_FALSE(id.empty()) << "could not fabricate an orphan";
-    ASSERT_NE(nullptr, dev);
     DEFER(delete dev);
     std::string cn = "/dev/ublkc" + id;
     std::string lp = std::string(SUITE_LOCKS) + "/ublk-" + id + ".lock";
@@ -1682,7 +1738,8 @@ TEST_F(UblkTest, orphan_record_carries_read_only_so_the_documented_recipe_adopts
         BlkDevInfo want = make_info();
         want.read_only = row.read_only;
         IBlkDevice* dev = nullptr;
-        std::string id = detach_into_orphan(ctl, file, want, &dev);
+        std::string id = detach_into_orphan(ctl, file, want, &dev,
+                                            quiesces_on_close_checked() == 0);
         ASSERT_FALSE(id.empty()) << row.what << ": could not fabricate an orphan";
         DEFER(delete dev);
 
@@ -1759,11 +1816,12 @@ TEST_F(UblkTest, resize_recover) {
     uint32_t id;
     IBlkDevice* dev = nullptr;
     DEFER(delete dev);   // after the adoption below: the device is gone by then
+    const bool exit_only = quiesces_on_close_checked() == 0;
     {
-        // served from a pool of its own, ended by detach: see listed_as_orphan()
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev, exit_only};
         UblkController::Config cfg(make_info());
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg.mgmt_timeout = 1'000'000;
         dev = ctl->new_device(cfg);
         ASSERT_NE(nullptr, dev);
@@ -1812,11 +1870,12 @@ TEST_F(UblkTest, sector_shift_12_resize_and_orphan_report_true_byte_size) {
     uint32_t id;
     IBlkDevice* dev = nullptr;
     DEFER(delete dev);   // its shutdown() removes the orphan it leaves
+    const bool exit_only = quiesces_on_close_checked() == 0;
     {
-        // served from a pool of its own, ended by detach: see listed_as_orphan()
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev, exit_only};
         UblkController::Config cfg(make_info());
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg.mgmt_timeout = 1'000'000;
         cfg.info.sector_size_shift = 12;
         dev = ctl->new_device(cfg);
@@ -1840,7 +1899,7 @@ TEST_F(UblkTest, sector_shift_12_resize_and_orphan_report_true_byte_size) {
         // IO past the old 64 MiB end reaches the grown region at the right byte offset
         EXPECT_EQ(0, device_io(node, pattern(0x66, 4096), true, IMG_SIZE + 4096));
 
-        ASSERT_EQ(0, dev->detach(true));   // lock free; quiesced once the pool exits
+        ASSERT_EQ(0, dev->detach(true));
     }
     ASSERT_TRUE(listed_as_orphan(ctl, id));
     bool found = false;
@@ -1850,6 +1909,19 @@ TEST_F(UblkTest, sector_shift_12_resize_and_orphan_report_true_byte_size) {
     ASSERT_TRUE(found);
     EXPECT_EQ(NEW_SIZE, rec.size);
     EXPECT_EQ(12, (int)rec.sector_size_shift);
+
+    // The orphan does not outlive the case. Where the object that detached the
+    // device died with its pool (see detach_reattach), a fresh one adopts the
+    // registration -- an object's dev_id comes from its own start(), never from
+    // its config, so shutdown() alone would touch nothing -- and removes it.
+    if (!dev) {
+        UblkController::Config cfg2(rec);   // the registration's own geometry
+        dev = ctl->new_device(cfg2);
+        ASSERT_NE(nullptr, dev);
+        ASSERT_EQ(0, dev->start(file));
+        ASSERT_EQ(0, dev->shutdown());
+        EXPECT_NE(0, ::access(node.c_str(), F_OK));
+    }
 }
 
 TEST_F(UblkTest, shutdown_busy) {
@@ -1883,16 +1955,206 @@ TEST_F(UblkTest, shutdown_busy) {
     EXPECT_NE(0, ::access(node.c_str(), F_OK));
 }
 
+// The child daemon of shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout and
+// its handshake with the parent, in microseconds. The daemon calls shutdown() once the
+// disk shows up in /proc/mounts, i.e. as soon as the parent has put a file system on it
+// and mounted it, and the parent keeps it mounted for HOLD from then, so the shutdown
+// waits several times the deadline.
+static constexpr uint64_t DAEMON_MGMT_TIMEOUT   = 100'000;
+static constexpr uint64_t DAEMON_MOUNT_WAIT     = 15'000'000;
+static constexpr uint64_t DAEMON_HOLD           = 3'000'000;
+static constexpr uint64_t DAEMON_SPAWN_TIMEOUT  = 40'000'000;
+
+// The daemon of the case below, in a child so that "and then the process exits" is
+// part of the verdict: a deadline on STOP_DEV and DEL_DEV used to answer -EINTR
+// while the kernel went on running the command, and a daemon that trusted that
+// answer hung at exit and survived SIGKILL. argv[4] is the dev_id, argv[5] the
+// mgmt_timeout in microseconds, and the node path is last. Starts the device,
+// waits for the parent to mount the disk, then calls shutdown() until it succeeds.
+// EBUSY is retried, being the refusal a kernel with TRY_STOP_DEV answers for as long
+// as the disk is mounted; every other answer is the verdict, the deadline's included.
+static int shutdown_daemon_body(const test::ConsumerSuiteChild& c) {
+    if (c.argc != 7)
+        return EINVAL;
+    char* end = nullptr;
+    unsigned long id = strtoul(c.argv[4], &end, 10);
+    if (!end || *end || id > UINT32_MAX)
+        return EINVAL;
+    unsigned long long tmo = strtoull(c.argv[5], &end, 10);
+    if (!end || *end || !tmo || tmo == (unsigned long long)-1)
+        return EINVAL;
+    int rc = photon::init(test::TEST_EVENT_ENGINE, test::TEST_IO_ENGINE);
+    if (rc)
+        return rc;
+    DEFER(photon::fini());
+    auto* ctl = new_ublk_controller(SUITE_LOCKS);
+    if (!ctl)
+        return ENOMEM;
+    DEFER(delete ctl);
+    auto* f = fs::open_localfile_adaptor(IMG_PATH, O_RDWR);
+    if (!f)
+        return errno;
+    DEFER(delete f);
+    UblkController::Config cfg(make_info());
+    cfg.dev_id = (uint32_t)id;
+    cfg.mgmt_timeout = tmo;
+    auto* dev = ctl->new_device(cfg);
+    if (!dev)
+        return errno;
+    DEFER(delete dev);
+    if (dev->start(f) < 0)
+        return errno;
+    // a mount table line reads "source mountpoint ...", so the node followed by a
+    // blank is the disk being mounted, wherever the parent mounted it
+    std::string needle = std::string(c.argv[6]) + " ";
+    auto mounted = [&] {
+        int mfd = ::open("/proc/mounts", O_RDONLY);
+        if (mfd < 0)
+            return false;
+        std::string table;
+        char buf[4096];
+        for (ssize_t n; (n = ::read(mfd, buf, sizeof(buf))) > 0;)
+            table.append(buf, (size_t)n);
+        ::close(mfd);
+        return table.find(needle) != std::string::npos;
+    };
+    for (uint64_t waited = 0; waited < DAEMON_MOUNT_WAIT && !mounted(); waited += 50'000)
+        photon::thread_usleep(50'000);
+    for (uint64_t waited = 0; ; waited += 50'000) {
+        if (dev->shutdown() == 0)
+            return 0;   // the exit that follows is the other half of the verdict
+        int e = errno;
+        if (e != EBUSY || waited >= 2 * DAEMON_HOLD)
+            return e;
+        photon::thread_usleep(50'000);
+    }
+}
+
+// STOP_DEV and DEL_DEV are issued without a deadline, and this is what that buys: the
+// daemon above is told the command is over only when the kernel is done with it, and
+// exits normally. The parent mounts a file system on the disk, keeps it mounted well
+// past mgmt_timeout and lets go on its own; the daemon, which calls shutdown() once the
+// disk is mounted, must then succeed and exit. On 6.6.102, which has no TRY_STOP_DEV,
+// the daemon exited 1-2 ms after the release: its shutdown() waited for the unmount.
+// With the deadline in place, that shutdown() answered EINTR 2.8 s before the release,
+// while the kernel went on waiting, and the child hung at exit (as reported). On a
+// kernel whose TRY_STOP_DEV refuses a mounted disk (7.0), the daemon's shutdown()
+// answers EBUSY until the release instead.
+//
+// The holder is a mounted file system, as in the incident.
+//
+// A red here costs one ublk dev_id and may leave a child that cannot be killed, so
+// measure the D-state census after any failure.
+TEST_F(UblkTest, shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout) {
+    if (skip_reason) return;
+    // A dev_id for the child to create its device under: the one a probe here gets
+    // and gives back, the kernel handing out the lowest free one.
+    uint32_t id = UINT32_MAX;
+    {
+        UblkController::Config cfg(make_info());
+        auto probe = ctl->new_device(cfg);
+        ASSERT_NE(nullptr, probe);
+        DEFER(delete probe);
+        ASSERT_EQ(0, probe->start(file));
+        id = node_dev_id(node_of(probe).c_str());
+        ASSERT_NE(UINT32_MAX, id);
+        ASSERT_EQ(0, probe->shutdown());
+    }
+    std::string node = "/dev/ublkb" + std::to_string(id);
+    std::string cdev = "/dev/ublkc" + std::to_string(id);
+
+    static const char MNT[] = "/tmp/photon-blk-ublk-mnt-wait";
+    static const char MKFS_LOG[] = "/tmp/photon-blk-ublk-mkfs.log";
+    test::ConsumerIoResult res;
+    int rc = -1, mount_err = 0;
+    uint64_t mounted_after = 0, released_after = 0;
+    test::run_off_vcpu([&] {
+        auto t0 = std::chrono::steady_clock::now();
+        auto us = [&] {
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - t0).count();
+        };
+        std::thread daemon([&] {
+            res = test::consumer_spawn_suite(
+                {std::to_string(id), std::to_string(DAEMON_MGMT_TIMEOUT)}, node, DAEMON_SPAWN_TIMEOUT);
+        });
+        // the node appears with START_DEV, a moment before its first open can succeed
+        // (ENXIO meanwhile), and mkfs needs it open: wait until the capacity reads
+        struct timespec ts{0, 10 * 1000 * 1000};
+        for (int i = 0; i < 1000; i++) {
+            int fd = ::open(node.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                uint64_t sz = 0;
+                int ok = ::ioctl(fd, BLKGETSIZE64, &sz) == 0 && sz > 0;
+                ::close(fd);
+                if (ok)
+                    break;
+            }
+            ::nanosleep(&ts, nullptr);
+        }
+        std::string mkfs = "mkfs.ext4 -q -F " + node + " >" + MKFS_LOG + " 2>&1";
+        if (::system(mkfs.c_str()) != 0) {
+            LOG_INFO("mkfs.ext4 failed: ", test::sh_off_vcpu(std::string("tail -c 400 ") + MKFS_LOG));
+            rc = -2;
+        } else if (::mkdir(MNT, 0755) != 0 && errno != EEXIST) {
+            mount_err = errno;
+            rc = -2;
+        } else if (::mount(node.c_str(), MNT, "ext4", 0, nullptr) != 0) {
+            mount_err = errno;
+            rc = -2;
+        }
+        mounted_after = us();
+        LOG_INFO("the holder is set up after ` us", mounted_after);
+        if (rc == -1) {
+            // the holder, well past the deadline
+            struct timespec hold{DAEMON_HOLD / 1000000, (long)(DAEMON_HOLD % 1000000) * 1000};
+            ::nanosleep(&hold, nullptr);
+            // EBUSY here is a reader the kernel has not released yet; it clears on its own
+            int e = 0;
+            for (int i = 0; i < 50 && (e = ::umount(MNT)) != 0 && errno == EBUSY; i++)
+                ::usleep(100 * 1000);
+            if (e != 0) {
+                ::umount2(MNT, MNT_DETACH);
+                rc = errno;
+            } else {
+                rc = 0;
+            }
+        }
+        released_after = us();
+        LOG_INFO("the holder is released after ` us, rc ", released_after, rc);
+        daemon.join();
+    });
+    DEFER(::rmdir(MNT));
+    if (rc == -2) {
+        // the holder is what could not be set up only if the daemon itself was fine
+        ASSERT_EQ(0, res.status) << "the daemon failed, errno " << res.child_errno;
+        ASSERT_FALSE(res.hung) << "the daemon did not exit";
+        LOG_INFO("the holder could not be set up, ", VALUE(mount_err));
+        return report_skip("mkfs.ext4 or mount not available here");
+    }
+    ASSERT_EQ(0, rc);
+
+    EXPECT_FALSE(res.hung) << "the daemon did not exit";
+    EXPECT_TRUE(res.reaped);
+    EXPECT_EQ(0, res.status) << "shutdown() answered errno " << res.child_errno;
+    EXPECT_NE(0, ::access(cdev.c_str(), F_OK));
+    // status above is the verdict, the deadline's EINTR included: had shutdown() answered
+    // before the release, it had not waited for the holder. Logged, since a kernel may
+    // refuse instead of waiting.
+    LOG_INFO("the daemon exited ` us after the release, status ", res.elapsed_us - released_after, res.status);
+}
+
 TEST_F(UblkTest, detach_then_shutdown) {
     if (skip_reason) return;
     std::string node;
     IBlkDevice* dev = nullptr;
     DEFER(delete dev);
+    const bool exit_only = quiesces_on_close_checked() == 0;
     {
-        // served from a pool of its own, ended by detach: see listed_as_orphan()
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev, exit_only};
         UblkController::Config cfg(make_info());
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg.mgmt_timeout = 1'000'000;
         dev = ctl->new_device(cfg);
         ASSERT_NE(nullptr, dev);
@@ -1900,14 +2162,94 @@ TEST_F(UblkTest, detach_then_shutdown) {
         node = node_of(dev);
         ASSERT_EQ(0, dev->detach(true));
     }
-    ASSERT_TRUE(listed_as_orphan(ctl, node_dev_id(node.c_str())));
+    uint32_t id = node_dev_id(node.c_str());
+    ASSERT_NE(UINT32_MAX, id);
+    ASSERT_TRUE(listed_as_orphan(ctl, id));
     EXPECT_EQ(0, ::access(node.c_str(), F_OK));   // quiesced, node survives
 
     // shutdown from the detached state re-claims the free flock, then
-    // destroys the registration
+    // destroys the registration. Where the object that detached the device died
+    // with its pool (see detach_reattach), a fresh object has to adopt the
+    // registration first -- an object's dev_id comes from its own start(), never
+    // from its config -- and is then shut down like any started device; the
+    // detached half is the one kernel's.
+    if (!dev) {
+        UblkController::Config cfg(make_info());
+        cfg.dev_id = id;
+        dev = ctl->new_device(cfg);
+        ASSERT_NE(nullptr, dev);
+        ASSERT_EQ(0, dev->start(file));
+    }
     EXPECT_EQ(0, dev->shutdown());
     EXPECT_NE(0, ::access(node.c_str(), F_OK));
     EXPECT_EQ(0, dev->shutdown());   // idempotent
+}
+
+// The re-attach that shutdown() does above SERVES: the quiesce reissued the IO that
+// was in flight at the detach, and only a live daemon completes it. That serving has
+// to run on the device's pool, never on the caller's vcpu -- the io engine the backend
+// needs is the pool's (blk.h, CONTRACT 2). Here the backend needs libaio and this
+// suite's own vcpu has no io engine at all (TEST_IO_ENGINE), so a re-attach that moved
+// the serving onto the caller answered the reissued IO with a crash in serve_req().
+// The gate parks one IO in the backend across the detach, and the RecordingFile says
+// which vcpu served every IO, the reissued one included.
+//
+// Only where the cdev's close quiesces the device: elsewhere the pool would have to
+// die for the device to quiesce, and the object may not outlive it.
+static constexpr uint64_t READER_BUDGET = 15'000'000;   // the consumer's IO, parked and then reissued
+TEST_F(UblkTest, shutdown_of_a_detached_device_reattaches_on_its_pool) {
+    if (skip_reason) return;
+    if (quiesces_on_close_checked() != 1)
+        return report_skip("the kernel quiesces only once the daemon task has exited, so a detached device served from a pool cannot be shut down while that pool lives");
+    photon::WorkPool pool(1, test::TEST_EVENT_ENGINE, INIT_IO_LIBAIO);
+    auto* aio = fs::open_localfile_adaptor(IMG_PATH, O_RDWR, 0, fs::ioengine_libaio);
+    ASSERT_NE(nullptr, aio);
+    DEFER(delete aio);
+    test::RecordingFile rec(aio);
+    UblkController::Config cfg(make_info());
+    cfg.pool = &pool;
+    auto dev = ctl->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);   // before the pool, which is declared above it
+    rec.gated = true;
+    ASSERT_EQ(0, dev->start(&rec));
+    std::string node = node_of(dev);
+
+    // one IO in flight, parked in the backend. A photon thread, not an OS thread:
+    // the IO's read-back is verified against the backend file from this thread, and
+    // that file is a photon one. Bounded, so that a reader whose IO never got there
+    // still returns and the join below is not a hang.
+    auto wbuf = pattern(0x5c);
+    test::DeviceIoOpts o;
+    o.backend = file;   // also verify the range in the backend file
+    o.timeout = READER_BUDGET;
+    std::atomic<int> io_rc{-1};
+    auto reader = photon::thread_create11([&] {
+        io_rc = test::device_io(node, wbuf.data(), wbuf.size(), IO_OFF, o);
+    });
+    photon::thread_enable_join(reader);
+    for (int i = 0; i < 5000 && rec.arrivals.load() == 0; i++)
+        photon::thread_usleep(1000);
+    uint64_t parked = rec.arrivals.load();
+    photon::vcpu_base* caller = photon::get_vcpu();
+
+    // drop the serving side under the IO, then shut the device down from the detached
+    // state. The gate would park the reissued IO again at the re-attach and the
+    // shutdown with it, so open it first. EXPECT rather than ASSERT: the reader is
+    // joined below, and an early return would leave it on objects this scope owns.
+    EXPECT_EQ(0, dev->detach(false));
+    rec.release_gate(4096);
+    EXPECT_EQ(0, dev->shutdown());
+    EXPECT_NE(0, ::access(node.c_str(), F_OK));
+    photon::thread_join((photon::join_handle*)reader);
+    EXPECT_EQ(0, io_rc.load());
+
+    EXPECT_GT(parked, 0u) << "the consumer's IO never reached the backend";
+    // every backend IO ran on the pool's one vcpu, the reissued one included -- and
+    // there was one: the gate had parked the IO before it was recorded
+    EXPECT_GT(rec.arrivals.load(), parked) << "the re-attach served nothing";
+    EXPECT_EQ(1u, rec.vcpu_count());
+    EXPECT_FALSE(rec.ran_on(caller)) << "a backend IO ran on the calling vcpu";
 }
 
 TEST_F(UblkTest, adopted_device_left_alone) {
@@ -1916,11 +2258,12 @@ TEST_F(UblkTest, adopted_device_left_alone) {
     uint32_t id;
     IBlkDevice* dev1 = nullptr;
     DEFER(delete dev1);
+    const bool exit_only = quiesces_on_close_checked() == 0;
     {
-        // served from a pool of its own, ended by detach: see listed_as_orphan()
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev1, exit_only};
         UblkController::Config cfg(make_info());
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg.mgmt_timeout = 1'000'000;
         dev1 = ctl->new_device(cfg);
         ASSERT_NE(nullptr, dev1);
@@ -1944,10 +2287,14 @@ TEST_F(UblkTest, adopted_device_left_alone) {
 
     // dev1 must stand down: its shutdown() finds the flock held by dev2 and
     // leaves the live device alone (DEL_DEV is unconditional -- without the
-    // re-claim it would yank the disk out from under dev2)
-    EXPECT_EQ(0, dev1->shutdown());
-    EXPECT_EQ(0, ::access(node.c_str(), F_OK));
-    EXPECT_EQ(0, device_io(node, pattern(0x34), true));
+    // re-claim it would yank the disk out from under dev2). Where the object that
+    // detached the device died with its pool (see detach_reattach) there is no
+    // detached object left to stand down, and this half is the one kernel's.
+    if (dev1) {
+        EXPECT_EQ(0, dev1->shutdown());
+        EXPECT_EQ(0, ::access(node.c_str(), F_OK));
+        EXPECT_EQ(0, device_io(node, pattern(0x34), true));
+    }
 
     // a failed start on a THIRD object must not roll back into DEL_DEV either
     UblkController::Config cfg3(make_info());
@@ -1969,7 +2316,7 @@ TEST_F(UblkTest, restart_window_io) {
     // the started requests to end, and the ones the dead daemon had fetched
     // never do. Ending the daemon task does not help here, so the case is
     // only expressible where the cdev's close quiesces the device.
-    if (!quiesces_on_close())
+    if (quiesces_on_close_checked() != 1)
         return report_skip("the kernel quiesces only on the daemon's exit, so a drop with IO in flight leaves the device LIVE");
     UblkController::Config cfg(make_info());
     auto dev = ctl->new_device(cfg);
@@ -2036,7 +2383,7 @@ TEST_F(UblkTest, consumer_hang_is_contained) {
     // would not fare better, as it has to quiesce the device with the wedged
     // consumer's IO in flight. Both are expressible only where the cdev's close
     // quiesces the device.
-    if (!quiesces_on_close())
+    if (quiesces_on_close_checked() != 1)
         return report_skip("the kernel scans the disk inside START_DEV and quiesces only on the daemon's exit: a gated start never returns");
     rec.gated = true;
     ASSERT_EQ(0, dev->start(&rec));
@@ -2940,12 +3287,12 @@ TEST_F(UblkTest, custom_lock_dir) {
     // re-attaches to settle the device first, which would adopt -- and remove --
     // the orphan this test is about to look at
     DEFER(delete dev);
+    const bool exit_only = quiesces_on_close_checked() == 0;
     {
-        // served from a pool of its own, ended by detach: see listed_as_orphan();
-        // the pool exits with the scope, before the adoption below
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev, exit_only};
         UblkController::Config cfg(make_info());
-        cfg.pool = pool;
+        cfg.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg.mgmt_timeout = 1'000'000;
         dev = ctl2->new_device(cfg);
         ASSERT_NE(nullptr, dev);
@@ -2960,7 +3307,7 @@ TEST_F(UblkTest, custom_lock_dir) {
         EXPECT_EQ(0, ::access(lp.c_str(), F_OK));
         ::unlink((std::string(SUITE_LOCKS) + "/ublk-" + std::to_string(id) + ".lock").c_str());
 
-        ASSERT_EQ(0, dev->detach(true));   // lock free; quiesced once the pool exits
+        ASSERT_EQ(0, dev->detach(true));   // the lock is free from here on
     }
     ASSERT_TRUE(listed_as_orphan(ctl2, id));
 
@@ -3028,11 +3375,12 @@ TEST_F(UblkTest, timeout_knobs) {
     uint32_t id = UINT32_MAX;
     IBlkDevice* dev2 = nullptr;
     DEFER(delete dev2);   // the device is gone by then: dev3 removed it
+    const bool exit_only = quiesces_on_close_checked() == 0;
     {
-        // served from a pool of its own, ended by detach: see listed_as_orphan()
         test::TestPool pool(1);
+        DeleteBeforePoolExit with_pool{dev2, exit_only};
         UblkController::Config cfg2(make_info());
-        cfg2.pool = pool;
+        cfg2.pool = exit_only ? (photon::WorkPool*)pool : nullptr;
         cfg2.mgmt_timeout = 100ull * 1000;
         dev2 = ctl->new_device(cfg2);
         ASSERT_NE(nullptr, dev2);
@@ -3149,7 +3497,9 @@ TEST_F(UblkTest, finite_spin_rearms_after_a_completion) {
 
 int main(int argc, char** argv) {
     // A consumer child is this binary re-executed with a sentinel in argv[1]:
-    // dispatch it before photon::init() and before gtest sees that argument.
+    // dispatch it before photon::init() and before gtest sees that argument. The
+    // daemon body goes in first: the child is this same binary, and dispatches it.
+    photon::blk::test::consumer_set_suite_body(&photon::blk::shutdown_daemon_body);
     int cons = photon::blk::test::consumer_child_main(argc, argv);
     if (cons != photon::blk::test::CONS_NOT_A_CHILD)
         return cons;
