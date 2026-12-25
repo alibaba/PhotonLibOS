@@ -13,5 +13,5 @@ add_test(NAME test-checksum COMMAND $<TARGET_FILE:test-checksum>)
 
 add_executable(test-digest test_digest.cpp)
 target_include_directories(test-digest PRIVATE ${OPENSSL_INCLUDE_DIRS})
-target_link_libraries(test-digest PRIVATE photon_shared)
+target_link_libraries(test-digest PRIVATE photon_shared ${OPENSSL_LIBRARIES})
 add_test(NAME test-digest COMMAND $<TARGET_FILE:test-digest>)
