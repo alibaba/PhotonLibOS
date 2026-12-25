@@ -1613,11 +1613,12 @@ public:
     explicit TestFilteredResolver(Delegate<bool, IPAddr> filter)
         : inner(new_default_resolver()), filter(filter) {}
     ~TestFilteredResolver() { delete inner; }
-    IPAddr resolve(std::string_view host) override {
-        return inner->resolve_filter(host, filter);
+    IPAddr resolve(std::string_view host, photon::Timeout timeout = {}) override {
+        return inner->resolve_filter(host, filter, timeout);
     }
-    IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr>) override {
-        return inner->resolve_filter(host, filter);
+    IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr>,
+                          photon::Timeout timeout = {}) override {
+        return inner->resolve_filter(host, filter, timeout);
     }
     void discard_cache(std::string_view host, IPAddr ip) override {
         inner->discard_cache(host, ip);

@@ -574,12 +574,12 @@ class FilteredResolver : public photon::net::Resolver {
 
   explicit FilteredResolver(Delegate<bool, photon::net::IPAddr> filter) : filter(filter) {}
 
-  photon::net::IPAddr resolve(std::string_view host) override {
-    return inner->resolve_filter(host, filter);
+  photon::net::IPAddr resolve(std::string_view host, photon::Timeout timeout = {}) override {
+    return inner->resolve_filter(host, filter, timeout);
   }
-  // The HTTP client only calls resolve(); enforce the same filter here.
-  photon::net::IPAddr resolve_filter(std::string_view host, Delegate<bool, photon::net::IPAddr>) override {
-    return inner->resolve_filter(host, filter);
+  photon::net::IPAddr resolve_filter(std::string_view host, Delegate<bool, photon::net::IPAddr>,
+                                    photon::Timeout timeout = {}) override {
+    return inner->resolve_filter(host, filter, timeout);
   }
   void discard_cache(std::string_view host, photon::net::IPAddr ip) override {
     inner->discard_cache(host, ip);
