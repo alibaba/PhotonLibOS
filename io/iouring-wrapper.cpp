@@ -17,6 +17,7 @@ limitations under the License.
 #include "iouring-wrapper.h"
 
 #include <unistd.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <fcntl.h>
@@ -257,15 +258,14 @@ public:
      */
     template<typename Prep, typename... Args>
     int32_t async_io(Prep prep, Timeout timeout, uint32_t ring_flags, Args... args) {
-        auto* sqe = _get_sqe();
+        auto* sqe = _get_sqe(2); // Leave room for a linked timeout.
         if (sqe == nullptr)
-            return -1;
+            LOG_ERROR_RETURN(EBUSY, -1, "iouring: no SQE for an io_uring operation");
         prep(sqe, args...);
         return _async_io(sqe, timeout, ring_flags);
     }
 
     int32_t _async_io(io_uring_sqe* sqe, Timeout timeout, uint32_t ring_flags) {
-        auto* first_sqe = sqe;
         auto gen = m_generation;
         // Every wait below belongs to this ring's vCPU, including the waits
         // for trailing completions after success or interruption.
@@ -281,20 +281,15 @@ public:
         if (has_timer) {
             sqe->flags |= IOSQE_IO_LINK;
             ts = usec_to_timespec(usec);
-            sqe = _get_sqe();
-            if (sqe == nullptr) {
-                // The first SQE is already in the SQ ring and will be submitted
-                // sooner or later. Turn it into a harmless NOP without user data
-                // so its CQE won't reference the stack contexts after return.
-                // Newer liburing prep helpers do not clear flags or other
-                // operation-specific state when reusing an acquired SQE.
-                *first_sqe = {};
-                io_uring_prep_nop(first_sqe);
-                io_uring_sqe_set_data(first_sqe, nullptr);
-                return -1;      // errno was set to EBUSY by _get_sqe
+            auto timer_sqe = io_uring_get_sqe(m_ring);
+            if (unlikely(!timer_sqe)) {
+                // The first SQE is still queued. Drop its link and stack pointer.
+                *sqe = {};
+                io_uring_prep_nop(sqe);
+                LOG_ERROR_RETURN(EBUSY, -1, "iouring: no SQE for linked timeout");
             }
-            io_uring_prep_link_timeout(sqe, &ts, 0);
-            io_uring_sqe_set_data(sqe, &timer_ctx);
+            io_uring_prep_link_timeout(timer_sqe, &ts, 0);
+            io_uring_sqe_set_data(timer_sqe, &timer_ctx);
         }
 
         // Normal completion also drains both stack contexts: the timeout can
@@ -350,7 +345,8 @@ public:
             cancel_ctx.draining = true;
             io_uring_prep_cancel(sqe, &io_ctx, 0);
             io_uring_sqe_set_data(sqe, &cancel_ctx);
-            try_submit();
+            // The event loop may already be waiting for the I/O we need to cancel.
+            submit_and_reap();
             // Wait until all in-flight CQEs referring to our stack contexts are
             // reaped, regardless of premature wake-ups (shutdown truncation,
             // external interrupts, or io/cancel CQEs arriving in different
@@ -361,6 +357,25 @@ public:
                 photon::thread_sleep(-1);
             errno = err_backup.no;
             return -1;
+        }
+    }
+
+    int submit_and_reap() {
+        for (;;) {
+            auto cq_head = *m_ring->cq.khead;
+            int ret = m_submit_wait_func(m_ring, nullptr);
+            if (reap_events() < 0) return -1;
+            // CQ overflow can reject submission before the kernel consumes any SQEs;
+            // retry when the reaping has just freed CQ space.
+            if (ret == -EBUSY && *m_ring->cq.khead != cq_head)
+                continue;
+            if (ret < 0)
+                LOG_ERROR_RETURN(-ret, -1, "iouring: failed to submit I/O, ", ERRNO(-ret));
+
+            // Retry short submissions. With SQPOLL the kernel consumes SQEs asynchronously.
+            if (ret > 0 && !(m_ring->flags & IORING_SETUP_SQPOLL) && io_uring_sq_ready(m_ring))
+                continue;
+            return 0;
         }
     }
 
@@ -430,18 +445,43 @@ public:
             m_ring->sq.sqe_tail != *m_ring->sq.khead)
                 io_uring_submit(m_ring);
 
-        // Use master engine to wait for self event fd
-        int ret = ::photon::wait_for_fd_readable(m_eventfd, timeout);
-        if (ret < 0) {
-            return errno == ETIMEDOUT ? 0 : -1;
+        if (!io_uring_cq_has_overflow(m_ring)) {
+            int ret = ::photon::wait_for_fd_readable(m_eventfd, timeout);
+            if (ret < 0)
+                return errno == ETIMEDOUT ? 0 : -1;
+            uint64_t value;
+            eventfd_read(m_eventfd, &value);
         }
-        uint64_t value;
-        eventfd_read(m_eventfd, &value);
         return reap_events(data, count);
     }
-    ssize_t reap_events(void** data = 0, size_t count = 0, size_t* fired = nullptr) {
+
+    // Return the number of events: the master counts wakeups. A cascading
+    // engine counts only entries written to data[].
+    ssize_t reap_events(void** data = nullptr, size_t count = 0) {
+        size_t num = 0;
+        for (;;) {
+            if (!io_uring_cq_ready(m_ring)) {
+                if (!io_uring_cq_has_overflow(m_ring)) break;
+                int ret = io_uring_get_events(m_ring);
+                if (ret < 0)
+                    LOG_ERROR_RETURN(-ret, -1, "iouring: failed to flush CQ overflow, ", ERRNO(-ret));
+                if (!io_uring_cq_ready(m_ring)) break;
+            }
+            auto cq_head = *m_ring->cq.khead;
+            auto fired = reap_batch(data, count);
+            if (fired < 0) return -1;
+            num += fired;
+            // A batch that consumed nothing is held back by a pending fd event.
+            if (*m_ring->cq.khead == cq_head || (count && num) ||
+                !io_uring_cq_has_overflow(m_ring)) break;
+        }
+        return num;
+    }
+
+    // Reaps one CQ batch and returns its event count as defined by reap_events.
+    ssize_t reap_batch(void** data, size_t count) {
         io_uring_cqe* cqe;
-        uint32_t head = 0, num = 0, n = 0;
+        uint32_t head = 0, num = 0, n = 0, fire = 0;
         DEFER( io_uring_cq_advance(m_ring, n) );
         io_uring_for_each_cqe(m_ring, head, cqe) {
             n++;
@@ -465,7 +505,7 @@ public:
                 assert(!ctx->is_event);
                 ctx->done = true;
                 photon::thread_interrupt(ctx->th_id, EOK);
-                if (fired) ++*fired;
+                ++fire;
                 continue;
             }
 
@@ -473,7 +513,6 @@ public:
             if (cqe->flags & IORING_CQE_F_MORE) {
                 if (cqe->res & POLLERR) {
                     assert(ctx->is_event);
-                    assert(num == 0);
                     LOG_ERROR_RETURN(0, -1, "iouring: multi-shot poll got POLLERR");
                 } else { continue; }
             }
@@ -494,24 +533,20 @@ public:
                     if (!ctx->draining) continue;
                 }
                 photon::thread_interrupt(ctx->th_id, EOK);
-                if (fired) ++*fired;
+                ++fire;
 
             } else /* if (ctx->is_event) */ {
 
                 if (num >= count) { --n; break; }
                 eventCtx* event_ctx = container_of(ctx, eventCtx, io_ctx);
                 fdInterest fd_interest{event_ctx->event.fd, (uint32_t)evmap.translate_bitwisely(event_ctx->event.interests)};
-                if (ctx->res == -ECANCELED) {
-                    m_event_contexts.erase(fd_interest);
-                } else if (event_ctx->one_shot) {
+                if (ctx->res != -ECANCELED)
                     data[num++] = event_ctx->event.data;
+                if (ctx->res == -ECANCELED || event_ctx->one_shot)
                     m_event_contexts.erase(fd_interest);
-                } else {
-                    data[num++] = event_ctx->event.data;
-                }
             }
         }
-        return num;
+        return unlikely(num) ? num : fire;    // master's num is always 0
     }
 
     ssize_t wait_and_fire_events(uint64_t timeout) override {
@@ -524,10 +559,7 @@ public:
         if (m_submit_wait_func(m_ring, &ts) != 0) {
             return -1;
         }
-
-        size_t fired = 0;
-        if (reap_events(nullptr, 0, &fired) < 0) return -1;
-        return fired;
+        return reap_events();
     }
 
     int cancel_wait() override {
@@ -604,15 +636,52 @@ public:
         }
     };
 
-    io_uring_sqe* _get_sqe() {
-        io_uring_sqe* sqe = io_uring_get_sqe(m_ring);
-        if (sqe == nullptr) {
-            LOG_ERROR_RETURN(EBUSY, sqe, "iouring: submission queue is full");
+    io_uring_sqe* _get_sqe(unsigned required = 1) {
+        if (likely(io_uring_sq_space_left(m_ring) >= required))
+            return io_uring_get_sqe(m_ring);
+        if (unlikely(required > m_ring->sq.ring_entries))
+            LOG_ERROR_RETURN(EBUSY, nullptr, "iouring: submission queue too small");
+        // Rounds to endure a CQ overflow by yielding before backing off.
+        constexpr unsigned MAX_YIELDS = 10;
+        unsigned blocked = 0;
+        for (;;) {
+            auto space = io_uring_sq_space_left(m_ring);
+            auto cq_head = *m_ring->cq.khead;
+            if (unlikely(submit_and_reap() < 0))
+                return nullptr;
+            if (likely(io_uring_sq_space_left(m_ring) >= required))
+                return io_uring_get_sqe(m_ring);
+            // Progress is either SQ space or consumed CQEs, which may let the kernel
+            // consume SQEs it rejected for lack of CQ space.
+            if (likely(io_uring_sq_space_left(m_ring) > space) ||
+                likely(*m_ring->cq.khead != cq_head)) {
+                blocked = 0;
+                continue;
+            }
+            if (io_uring_cq_has_overflow(m_ring)) {
+                // A pending fd event blocks inline reaping; only the pump coroutine's
+                // wait_for_events may take it. Yield to it a few times, then back off
+                // in case there is no pump.
+                if (++blocked <= MAX_YIELDS) {
+                    photon::thread_yield();
+                } else {
+                    if (blocked == MAX_YIELDS + 1)
+                        LOG_ERROR("iouring: submission queue stalled on a CQ overflow; no pump is reaping this ring?");
+                    photon::thread_usleep(1000);
+                }
+            } else if (m_ring->flags & IORING_SETUP_SQPOLL) {
+                // SQPOLL consumes asynchronously. SQ_WAIT only waits for one free slot.
+                ::sched_yield();
+            } else {
+                // Nothing else consumes SQEs, and submission was just tried.
+                LOG_ERROR_RETURN(EBUSY, nullptr, "iouring: insufficient submission queue space");
+            }
         }
-        return sqe;
     }
 
+    // A null timeout requests submission without waiting or reserving a timer SQE.
     static int submit_wait_by_timer(io_uring* ring, __kernel_timespec* ts) {
+        if (!ts) return io_uring_submit(ring);
         io_uring_sqe* sqe = io_uring_get_sqe(ring);
         if (!sqe) {
             LOG_ERROR_RETURN(EBUSY, -1, "iouring: submission queue is full");
@@ -629,6 +698,7 @@ public:
     }
 
     static int submit_wait_by_api(io_uring* ring, __kernel_timespec* ts) {
+        if (!ts) return io_uring_submit(ring);
         // Batch submit all SQEs
         io_uring_cqe* cqe;
         int ret = io_uring_submit_and_wait_timeout(ring, &cqe, 1, ts, nullptr);
