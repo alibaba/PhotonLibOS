@@ -394,12 +394,16 @@ struct BlkConfig {
 
     // The two contracts a non-null `pool` comes with.
     //
-    // CONTRACT 1 -- lifetime. detach()/shutdown() every device that uses this pool
-    // BEFORE destroying it. Breaking that does not crash: the serving coroutines
-    // are asleep on their fds, so they are on the sleepq, and photon::fini()'s
-    // wait_all() then never returns -- a hang with no log line. There is no
-    // reference accounting to catch it, because WorkPool does not expose its
-    // vcpus, so nothing can be counted against them.
+    // CONTRACT 1 -- lifetime. The pool outlives every device object created with it,
+    // detached ones included: the shutdown() of a detached device re-attaches and
+    // serves first (ublk completes the IO its quiesce reissued), and that serving
+    // runs on the pool. Destroy the pool only after every such device object is
+    // destroyed. A pool destroyed under a SERVED device does not crash: the serving
+    // coroutines are asleep on their fds, so they are on the sleepq, and
+    // photon::fini()'s wait_all() then never returns -- a hang with no log line. A
+    // pool destroyed under a DETACHED one is a dangling pointer at that device's
+    // next shutdown(). There is no reference accounting to catch either, because
+    // WorkPool does not expose its vcpus, so nothing can be counted against them.
     //
     // CONTRACT 2 -- engines. Every vcpu in the pool must be able to host the
     // serving coroutines. The event-engine half is verified: start() asks each
@@ -516,7 +520,7 @@ struct BlkConfig {
 
     // ONE budget for every MANAGEMENT operation -- no per-operation knobs. It bounds
     // each control-command round-trip (ublk's ADD_DEV / SET_PARAMS / START_DEV /
-    // START|END_USER_RECOVERY / GET_* / UPDATE_SIZE / STOP_DEV / DEL_DEV), each poll
+    // START|END_USER_RECOVERY / GET_* / UPDATE_SIZE), each poll
     // that waits for a kernel-side state change (the quiesce after detach(), the
     // LIVE-daemon probe and the START_USER_RECOVERY retry in start()), the TRY_STOP
     // retry window against transient openers, and the token that waits for a queue's
@@ -524,6 +528,10 @@ struct BlkConfig {
     // may a lifecycle call wait on the kernel" -- and splitting it let a caller set
     // three numbers that only made sense together. -1ul = no deadline; 0 = refuse to
     // wait at all.
+    // ublk's STOP_DEV and DEL_DEV are the exception: they wait inside the kernel for
+    // the node's last opener and cannot be cut short, so they are issued without a
+    // deadline (UblkCtrl::transact) and shutdown() blocks for as long as the node is
+    // held, whatever this value says.
     uint64_t mgmt_timeout = 5ull * 1000 * 1000;
 
     bool read_only = false;       // export a read-only device; the write path fails:
