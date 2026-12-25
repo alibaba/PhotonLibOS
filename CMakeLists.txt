@@ -353,6 +353,10 @@ if (NOT APPLE)
     list(APPEND static_deps ${AIO_LIBRARIES})
     list(APPEND shared_deps -lrt -ldl)
 endif ()
+# The system libraries above, kept apart from the third-party ones below: the
+# tests link them directly, since photon_shared no longer propagates them and
+# ci-tools itself calls pthread_setaffinity_np().
+set(PHOTON_SYSTEM_DEPS ${shared_deps})
 if (PHOTON_ENABLE_URING)
     list(APPEND static_deps ${URING_LIBRARIES})
 endif ()
@@ -409,15 +413,18 @@ list(APPEND version_scripts "-Wl,--version-script=${PROJECT_SOURCE_DIR}/tools/li
 add_library(photon_shared SHARED $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_shared PROPERTIES OUTPUT_NAME photon)
 target_include_directories(photon_shared PUBLIC include ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIRS})
+# The libraries are the shared library's own dependencies: it records them as
+# NEEDED entries, so they are PRIVATE here and a consumer of photon_shared
+# links neither them nor their transitive closure. Only the headers are a
+# usage requirement of the consumer. (photon_static below needs them PUBLIC.)
 if (NOT APPLE)
     target_link_libraries(photon_shared
             PRIVATE ${version_scripts} -Wl,--whole-archive ${static_deps} -Wl,--no-whole-archive
-            PUBLIC ${shared_deps}
+                    ${shared_deps}
     )
 else ()
     target_link_libraries(photon_shared
-            PUBLIC ${shared_deps}
-            PRIVATE -Wl,-force_load ${static_deps}
+            PRIVATE ${shared_deps} -Wl,-force_load ${static_deps}
     )
 endif ()
 
@@ -470,9 +477,12 @@ if (PHOTON_BUILD_TESTING)
     add_library(ci-tools OBJECT test/ci-tools.cpp)
     target_include_directories(ci-tools PRIVATE include)
 
-    target_include_directories(photon_shared PUBLIC ${CURL_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
-    target_link_libraries(photon_shared PUBLIC ${CURL_LIBRARIES} ${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES})
     link_libraries(ci-tools)
+    include_directories(${CURL_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
+    # Every test uses gtest and the gflags-based ci-tools, and some use curl;
+    # the system libraries (pthread, dl, rt) are what photon_shared used to
+    # propagate, and ci-tools calls pthread_setaffinity_np() itself.
+    link_libraries(${GOOGLETEST_LIBRARIES} ${GFLAGS_LIBRARIES} ${CURL_LIBRARIES} ${PHOTON_SYSTEM_DEPS})
 
     add_subdirectory(common/checksum/test)
     add_subdirectory(common/test)
