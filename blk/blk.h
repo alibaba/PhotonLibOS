@@ -394,12 +394,16 @@ struct BlkConfig {
 
     // The two contracts a non-null `pool` comes with.
     //
-    // CONTRACT 1 -- lifetime. detach()/shutdown() every device that uses this pool
-    // BEFORE destroying it. Breaking that does not crash: the serving coroutines
-    // are asleep on their fds, so they are on the sleepq, and photon::fini()'s
-    // wait_all() then never returns -- a hang with no log line. There is no
-    // reference accounting to catch it, because WorkPool does not expose its
-    // vcpus, so nothing can be counted against them.
+    // CONTRACT 1 -- lifetime. The pool outlives every device object created with it,
+    // detached ones included: the shutdown() of a detached device re-attaches and
+    // serves first (ublk completes the IO its quiesce reissued), and that serving
+    // runs on the pool. Destroy the pool only after every such device object is
+    // destroyed. A pool destroyed under a SERVED device does not crash: the serving
+    // coroutines are asleep on their fds, so they are on the sleepq, and
+    // photon::fini()'s wait_all() then never returns -- a hang with no log line. A
+    // pool destroyed under a DETACHED one is a dangling pointer at that device's
+    // next shutdown(). There is no reference accounting to catch either, because
+    // WorkPool does not expose its vcpus, so nothing can be counted against them.
     //
     // CONTRACT 2 -- engines. Every vcpu in the pool must be able to host the
     // serving coroutines. The event-engine half is verified: start() asks each
