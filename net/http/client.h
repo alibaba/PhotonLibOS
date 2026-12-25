@@ -181,6 +181,25 @@ public:
     void timeout_ms(uint64_t tmo) { timeout(tmo * 1000UL); }
     void timeout_s(uint64_t tmo) { timeout(tmo * 1000UL * 1000UL); }
 
+<<<<<<< HEAD
+=======
+    // Per-attempt cap in microseconds on connection establishment, further
+    // capped by the remaining overall timeout. -1UL (default) adds no cap;
+    // 0 is treated as -1UL. Includes DNS resolution but not the origin TLS
+    // handshake, which happens on first I/O under the overall timeout.
+    void dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us ? timeout_us : -1UL; }
+    void dial_timeout_ms(uint64_t tmo) { dial_timeout(tmo * 1000UL); }
+    void dial_timeout_s(uint64_t tmo) { dial_timeout(tmo * 1000UL * 1000UL); }
+    uint64_t dial_timeout() const { return m_dial_timeout; }
+
+    // Max idle time in microseconds before a pooled connection is closed.
+    // -1UL (default) keeps idle connections until the peer closes them; 0 is
+    // treated as -1UL. Must be set before the first request; see
+    // new_http_client() for the per-vCPU sharing behaviour.
+    void set_connection_idle_expiration(uint64_t timeout_us) { m_connection_idle_expiration = timeout_us; }
+    uint64_t connection_idle_expiration() const { return m_connection_idle_expiration; }
+
+>>>>>>> 7cdf07d ([Backport][0.10 to 0.9] | fix(http): honor the request deadline during DNS resolution (#1842) (#1865) (#1871))
     virtual ISocketStream* native_connect(std::string_view host, uint16_t port,
                                           bool secure = false, uint64_t timeout = -1UL) = 0;
 protected:

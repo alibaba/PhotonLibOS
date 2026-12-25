@@ -274,7 +274,11 @@ protected:
         IPAddrList *addrs;
         photon::semaphore sem;
     };
-    IPAddr do_resolve(std::string_view host, Delegate<bool, IPAddr> filter) {
+
+public:
+    IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr> filter,
+                          Timeout timeout = {}) override {
+        timeout.timeout_at_most(resolve_timeout_);
         auto ctr = [&]() -> IPAddrList* {
             std::unique_ptr<IPAddrList> addrs(new IPAddrList());
             auto ctx = std::make_shared<ResolveCtx>();
@@ -293,13 +297,15 @@ protected:
                 _gethostbyname(ctx->host, cb);
                 ctx->sem.signal(1);
             }).detach();
-            ctx->sem.wait(1, resolve_timeout_);
+            auto ret = ctx->sem.wait(1, timeout);
+            auto error = errno;
             SCOPED_LOCK(ctx->lock);
             ctx->addrs = nullptr;
             ctx->filter = {};
-            if (addrs->empty()) {
-                return nullptr;
-            }
+            if (ret < 0)
+                LOG_ERROR_RETURN(error, nullptr, "DNS resolution failed for `", host);
+            if (addrs->empty())
+                LOG_ERROR_RETURN(ENOENT, nullptr, "No usable DNS address for `", host);
             return addrs.release();
         };
         auto ips = dnscache_.borrow(host, ctr, 1UL * 1000);
@@ -313,15 +319,10 @@ protected:
         return ret->addr;
     }
 
-public:
     DefaultResolver(uint64_t cache_ttl, uint64_t resolve_timeout)
         : dnscache_(cache_ttl), resolve_timeout_(resolve_timeout) {}
-    IPAddr resolve(std::string_view host) override {
-        return do_resolve(host, nullptr);
-    }
-
-    IPAddr resolve_filter(std::string_view host, Delegate<bool, IPAddr> filter) override {
-        return do_resolve(host, filter);
+    IPAddr resolve(std::string_view host, Timeout timeout = {}) override {
+        return resolve_filter(host, {}, timeout);
     }
 
     void discard_cache(std::string_view host, IPAddr ip) override {
