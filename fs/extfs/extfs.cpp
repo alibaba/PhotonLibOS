@@ -891,77 +891,78 @@ static int do_ext2fs_fallocate(ext2_filsys fs, ext2_ino_t ino, off_t offset, off
     return 0;
 }
 
-static int ino_iter_extents(ext2_filsys fs, ext2_ino_t ino,
-                            ext2_extent_handle_t extents,
-                            std::vector<std::pair<off_t, size_t>> &blocks) {
-    errcode_t retval;
-    int op = EXT2_EXTENT_ROOT;
-    struct ext2fs_extent extent;
-
-    for (;;) {
-        retval = ext2fs_extent_get(extents, op, &extent);
-        if (retval)
-            break;
-
-        op = EXT2_EXTENT_NEXT;
-
-        if ((extent.e_flags & EXT2_EXTENT_FLAGS_SECOND_VISIT) ||
-            !(extent.e_flags & EXT2_EXTENT_FLAGS_LEAF))
-            continue;
-        LOG_DEBUG("found block ` `", extent.e_pblk, extent.e_len);
-        blocks.push_back({extent.e_pblk, extent.e_len});
-    }
-
-    if (retval == EXT2_ET_EXTENT_NO_NEXT)
-        retval = 0;
-    if (retval) {
-        LOG_WARN("getting extends of ino ", VALUE(retval), VALUE(ino));
-    }
-    return retval;
-}
-
-// TODO make ino_iter_blocks() compatible with ext2/3
-static int ino_iter_blocks(ext2_filsys fs, ext2_ino_t ino,
-                           std::vector<std::pair<off_t, size_t>> &blocks) {
+// Maps the extents of the inode within [fm_start, fm_start + fm_length)
+// the way the kernel's FIEMAP ioctl does. A request with fm_extent_count
+// == 0 returns the number of extents in the range in fm_mapped_extents
+// and maps none; a buffer too small for them maps its own capacity,
+// sets fm_mapped_extents to the number needed and returns -EOVERFLOW.
+// The extent tree is walked from the extent at fm_start on, so the
+// request costs extents in the range, not extents in the file.
+static int do_ext2fs_fiemap(ext2_filsys fs, ext2_ino_t ino, struct photon::fs::fiemap* map) {
     struct ext2_inode inode;
-    ext2_extent_handle_t extents;
-
-    auto retval = ext2fs_read_inode(fs, ino, &inode);
-    if (retval) return retval;
-
+    errcode_t ret = ext2fs_read_inode(fs, ino, &inode);
+    if (ret) return parse_extfs_error(fs, ino, ret);
+    map->fm_mapped_extents = 0;
     if (!ext2fs_inode_has_valid_blocks2(fs, &inode)) {
         LOG_DEBUG("ext2fs_inode_has_valid_blocks2");
         return 0;
     }
 
-    retval = ext2fs_extent_open(fs, ino, &extents);
-    if (retval == EXT2_ET_INODE_NOT_EXTENT) {
+    ext2_extent_handle_t extents;
+    ret = ext2fs_extent_open(fs, ino, &extents);
+    if (ret == EXT2_ET_INODE_NOT_EXTENT) {
         LOG_DEBUG("EXT2_ET_INODE_NOT_EXTENT");
         return 0;
     }
-
-    auto ret = ino_iter_extents(fs, ino, extents, blocks);
-    ext2fs_extent_free(extents);
-    return ret;
-}
-
-static int do_ext2fs_fiemap(ext2_filsys fs, ext2_ino_t ino, struct photon::fs::fiemap* map) {
-    std::vector<std::pair<off_t, size_t>> blocks;
-    errcode_t ret = ino_iter_blocks(fs, ino, blocks);
     if (ret) return parse_extfs_error(fs, ino, ret);
-    if (map->fm_extent_count == 0) {
-        map->fm_mapped_extents = blocks.size();
-        return 0;
+    DEFER(ext2fs_extent_free(extents));
+
+    const blk64_t blocksize = fs->blocksize;
+    const blk64_t first = map->fm_start / blocksize;
+    // one past the last block of the range; the end of the file if the
+    // length is FIEMAP_MAX_OFFSET or runs past the end of the address space
+    uint64_t end = map->fm_start + map->fm_length;
+    if (end < map->fm_start)
+        end = ~0ULL;
+    const blk64_t last = end / blocksize + (end % blocksize != 0);
+
+    int op = EXT2_EXTENT_ROOT;
+    if (first > 0) {
+        ret = ext2fs_extent_goto(extents, first);
+        if (ret == EXT2_ET_EXTENT_NO_NEXT || ret == EXT2_ET_EXTENT_NOT_FOUND) {
+            // the first block is in a hole or past the last extent: the
+            // extent tree is walked from the root and the extents before
+            // the range are skipped
+            op = EXT2_EXTENT_ROOT;
+        } else if (ret) {
+            return parse_extfs_error(fs, ino, ret);
+        } else {
+            op = EXT2_EXTENT_CURRENT;
+        }
     }
-    photon::fs::fiemap_extent *ext_buf = &map->fm_extents[0];
-    size_t count = std::min(blocks.size(), (size_t)map->fm_extent_count);
-    map->fm_mapped_extents = count;
-    for (size_t i = 0; i < count; i++) {
-        LOG_DEBUG("find block ` `", blocks[i].first * fs->blocksize, blocks[i].second * fs->blocksize);
-        ext_buf[i].fe_physical = blocks[i].first * fs->blocksize;
-        ext_buf[i].fe_length = blocks[i].second * fs->blocksize;
+
+    uint32_t needed = 0;
+    struct ext2fs_extent extent;
+    for (;;) {
+        ret = ext2fs_extent_get(extents, op, &extent);
+        if (ret) break;
+        op = EXT2_EXTENT_NEXT;
+        if (!(extent.e_flags & EXT2_EXTENT_FLAGS_LEAF)) continue;
+        if (extent.e_lblk + extent.e_len <= first) continue;
+        if (extent.e_lblk >= last) break;
+        if (needed < map->fm_extent_count) {
+            LOG_DEBUG("find block ` `", extent.e_pblk * blocksize, extent.e_len * blocksize);
+            auto &e = map->fm_extents[needed];
+            e.fe_logical = extent.e_lblk * blocksize;
+            e.fe_physical = extent.e_pblk * blocksize;
+            e.fe_length = extent.e_len * blocksize;
+            e.fe_flags = 0;
+        }
+        needed++;
     }
-    return 0;
+    if (ret != EXT2_ET_EXTENT_NO_NEXT && ret != 0) return parse_extfs_error(fs, ino, ret);
+    map->fm_mapped_extents = needed;
+    return needed > map->fm_extent_count && map->fm_extent_count != 0 ? -EOVERFLOW : 0;
 }
 
 static ssize_t do_ext2fs_getxattr(ext2_filsys fs, ext2_ino_t ino, const char *name, void *value,
