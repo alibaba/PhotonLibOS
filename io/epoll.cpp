@@ -208,7 +208,7 @@ ok:     entry.interests |= eint;
         // or it may call epoll_wait without any idle
         timeout = (timeout && timeout < 1024) ? 1 : timeout / 1024;
         timeout &= 0x7fffffff;  // make sure less than INT32_MAX
-        while (_engine_fd > 0) {
+        while (_engine_fd >= 0) {
             int ret = ::epoll_wait(_engine_fd, _events, LEN(_events), timeout);
             if (ret < 0) {
                 ERRNO err;
@@ -265,20 +265,23 @@ ok:     entry.interests |= eint;
     }
     virtual ssize_t wait_for_events(void** data, size_t count,
                                     Timeout timeout) override {
-        int ret = ::photon::wait_for_fd_readable(_engine_fd, timeout);
-        if (ret < 0) {
-            return errno == ETIMEDOUT ? 0 : -1;
+        // A nonblocking drain must not compete with a waiter on the epoll fd.
+        if (timeout.expiration()) {
+            int ret = ::photon::wait_for_fd_readable(_engine_fd, timeout);
+            if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
         }
         auto ptr = data;
         auto end = data + count;
-        wait_for_events(0,  // pass timeout as 0 to avoid another wait
+    again:
+        auto cached = _events_remain;
+        int ret = wait_for_events(0,  // pass timeout as 0 to avoid another wait
             [&](void* data) __INLINE__ { *ptr++ = data; },
             [&]() __INLINE__ {  // make sure each fd receives all possible events
                 return (end - ptr) >= 3;
             });
-        if (ptr == data) {
-            return 0;
-        }
+        if (ret < 0) return -1;
+        // Cached events may all have lost their watches.
+        if (cached && !_events_remain && ptr == data) goto again;
         return ptr - data;
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout) override {
