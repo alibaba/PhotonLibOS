@@ -169,7 +169,12 @@ struct BlkDevInfo {
     uint64_t offered = 0;           // FEATURE_*, effective
     uint64_t negotiated = 0;        // FEATURE_*, effective
 
-    uint8_t sector_size_shift = 9;  // 2^9 = 512 bytes, REQUESTED
+    // 2^9 = 512 bytes ... 2^12 = 4096 bytes, REQUESTED. tcmu sets it through the
+    // backstore's control options, which only newer kernels know: on a kernel that
+    // keeps 512, start() fails with ENOTSUP instead of exporting a device of the
+    // wrong granularity, so the caller can serve its backend through an aligned
+    // adapter and start again with 512-byte blocks.
+    uint8_t sector_size_shift = 9;
 
     // REQUESTED, and the one field here a recovery loop cannot do without: a
     // transport that grades its adoption Full validates the registration's

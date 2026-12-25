@@ -2060,12 +2060,13 @@ struct TcmuDeviceImpl : IBlkDevice {
         if (c.info.identity.size() >= BS_NAME_BUF)
             LOG_ERROR_RETURN(ENAMETOOLONG, -1, "device identity is too long for a tcmu backstore name (` bytes, max `)",
                              c.info.identity.size(), BS_NAME_BUF - 1);
-        if (c.info.size % 512)
-            LOG_ERROR_RETURN(EINVAL, -1, "size ` is not a multiple of the 512-byte tcmu sector",
-                             c.info.size);
-        if (c.info.sector_size_shift != 9)
-            LOG_WARN("tcmu forces a 512-byte sector; ignoring sector_size_shift=`",
-                     (int)c.info.sector_size_shift);
+        // the block size is the logical sector the device presents; start() sets
+        // it through the backstore's control file before enable, and answers
+        // ENOTSUP when the kernel does not take it (see blk.h)
+        uint64_t block = 1ul << c.info.sector_size_shift;
+        if (c.info.size % block)
+            LOG_ERROR_RETURN(EINVAL, -1, "size ` is not a multiple of the `-byte tcmu block",
+                             c.info.size, block);
         // Never derived from the identity: the tcm_loop WWN space is host-wide, so
         // two applications that chose the same identity under different HBAs would
         // compute the same WWN and hang their LUNs off one target.
@@ -2200,12 +2201,18 @@ struct TcmuDeviceImpl : IBlkDevice {
         } else if (create_backstore() < 0)
             return -1;
 
-        // geometry: hw_block_size is read-only and the kernel sets it to 512 at
-        // enable, so read it back as authoritative
+        // geometry: hw_block_size is the read-only view of what the kernel took;
+        // it is 512 unless create_backstore() set another one and the kernel
+        // accepted it. A kernel that ignored the option keeps 512, and a device of
+        // another block size must not be served with 512: the backend would get
+        // I/O the layer cannot serve.
         char hp[300];
         snprintf(hp, sizeof(hp), "%s/attrib/hw_block_size", bs_path);
         server.block_size = (uint32_t)cfg_read_u64(hp, 512);
         if (!server.block_size) server.block_size = 512;
+        if (server.block_size != (1ul << cfg.info.sector_size_shift)) {
+            LOG_ERROR_RETURN(ENOTSUP, -1, "this kernel keeps the tcmu block at ` bytes and cannot present `; serve the backend through an aligned adapter and ask for 512-byte blocks", server.block_size, 1ul << cfg.info.sector_size_shift);
+        }
         server.dev_size = cfg.info.size;
         server.num_lbas = cfg.info.size / server.block_size;
         server.backend = backend;
@@ -2517,6 +2524,18 @@ struct TcmuDeviceImpl : IBlkDevice {
             }
         }
 
+        if (cfg.info.sector_size_shift != 9) {
+            // the control file takes comma-separated options; `hw_block_size=` is
+            // among them on kernels that allow another block size, and a kernel
+            // that does not know it ignores the line silently -- start() reads
+            // hw_block_size back after enable to tell the two apart
+            snprintf(p, sizeof(p), "%s/control", bs_path);
+            char opt[64];
+            snprintf(opt, sizeof(opt), "hw_block_size=%llu\n",
+                     1ull << cfg.info.sector_size_shift);
+            if (cfg_write(p, opt) < 0)
+                LOG_ERROR_RETURN(ENOTSUP, -1, "no `: this kernel cannot set the tcmu block size, so a backend of 4 KiB units has to be served through an aligned adapter at 512-byte blocks", p);
+        }
         snprintf(p, sizeof(p), "%s/enable", bs_path);
         if (cfg_write(p, "1") < 0)
             return -1;
@@ -2548,6 +2567,10 @@ struct TcmuDeviceImpl : IBlkDevice {
         uint64_t sz = cfg_read_u64(p, 0);
         if (sz != cfg.info.size)
             LOG_ERROR_RETURN(EINVAL, -1, "size drift: registration `, requested `", sz, cfg.info.size);
+        snprintf(p, sizeof(p), "%s/attrib/hw_block_size", bs_path);
+        uint64_t block = cfg_read_u64(p, 512);
+        if (block != (1ul << cfg.info.sector_size_shift))
+            LOG_ERROR_RETURN(EINVAL, -1, "block size drift: registration `, requested `", block, 1ul << cfg.info.sector_size_shift);
         created = false;
         return 0;
     }
