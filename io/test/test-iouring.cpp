@@ -15,6 +15,8 @@ limitations under the License.
 */
 
 #include <sys/time.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <fcntl.h>
 #include <unordered_map>

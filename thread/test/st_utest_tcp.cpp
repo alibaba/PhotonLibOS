@@ -5,7 +5,6 @@
 
 // #include <st.h>
 #include <assert.h>
-#include <poll.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -76,11 +75,8 @@ void* tcp_client(void* /*arg*/)
     return NULL;
 }
 
-<<<<<<< HEAD
-VOID TEST(TcpTest, TcpConnection)
-=======
 #ifdef __linux__
-TEST(TcpTest, PollZeroTimeout)
+VOID TEST(TcpTest, PollZeroTimeout)
 {
     pollfd pds[16];
     for (auto& p : pds) {
@@ -101,8 +97,7 @@ TEST(TcpTest, PollZeroTimeout)
 }
 #endif
 
-TEST(TcpTest, TcpConnection)
->>>>>>> 237f85d (fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869))
+VOID TEST(TcpTest, TcpConnection)
 {
     st_thread_t svr = st_thread_create(tcp_server, NULL, 1, 0);
     EXPECT_TRUE(svr != NULL);
