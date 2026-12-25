@@ -5,6 +5,7 @@
 
 // #include <st.h>
 #include <assert.h>
+#include <poll.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -75,7 +76,33 @@ void* tcp_client(void* /*arg*/)
     return NULL;
 }
 
+<<<<<<< HEAD
 VOID TEST(TcpTest, TcpConnection)
+=======
+#ifdef __linux__
+TEST(TcpTest, PollZeroTimeout)
+{
+    pollfd pds[16];
+    for (auto& p : pds) {
+        int fds[2];
+        ASSERT_EQ(0, pipe(fds));
+        ::close(fds[0]);
+        p = {fds[1], POLLIN | POLLOUT, 0};
+    }
+    // On epoll, the last two pipes dispatched fill the 32-slot batch
+    // with one and three callbacks respectively.
+    pds[1].events = POLLIN;
+    pds[0].events |= POLLPRI;
+    EXPECT_EQ(16, st_poll(pds, 16, 0));
+    for (auto& p : pds) {
+        EXPECT_TRUE(p.revents & (POLLERR | POLLHUP));
+        ::close(p.fd);
+    }
+}
+#endif
+
+TEST(TcpTest, TcpConnection)
+>>>>>>> 237f85d (fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869))
 {
     st_thread_t svr = st_thread_create(tcp_server, NULL, 1, 0);
     EXPECT_TRUE(svr != NULL);
