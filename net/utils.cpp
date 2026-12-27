@@ -21,6 +21,12 @@ limitations under the License.
 #include <sys/socket.h>
 #include <unistd.h>
 
+<<<<<<< HEAD
+=======
+#include <chrono>
+#include <list>
+#include <memory>
+>>>>>>> de85c83 ([Backport][0.8 to 0.7] | | | fix(http): honor the request deadline during DNS resolution (#1842) (#1865) (#1871) (#1874) (#1875))
 #include <thread>
 #include <string>
 
@@ -251,6 +257,7 @@ bool Base64Decode(std::string_view in, std::string &out) {
 }
 
 class DefaultResolver : public Resolver {
+<<<<<<< HEAD
 public:
     DefaultResolver(uint64_t cache_ttl, uint64_t resolve_timeout)
         : dnscache_(cache_ttl), resolve_timeout_(resolve_timeout) {}
@@ -271,6 +278,64 @@ public:
             return ip;
         };
         return *(dnscache_.borrow(host, ctr));
+=======
+protected:
+    struct IPAddrNode : public intrusive_list_node<IPAddrNode> {
+        IPAddr addr;
+        IPAddrNode(IPAddr addr) : addr(addr) {}
+    };
+    struct IPAddrList : public intrusive_list<IPAddrNode>, spinlock {
+        ~IPAddrList() { delete_all(); }
+    };
+    struct ResolveCtx {
+        std::string host;
+        spinlock lock;
+        IPAddrList *addrs;
+        photon::semaphore sem;
+    };
+
+public:
+    DefaultResolver(uint64_t cache_ttl, uint64_t resolve_timeout)
+        : dnscache_(cache_ttl), resolve_timeout_(resolve_timeout) {}
+    IPAddr resolve(const char *host, uint64_t timeout = -1UL) override {
+        if (timeout > resolve_timeout_)
+            timeout = resolve_timeout_;
+        auto ctr = [&]() -> IPAddrList* {
+            std::unique_ptr<IPAddrList> addrs(new IPAddrList());
+            auto ctx = std::make_shared<ResolveCtx>();
+            ctx->addrs = addrs.get();
+            ctx->host = host;
+            std::thread([ctx]() {
+                auto cb = [&](IPAddr addr) -> int {
+                    SCOPED_LOCK(ctx->lock);
+                    if (ctx->addrs) {
+                        ctx->addrs->push_back(new IPAddrNode(addr));
+                    }
+                    return 0;
+                };
+                _gethostbyname(ctx->host.c_str(), cb);
+                ctx->sem.signal(1);
+            }).detach();
+            auto ret = ctx->sem.wait(1, timeout);
+            auto error = errno;
+            SCOPED_LOCK(ctx->lock);
+            ctx->addrs = nullptr;
+            if (ret < 0)
+                LOG_ERROR_RETURN(error, nullptr, "DNS resolution failed for `", host);
+            if (addrs->empty())
+                LOG_ERROR_RETURN(ENOENT, nullptr, "No usable DNS address for `", host);
+            return addrs.release();
+        };
+        auto ips = dnscache_.borrow(host, ctr, 1UL * 1000);
+        if (!ips || ips->empty()) {
+            ips.recycle(true);
+            LOG_ERRNO_RETURN(0, IPAddr(), "Domain resolution for ` failed", host);
+        }
+        SCOPED_LOCK(*ips);
+        auto ret = ips->front();
+        ips->node = ret->next();  // access in round robin order
+        return ret->addr;
+>>>>>>> de85c83 ([Backport][0.8 to 0.7] | | | fix(http): honor the request deadline during DNS resolution (#1842) (#1865) (#1871) (#1874) (#1875))
     }
 
     void resolve(const char *host, Delegate<void, IPAddr> func) override { func(resolve(host)); }
