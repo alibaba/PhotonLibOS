@@ -1952,6 +1952,62 @@ TEST_F(NbdTest, restarting_with_the_same_owned_backend_deletes_it_exactly_once) 
     EXPECT_EQ(1, destroyed.load());
 }
 
+// A backend whose fallocate answers EOPNOTSUPP: IFile::trim() cannot punch a hole
+// through it. Does not own the wrapped file, exactly as BackendProbe does not.
+class NoTrimFile : public test::BackendProbe {
+public:
+    explicit NoTrimFile(fs::IFile* f) : test::BackendProbe(f) {}
+    int fallocate(int, off_t, off_t) override { errno = EOPNOTSUPP; return -1; }
+};
+
+// The protocol's trim is a hint that leaves the contents undefined (proto.md: after a
+// NBD_CMD_TRIM "a client MUST NOT make any assumptions about the contents"), so a
+// backend that keeps the data honours it. FEATURE_DISCARD_AS_ZEROES is this device's
+// own promise on top, settled together with SEND_TRIM: where it was asked for a backend
+// that cannot punch a hole has the range cleared, and -- FLUSH not offered, so the
+// client was given no command to ask with -- that clearing is persisted before the
+// reply, exactly as a WRITE_ZEROES is. Without the bit the same TRIM keeps the data and
+// syncs nothing.
+TEST_F(NbdTest, a_trim_the_backend_cannot_punch_clears_the_range_under_discard_as_zeroes) {
+#ifdef __linux__
+    for (uint64_t with_bit : {FEATURE_DISCARD_AS_ZEROES, uint64_t(0)}) {
+        NoTrimFile backend(file);
+        BlkDevInfo info = make_info();
+        info.features &= ~FEATURE_FLUSH;
+        info.features |= with_bit;
+        NbdConfig cfg(info);
+        cfg.loopback_device = false;
+        cfg.enable_tcp = true;
+        cfg.tcp_endpoint = net::EndPoint("127.0.0.1", 0);
+        auto dev = new_nbd_device(cfg);
+        ASSERT_NE(nullptr, dev);
+        DEFER(delete dev);
+        ASSERT_EQ(0, dev->start(&backend));
+        DEFER(dev->shutdown());
+        EXPECT_EQ(info.features, dev->get_info().negotiated) << "with_bit " << with_bit;
+        net::EndPoint ep;
+        ASSERT_EQ(0, dev->get_server_sockets().tcp->getsockname(ep));
+
+        NbdTestClient cli;
+        ASSERT_EQ(0, cli.connect_tcp("127.0.0.1", ep.port));
+        ASSERT_EQ(0, cli.handshake());
+        std::vector<char> pat(8192, 0x36), back(8192);
+        ASSERT_EQ(0, cli.xfer(NBD_CMD_WRITE, 0, pat.data(), pat.size()));
+        int syncs_before = backend.datasyncs.load();
+        ASSERT_EQ(0, cli.xfer(NBD_CMD_TRIM, 0, nullptr, 8192));
+        ASSERT_EQ(0, cli.xfer(NBD_CMD_READ, 0, back.data(), back.size()));
+        if (with_bit) {
+            for (int i = 0; i < 8192; i++)
+                ASSERT_EQ(0, back[i]) << "byte " << i;
+            EXPECT_EQ(syncs_before + 1, backend.datasyncs.load());
+        } else {
+            EXPECT_EQ(0, memcmp(pat.data(), back.data(), pat.size()));
+            EXPECT_EQ(syncs_before, backend.datasyncs.load());
+        }
+    }
+#endif
+}
+
 // FUA means the bytes are durable before the reply, and the reply is the device's
 // word that they are. pwritev2(RWF_DSYNC) cannot carry that word: IFile::pwritev2 is
 // not pure virtual and its base body discards `flags` and forwards to pwritev, so a

@@ -560,6 +560,12 @@ inline uint64_t negotiated_features(uint64_t f, uint64_t requested) {
            ((f & (1ULL << VIRTIO_BLK_F_WRITE_ZEROES)) ? FEATURE_WRITE_ZEROES : 0);
 }
 
+// What virtio_blk_serve_chain needs from the settled set: the three bits a discard
+// or a write zeroes depends on. The engine answers a range request whose bit is
+// not among them VIRTIO_BLK_S_UNSUPP, before it reaches the backend.
+static constexpr uint64_t VIRTIO_BLK_RANGE_OPS =
+    FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+
 #define VIRTIO_BLK_T_IN     0
 #define VIRTIO_BLK_T_OUT    1
 #define VIRTIO_BLK_T_FLUSH  4
@@ -803,9 +809,10 @@ using VirtioBlkTranslate = TempDelegate<void*, uint64_t, size_t, bool>;
 // buffer whose meaning is not defined, and is refused rather than served on a
 // guess; so is a READ's or WRITE's payload that is not a whole number of sectors.
 // A refusal is written into the status byte whenever the chain was walked to its
-// end, so the driver is told instead of being left with whatever it put there.
+// end, so the driver is told instead of being left with whatever it put there; a
+// chain that offers no writable byte for it is refused and nothing is done.
 uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_through,
-                               bool unmap_zeroes, bool allow_indirect, const char* serial,
+                               uint64_t range_ops, bool allow_indirect, const char* serial,
                                const char* tag, const vring_desc* desc, uint16_t head,
                                uint32_t ring_num, uint64_t capacity,
                                VirtioBlkTranslate translate, uint32_t* written);
@@ -1033,9 +1040,12 @@ public:
     // transport that never derives this is slow, whereas one that defaults the
     // other way is lossy, and the slow one is the one a test notices.
     std::atomic<bool> write_through{true};
-    // whether a discarded range is promised to read back as zeros (FEATURE_DISCARD_AS_ZEROES
-    // negotiated): only then does a write zeroes with the UNMAP flag deallocate the range
-    std::atomic<bool> unmap_zeroes{false};
+    // the VIRTIO_BLK_RANGE_OPS bits the frontend settled, from the NEGOTIATED word
+    // and never from the offer: a discard or a write zeroes whose bit is clear is
+    // answered VIRTIO_BLK_S_UNSUPP untouched, FEATURE_DISCARD_AS_ZEROES makes a
+    // write zeroes with the UNMAP flag deallocate and a discard the backend cannot
+    // trim clear the range
+    std::atomic<uint64_t> range_ops{0};
     // VIRTIO_RING_F_EVENT_IDX state, per queue. Set by the transport from the
     // NEGOTIATED features, never from what we offered: if the peer masks bit 29
     // off we must fall back to the flags semantics, and deciding from our own

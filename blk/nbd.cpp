@@ -609,8 +609,14 @@ struct NbdDeviceImpl : NbdDevice {
         // the request, so there is one source of truth for what went on the wire. The
         // handshake lets a client accept these flags or not connect at all -- it cannot
         // decline one and keep the session -- so what we advertised is what was settled.
+        // The protocol's trim leaves the contents undefined (proto.md: "a client MUST
+        // NOT make any assumptions about the contents"), so SEND_TRIM on its own
+        // settles FEATURE_DISCARD; FEATURE_DISCARD_AS_ZEROES rides on the same flag
+        // because a client cannot decline one flag and keep another: when it was asked
+        // for, TRIM clears the range the backend cannot punch a hole in (see below).
         cfg.info.negotiated = ((trans_flags & NBD_TRANS_SEND_FLUSH) ? FEATURE_FLUSH : 0) |
-                              ((trans_flags & NBD_TRANS_SEND_TRIM) ? FEATURE_DISCARD : 0) |
+                              ((trans_flags & NBD_TRANS_SEND_TRIM) ?
+                                   FEATURE_DISCARD | (cfg.info.features & FEATURE_DISCARD_AS_ZEROES) : 0) |
                               ((trans_flags & NBD_TRANS_SEND_WRITE_ZEROES) ? FEATURE_WRITE_ZEROES : 0);
 #ifdef __linux__
         LOG_INFO("nbd device started, ", VALUE(cfg.info.identity), VALUE(cfg.info.size), make_named_value("loopback_node", (const char*)loopback_node));
@@ -1053,8 +1059,27 @@ struct NbdDeviceImpl : NbdDevice {
             if (cfg.read_only) { err = NBD_EPERM; break; }
             if (oob) { err = NBD_EINVAL; break; }
             if (backend->trim(offset, len) < 0) {
-                err = errno_to_nbd(errno);
-                break;
+                // the two spellings of "this backend has no hole-punch", as in
+                // WRITE_ZEROES below; any other errno is the backend's own answer
+                if (errno != EOPNOTSUPP && errno != ENOSYS) {
+                    err = errno_to_nbd(errno);
+                    break;
+                }
+                // The protocol's trim is a hint that leaves the contents undefined,
+                // so a server that keeps the data honours it. FEATURE_DISCARD_AS_ZEROES
+                // is this device's own promise on top (reported in `negotiated` together
+                // with SEND_TRIM), so where it was asked for a backend that cannot punch a
+                // hole has the range cleared instead, as tcmu does under LBPRZ and the
+                // virtio engine under write_zeroes_may_unmap.
+                if (cfg.info.features & FEATURE_DISCARD_AS_ZEROES) {
+                    err = write_zeroes_fallback(offset, len);
+                    if (err != NBD_SUCCESS)
+                        break;
+                    // the clearing is a write: under write_through its completion is the
+                    // only durability promise made (see WRITE_ZEROES below)
+                    if (write_through && backend->fdatasync() < 0)
+                        err = errno_to_nbd(errno);
+                }
             }
             // FUA is legal on TRIM as well, and a punch-hole the client asked to be
             // durable is not durable until the filesystem's metadata is: the same

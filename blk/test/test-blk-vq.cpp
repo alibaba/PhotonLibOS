@@ -522,17 +522,29 @@ public:
     // in a world where tables are permitted -- and none of their chains carries
     // VRING_DESC_F_INDIRECT, so nothing about them changes. Pinning the negotiation
     // gate (B4) therefore needs an EXPLICIT false; the default cannot do it.
-    // `unmap_zeroes` defaults to what the test device negotiated: discard reads back
-    // as zeros, so a write zeroes with the UNMAP flag may deallocate
+    // `range_ops` defaults to the three bits the test device negotiated: discard and
+    // write zeroes, with discard reading back as zeros, so a write zeroes with the
+    // UNMAP flag may deallocate. The engine answers a range request whose bit is not
+    // among them VIRTIO_BLK_S_UNSUPP.
     uint8_t serve(GuestChain& c, bool read_only, uint32_t* written,
                   bool write_through = false, fs::IFile* backend = nullptr,
                   uint32_t ring_num = RING_NUM, bool allow_indirect = true,
-                  bool unmap_zeroes = true) {
+                  uint64_t range_ops = VIRTIO_BLK_RANGE_OPS) {
         VirtioBlkTranslate tr;
         tr.bind(&c, &chain_translate);
         return virtio_blk_serve_chain(backend ? backend : img.file, read_only, write_through,
-                                      unmap_zeroes, allow_indirect, CHAIN_SERIAL, "vq",
+                                      range_ops, allow_indirect, CHAIN_SERIAL, "vq",
                                       c.desc.data(), 0, ring_num, CHAIN_CAPACITY, tr, written);
+    }
+    // the same, on a device large enough that a request at the published limit is
+    // inside the capacity, so what refuses it -- if anything -- is the limit alone
+    uint8_t serve_on_large_device(GuestChain& c, uint64_t capacity, fs::IFile* backend,
+                                  uint32_t* written) {
+        VirtioBlkTranslate tr;
+        tr.bind(&c, &chain_translate);
+        return virtio_blk_serve_chain(backend, false, false, VIRTIO_BLK_RANGE_OPS, true,
+                                      CHAIN_SERIAL, "vq", c.desc.data(), 0, RING_NUM, capacity,
+                                      tr, written);
     }
     ssize_t read_back(void* dst, size_t n) {
         return img.file->pread(dst, n, (off_t) (CHAIN_SECTOR << 9));
@@ -565,7 +577,7 @@ public:
     uint8_t serve_directed(DirectedGuest& g, uint32_t* written, bool allow_indirect = true) {
         VirtioBlkTranslate tr;
         tr.bind(&g, &directed_translate);
-        return virtio_blk_serve_chain(img.file, false, false, false, allow_indirect, CHAIN_SERIAL, "vq",
+        return virtio_blk_serve_chain(img.file, false, false, 0, allow_indirect, CHAIN_SERIAL, "vq",
                                       g.c.desc.data(), 0, RING_NUM, CHAIN_CAPACITY,
                                       tr, written);
     }
@@ -575,7 +587,7 @@ public:
     uint8_t serve_racing(RacingGuest& g, uint32_t* written, fs::IFile* backend = nullptr) {
         VirtioBlkTranslate tr;
         tr.bind(&g, &racing_translate);
-        return virtio_blk_serve_chain(backend ? backend : img.file, false, false, true, true,
+        return virtio_blk_serve_chain(backend ? backend : img.file, false, false, VIRTIO_BLK_RANGE_OPS, true,
                                       CHAIN_SERIAL, "vq", g.c.desc.data(), 0, RING_NUM,
                                       CHAIN_CAPACITY, tr, written);
     }
@@ -1231,6 +1243,29 @@ TEST_F(ChainFixture, a_write_zeroes_with_the_unmap_flag_may_deallocate_the_range
     EXPECT_EQ(0, memcmp(tail.data(), back + 512, 512));
 }
 
+// The trim() that serves the UNMAP flag is persisted under write-through too: a punch
+// hole is filesystem metadata the journal has to hold before this completion, so the
+// GOOD is worth what a written zeroing's is -- one fdatasync, and no write.
+TEST_F(ChainFixture, a_write_zeroes_with_the_unmap_flag_served_by_trim_is_persisted_under_write_through) {
+    seed_range();
+    GuestChain c;
+    put_header(c, VIRTIO_BLK_T_WRITE_ZEROES);
+    put_range(c, CHAIN_SECTOR, 1, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP);
+    size_t st = put_status(c);
+    c.finish();
+
+    test::BackendProbe backend(img.file);   // forwards fallocate: the trim() succeeds
+    uint32_t written = 0;
+    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, true, &backend));
+    EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
+    EXPECT_EQ(0, backend.writes.load());
+    EXPECT_EQ(1, backend.datasyncs.load());
+    uint8_t back[512];
+    ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+    const uint8_t zeros[512] = {};
+    EXPECT_EQ(0, memcmp(zeros, back, sizeof(back)));
+}
+
 // Where the backend cannot trim, the UNMAP flag is answered by clearing the
 // range in place: zero_range is not available on this backend either (the
 // probe answers ENOSYS to both), so the zeros are written, and under
@@ -1301,7 +1336,8 @@ TEST_F(ChainFixture, the_unmap_flag_clears_the_range_in_place_without_discard_as
     c.finish();
 
     uint32_t written = 0;
-    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, false, nullptr, RING_NUM, true, false));
+    EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, false, nullptr, RING_NUM, true,
+                                    FEATURE_DISCARD | FEATURE_WRITE_ZEROES));
     EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
     uint8_t back[1024];
     ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
@@ -1310,6 +1346,149 @@ TEST_F(ChainFixture, the_unmap_flag_clears_the_range_in_place_without_discard_as
     std::vector<uint8_t> tail(512);
     fill_pattern(tail.data(), tail.size(), 0x22);
     EXPECT_EQ(0, memcmp(tail.data(), back + 512, 512));
+}
+
+// FEATURE_DISCARD_AS_ZEROES negotiated is the device's promise that a completed
+// discard reads back as zeros. The probe inherits fallocate's ENOSYS default, so
+// trim() cannot serve it: with the bit the range is cleared instead and, under
+// write-through, that clearing is persisted before the completion; without the bit
+// a discard is a hint and the data stays, with nothing persisted.
+TEST_F(ChainFixture, a_discard_the_backend_cannot_trim_clears_the_range_under_discard_as_zeroes) {
+    for (uint64_t range_ops : {VIRTIO_BLK_RANGE_OPS, FEATURE_DISCARD | FEATURE_WRITE_ZEROES}) {
+        seed_range();
+        GuestChain c;
+        put_header(c, VIRTIO_BLK_T_DISCARD);
+        put_range(c, CHAIN_SECTOR, 1);
+        size_t st = put_status(c);
+        c.finish();
+
+        test::BackendProbe backend(img.file);
+        uint32_t written = 0;
+        EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, true, &backend, RING_NUM, true, range_ops));
+        EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
+        uint8_t back[1024];
+        ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+        if (range_ops & FEATURE_DISCARD_AS_ZEROES) {
+            const uint8_t zeros[512] = {};
+            EXPECT_EQ(0, memcmp(zeros, back, 512));
+            EXPECT_EQ(1, backend.datasyncs.load());
+        } else {
+            EXPECT_EQ(0, memcmp(pattern.data(), back, 512));
+            EXPECT_EQ(0, backend.writes.load());
+            EXPECT_EQ(0, backend.datasyncs.load());
+        }
+    }
+}
+
+// A request whose feature the frontend did not negotiate is not one this device
+// agreed to serve: VIRTIO_BLK_S_UNSUPP, and the backend is left alone, whichever
+// of the two bits is missing.
+TEST_F(ChainFixture, a_range_request_whose_feature_was_not_negotiated_is_unsupported) {
+    struct Case {
+        uint32_t type;
+        uint64_t range_ops;
+        const char* what;
+    };
+    for (const Case& k : std::vector<Case>{
+             {VIRTIO_BLK_T_DISCARD, FEATURE_WRITE_ZEROES, "discard without VIRTIO_BLK_F_DISCARD"},
+             {VIRTIO_BLK_T_DISCARD, 0, "discard with no feature settled at all"},
+             {VIRTIO_BLK_T_WRITE_ZEROES, FEATURE_DISCARD, "write zeroes without VIRTIO_BLK_F_WRITE_ZEROES"},
+             {VIRTIO_BLK_T_WRITE_ZEROES, FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES,
+              "write zeroes with the UNMAP flag but without its own feature"},
+         }) {
+        seed_range();
+        GuestChain c;
+        put_header(c, k.type);
+        put_range(c, CHAIN_SECTOR, 1, k.type == VIRTIO_BLK_T_WRITE_ZEROES ?
+                                           VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP : 0);
+        size_t st = put_status(c);
+        c.finish();
+
+        test::BackendProbe backend(img.file);
+        uint32_t written = 0;
+        EXPECT_EQ(VIRTIO_BLK_S_UNSUPP, serve(c, false, &written, false, &backend, RING_NUM, true,
+                                             k.range_ops)) << k.what;
+        EXPECT_EQ(VIRTIO_BLK_S_UNSUPP, *c.at(st)) << k.what;
+        EXPECT_EQ(0, backend.writes.load()) << k.what;
+        uint8_t back[512];
+        ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+        EXPECT_EQ(0, memcmp(pattern.data(), back, sizeof(back))) << k.what;
+    }
+}
+
+// The per-request limits published in virtio_blk_config are enforced: a request at
+// the limit is served, one sector past it is refused before anything reaches the
+// backend. The capacity here is far above the limit, so it is the limit that
+// refuses and not the end of the device. The served one is a trim() on a backend
+// that answers it without a filesystem, so the 2 GiB it names costs nothing.
+class TrimOkFile : public test::BackendProbe {
+public:
+    explicit TrimOkFile(fs::IFile* f) : test::BackendProbe(f) {}
+    int fallocate(int, off_t, off_t) override {
+        trims.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    std::atomic<int> trims{0};
+};
+
+TEST_F(ChainFixture, a_range_request_over_the_published_limit_is_refused) {
+    const uint64_t capacity = (uint64_t) VIRTIO_BLK_MAX_DISCARD_SECTORS << 10;   // twice the limit
+    TrimOkFile backend(img.file);
+    for (uint32_t type : std::vector<uint32_t>{VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_WRITE_ZEROES}) {
+        uint32_t limit = type == VIRTIO_BLK_T_DISCARD ? VIRTIO_BLK_MAX_DISCARD_SECTORS
+                                                      : VIRTIO_BLK_MAX_WRITE_ZEROES_SECTORS;
+        uint32_t flags = type == VIRTIO_BLK_T_WRITE_ZEROES ? VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP : 0;
+        int trims_before = backend.trims.load();
+        {
+            GuestChain c;
+            put_header(c, type);
+            put_range(c, 0, limit, flags);
+            size_t st = put_status(c);
+            c.finish();
+            uint32_t written = 0;
+            EXPECT_EQ(VIRTIO_BLK_S_OK, serve_on_large_device(c, capacity, &backend, &written)) << "type " << type;
+            EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st)) << "type " << type;
+            EXPECT_EQ(trims_before + 1, backend.trims.load()) << "type " << type;
+        }
+        {
+            seed_range();
+            GuestChain c;
+            put_header(c, type);
+            put_range(c, 0, limit + 1, flags);
+            size_t st = put_status(c);
+            c.finish();
+            uint32_t written = 0;
+            EXPECT_EQ(VIRTIO_BLK_S_IOERR, serve_on_large_device(c, capacity, &backend, &written)) << "type " << type;
+            EXPECT_EQ(VIRTIO_BLK_S_IOERR, *c.at(st)) << "type " << type;
+            EXPECT_EQ(trims_before + 1, backend.trims.load()) << "type " << type;
+            uint8_t back[512];
+            ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+            EXPECT_EQ(0, memcmp(pattern.data(), back, sizeof(back))) << "type " << type;
+        }
+    }
+}
+
+// A chain with a header and a range but no writable byte for the status has nowhere
+// for a refusal to be written, so nothing is done to the backend: the request used
+// to be served and completed with nothing written back to the driver.
+TEST_F(ChainFixture, a_range_request_without_a_status_byte_is_refused_and_leaves_the_backend_alone) {
+    for (uint32_t type : std::vector<uint32_t>{VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_WRITE_ZEROES}) {
+        seed_range();
+        GuestChain c;
+        put_header(c, type);
+        put_range(c, CHAIN_SECTOR, 1);
+        c.finish();   // no put_status()
+
+        test::BackendProbe backend(img.file);
+        uint32_t written = 1;
+        EXPECT_EQ(VIRTIO_BLK_S_IOERR, serve(c, false, &written, true, &backend)) << "type " << type;
+        EXPECT_EQ(0u, written) << "type " << type;
+        EXPECT_EQ(0, backend.writes.load()) << "type " << type;
+        EXPECT_EQ(0, backend.datasyncs.load()) << "type " << type;
+        uint8_t back[512];
+        ASSERT_EQ((ssize_t) sizeof(back), read_back(back, sizeof(back)));
+        EXPECT_EQ(0, memcmp(pattern.data(), back, sizeof(back))) << "type " << type;
+    }
 }
 
 TEST_F(ChainFixture, a_range_request_past_the_end_is_refused_and_leaves_the_data) {

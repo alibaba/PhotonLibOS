@@ -769,7 +769,7 @@ struct DescStream {
 };
 
 uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_through,
-                               bool unmap_zeroes, bool allow_indirect, const char* serial,
+                               uint64_t range_ops, bool allow_indirect, const char* serial,
                                const char* tag,
                                const vring_desc* desc, uint16_t head,
                                uint32_t ring_num, uint64_t capacity,
@@ -1003,6 +1003,8 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
         status = wr.tail(1);
         if (status)
             wr.drop_back(1);
+        else
+            bad = true;   // nowhere to say how it went, so nothing may be done
         // the header is copied out rather than read in place: it may span two
         // descriptors, and a copy is what keeps the fields the bound check
         // below reads identical to the ones the dispatch acts on -- guest
@@ -1021,6 +1023,7 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
     virtio_blk_discard_write_zeroes range{};
     bool range_op = (hdr.type == VIRTIO_BLK_T_DISCARD || hdr.type == VIRTIO_BLK_T_WRITE_ZEROES);
     uint64_t sector = hdr.sector;
+    bool unsupp = false;
     if (!bad && range_op) {
         // exactly one payload and nothing else readable; the status byte is
         // the only writable byte either way (checked as `stray` below)
@@ -1031,16 +1034,26 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
         } else {
             rd.take_front(&range, sizeof(range));
             sector = range.sector;
+            // A request whose feature the frontend did not negotiate is one this
+            // device did not agree to serve, and it is answered without touching the
+            // backend. virtio 1.2 §5.2.6 says the same of the flags: a discard's are
+            // reserved and a write zeroes defines UNMAP alone.
+            uint64_t need = (hdr.type == VIRTIO_BLK_T_DISCARD) ? FEATURE_DISCARD : FEATURE_WRITE_ZEROES;
+            uint32_t known = (hdr.type == VIRTIO_BLK_T_DISCARD) ? 0 : VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP;
+            if (!(range_ops & need)) {
+                LOG_ERROR("virtio-blk `: request type ` needs a feature the frontend did not negotiate",
+                          tag, hdr.type);
+                unsupp = true;
+            } else if (range.flags & ~known) {
+                uint32_t bad_flags = range.flags;
+                LOG_ERROR("virtio-blk `: request type ` carries unsupported flags `", tag, hdr.type,
+                          bad_flags);
+                unsupp = true;
+            }
         }
     }
-    // virtio 1.2 §5.2.6: a discard's flags are reserved and a write zeroes
-    // defines UNMAP alone; any other bit is a request this device does not
-    // support, answered without touching the backend
-    uint32_t known = (hdr.type == VIRTIO_BLK_T_DISCARD) ? 0 : VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP;
     uint32_t range_flags = range.flags;
-    if (!bad && range_op && (range_flags & ~known)) {
-        LOG_ERROR("virtio-blk `: request type ` carries unsupported flags `", tag, hdr.type,
-                  range_flags);
+    if (unsupp) {
         st = VIRTIO_BLK_S_UNSUPP;
     } else if (bad) {
         st = VIRTIO_BLK_S_IOERR;
@@ -1074,6 +1087,13 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
         // tcmu (out_of_bounds) and nbd (oob) both gate it; this core did not.
         // num_sectors is 32 bits, so the shifted range cannot wrap.
         bool oob = lba && (sector > (capacity >> 9) || want > capacity - (sector << 9));
+        // The per-request limit published in virtio_blk_config (§5.2.4), which the
+        // driver sizes its requests from: a request naming more than it is either a
+        // broken driver or an offer that drifted from what is enforced, and left
+        // unenforced it turns one request into thousands of backend writes.
+        uint32_t max_sectors = (hdr.type == VIRTIO_BLK_T_DISCARD) ? VIRTIO_BLK_MAX_DISCARD_SECTORS
+                                                                 : VIRTIO_BLK_MAX_WRITE_ZEROES_SECTORS;
+        bool over_limit = range_op && range.num_sectors > max_sectors;
         if (stray) {
             LOG_ERROR("virtio-blk `: request type ` carries ` bytes the wrong way",
                       tag, hdr.type, stray);
@@ -1085,9 +1105,14 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
             LOG_ERROR("virtio-blk `: request type ` carries ` bytes, not a whole sector count",
                       tag, hdr.type, want);
             st = VIRTIO_BLK_S_IOERR;
+        } else if (over_limit) {
+            uint32_t num_sectors = range.num_sectors;
+            LOG_ERROR("virtio-blk `: request type ` names ` sectors, the limit is `",
+                      tag, hdr.type, num_sectors, max_sectors);
+            st = VIRTIO_BLK_S_IOERR;
         } else if (oob) {
             LOG_ERROR("virtio-blk `: ` bytes at sector ` past the `-byte end",
-                      tag, want, hdr.sector, capacity);
+                      tag, want, sector, capacity);
             st = VIRTIO_BLK_S_IOERR;
         } else switch (hdr.type) {
         case VIRTIO_BLK_T_IN: {
@@ -1141,9 +1166,29 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
             // data honours the request; so does one whose backend cannot trim.
             // Only a backend that failed for another reason reports an error.
             if (read_only) { st = VIRTIO_BLK_S_IOERR; break; }
-            if (backend->trim(off, want) < 0 && errno != EOPNOTSUPP && errno != ENOSYS) {
-                LOG_ERROR("virtio-blk `: discard failed, off `, ", tag, off, ERRNO());
-                st = VIRTIO_BLK_S_IOERR;
+            if (backend->trim(off, want) < 0) {
+                if (errno != EOPNOTSUPP && errno != ENOSYS) {
+                    LOG_ERROR("virtio-blk `: discard failed, off `, ", tag, off, ERRNO());
+                    st = VIRTIO_BLK_S_IOERR;
+                    break;
+                }
+                // FEATURE_DISCARD_AS_ZEROES negotiated is the device's promise that
+                // a completed discard reads back as zeros (what write_zeroes_may_unmap
+                // and tcmu's LBPRZ tell the initiator). A backend that cannot punch a
+                // hole keeps the range cleared instead, as tcmu's UNMAP does under
+                // LBPRZ, and the clearing owes what any zeroing owes under write-through.
+                if (range_ops & FEATURE_DISCARD_AS_ZEROES) {
+                    if (zero_fill(backend, off, want) != 0) {
+                        LOG_ERROR("virtio-blk `: discard failed to clear, off `, ", tag, off, ERRNO());
+                        st = VIRTIO_BLK_S_IOERR;
+                        break;
+                    }
+                    if (write_through && backend->fdatasync() < 0) {
+                        LOG_ERROR("virtio-blk `: write-through persist failed after discard, off `, ",
+                                  tag, off, ERRNO());
+                        st = VIRTIO_BLK_S_IOERR;
+                    }
+                }
             }
             break;
         case VIRTIO_BLK_T_WRITE_ZEROES: {
@@ -1153,7 +1198,8 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
             // that cannot trim has the range cleared in place instead, so the
             // request still leaves zeros behind whatever it answers.
             if (read_only) { st = VIRTIO_BLK_S_IOERR; break; }
-            bool unmap = unmap_zeroes && (range_flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP);
+            bool unmap = (range_ops & FEATURE_DISCARD_AS_ZEROES) &&
+                         (range_flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP);
             if (unmap && backend->trim(off, want) != 0) {
                 if (errno != EOPNOTSUPP && errno != ENOSYS) {
                     LOG_ERROR("virtio-blk `: write zeroes (unmap) failed, off `, ", tag, off, ERRNO());
@@ -1167,6 +1213,10 @@ uint8_t virtio_blk_serve_chain(fs::IFile* backend, bool read_only, bool write_th
                 st = VIRTIO_BLK_S_IOERR;
                 break;   // nothing was zeroed, so there is nothing to persist
             }
+            // The persist is owed whichever of the two served it. A punch hole is a
+            // filesystem metadata change like the zeros are data: before the journal
+            // holds it, a crash hands the old contents back over a range this
+            // completion called zeros.
             if (write_through && backend->fdatasync() < 0) {
                 LOG_ERROR("virtio-blk `: write-through persist failed after write zeroes, off `, ",
                           tag, off, ERRNO());
@@ -1587,7 +1637,7 @@ void VirtQueueServer::handle_req(uint16_t head, uint64_t gen) {
     uint32_t written = 0;
     virtio_blk_serve_chain(backend, read_only,
                            write_through.load(std::memory_order_relaxed),
-                           unmap_zeroes.load(std::memory_order_relaxed),
+                           range_ops.load(std::memory_order_relaxed),
                            indirect_desc.load(std::memory_order_relaxed),
                            serial, tag, desc, head,
                            num, capacity.load(std::memory_order_relaxed),

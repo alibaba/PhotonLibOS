@@ -648,8 +648,11 @@ struct UblkDeviceImpl : IBlkDevice {
         // liveness check to consult is destroy_orphan(), whose DEL_DEV is a different
         // operation carrying a different contract; it used to be cited here, which put
         // the descriptor one level below the axis blk.h asks about.
-        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES |
-                          FEATURE_WRITE_ZEROES;
+        // FEATURE_DISCARD_AS_ZEROES is not offered: the kernel's ublk_params carry
+        // discard and write zeroes limits back, not a read-zero promise, so
+        // params_features() could not reconstruct the bit and validate_params()
+        // would refuse every reattachment of a config that asked for it.
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
         cfg.info.backlog = BlkBacklog::KernelSide;
         cfg.info.shutdown_refusal = BlkShutdownRefusal::RefusesWhenAttached;
         cfg.info.resize_effect = BlkResizeEffect::NotifiedOrFailed;

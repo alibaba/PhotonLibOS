@@ -1134,9 +1134,9 @@ struct VduseDeviceImpl : IBlkDevice {
                         // word is known; the engine only acts on the decision.
                         vqs[i]->srv.write_through.store(!(negotiated & (1ULL << VIRTIO_BLK_F_FLUSH)),
                                                         std::memory_order_relaxed);
-                        vqs[i]->srv.unmap_zeroes.store(negotiated_features(negotiated, cfg.info.features) &
-                                                           FEATURE_DISCARD_AS_ZEROES,
-                                                       std::memory_order_relaxed);
+                        vqs[i]->srv.range_ops.store(negotiated_features(negotiated, cfg.info.features) &
+                                                        VIRTIO_BLK_RANGE_OPS,
+                                                    std::memory_order_relaxed);
                     }
                 }
             }
@@ -2847,9 +2847,9 @@ struct VduseDeviceImpl : IBlkDevice {
                                                 std::memory_order_relaxed);
                 vqs[i]->srv.write_through.store(!(negotiated & (1ULL << VIRTIO_BLK_F_FLUSH)),
                                                 std::memory_order_relaxed);
-                vqs[i]->srv.unmap_zeroes.store(negotiated_features(negotiated, cfg.info.features) &
-                                                   FEATURE_DISCARD_AS_ZEROES,
-                                               std::memory_order_relaxed);
+                vqs[i]->srv.range_ops.store(negotiated_features(negotiated, cfg.info.features) &
+                                                VIRTIO_BLK_RANGE_OPS,
+                                            std::memory_order_relaxed);
             }
         }
         // EVERY queue, not just queue 0: an adopted device receives no further

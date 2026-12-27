@@ -1224,9 +1224,9 @@ struct VhostUserDeviceImpl : IBlkDevice {
                 // which is the one that says whether it will send FLUSH.
                 vqs[i]->srv.write_through.store(!(negotiated & (1ULL << VIRTIO_BLK_F_FLUSH)),
                                                 std::memory_order_relaxed);
-                vqs[i]->srv.unmap_zeroes.store(negotiated_features(f, cfg.info.features) &
-                                                   FEATURE_DISCARD_AS_ZEROES,
-                                               std::memory_order_relaxed);
+                vqs[i]->srv.range_ops.store(negotiated_features(f, cfg.info.features) &
+                                                VIRTIO_BLK_RANGE_OPS,
+                                            std::memory_order_relaxed);
             }
             LOG_INFO("vhost-user negotiated features ", HEX(negotiated));
             // Ring enablement is tied to this bit: SET_VRING_ENABLE "should be sent
@@ -1869,7 +1869,7 @@ struct VhostUserDeviceImpl : IBlkDevice {
             // arrive. Being wrong here costs a sync per write until SET_FEATURES
             // re-derives it; defaulting the other way would cost durability.
             q->srv.write_through.store(true, std::memory_order_relaxed);
-            q->srv.unmap_zeroes.store(false, std::memory_order_relaxed);
+            q->srv.range_ops.store(0, std::memory_order_relaxed);
             q->x.enabled.store(false, std::memory_order_relaxed);
         }
     }

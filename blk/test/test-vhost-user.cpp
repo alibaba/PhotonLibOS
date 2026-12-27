@@ -76,9 +76,12 @@ namespace blk {
 #define T_OUT 1
 #define T_FLUSH 4
 #define T_GET_ID 8
+#define T_DISCARD 11
+#define T_WRITE_ZEROES 13
 #define ID_BYTES 20        // the fixed width a GET_ID fills, however short the serial
 #define S_OK 0
 #define S_IOERR 1
+#define S_UNSUPP 2
 #define F_VERSION_1     (1ULL << 32)
 #define F_BLK_RO        (1ULL << 5)
 #define F_BLK_SIZE      (1ULL << 6)
@@ -1785,6 +1788,50 @@ TEST_F(VhostUserTest, discard_and_write_zeroes_are_published_and_negotiated) {
     EXPECT_EQ(1u << 22, max_write_zeroes);
     EXPECT_EQ(1, may_unmap);   // discard is offered, so write zeroes may unmap
     EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, dev->get_info().negotiated);
+}
+
+// A frontend that declines one of the two bits settles without it, and the engine
+// then answers that request VIRTIO_BLK_S_UNSUPP before anything reaches the backend:
+// a driver has no feature to send it under, and serving it would be a discard the
+// caller cannot see in `negotiated`. The bit that was accepted is still served: the
+// write zeroes zeroes its range on the probe's image.
+TEST_F(VhostUserTest, a_range_request_the_frontend_declined_is_unsupported) {
+    test::BackendProbe probe(file);
+    VhostUserController::Config cfg(make_info());
+    cfg.sock_path = SOCK_PATH;
+    cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+    auto dev = ctl->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    auto pat = pattern(0x5a);
+    ASSERT_EQ((ssize_t) pat.size(), file->pwrite(pat.data(), pat.size(), 1 << 20));
+
+    // (sector, num_sectors, flags) as the 16-byte payload a range request carries
+    struct __attribute__((packed)) Range {
+        uint64_t sector;
+        uint32_t num_sectors;
+        uint32_t flags;
+    };
+    Range range{1 << 11, (uint32_t)(pat.size() >> 9), 0};
+    int rc = run_frontend([&](MockFrontend& fe) -> int {
+        if (!fe.connect_to(SOCK_PATH)) return ECONNREFUSED;
+        fe.decline = F_BLK_DISCARD;
+        if (!fe.negotiate(false)) return EPROTO;
+        if (fe.features & F_BLK_DISCARD) return EPROTO;   // the mask did not take
+        if (!(fe.features & F_BLK_WRITE_ZEROES)) return EPROTONOSUPPORT;
+        if (fe.do_request(T_DISCARD, 0, &range, sizeof(range), false) != S_UNSUPP) return EIO;
+        if (fe.do_request(T_WRITE_ZEROES, 0, &range, sizeof(range), false) != S_OK) return EIO;
+        return 0;
+    });
+    ASSERT_EQ(0, rc);
+    EXPECT_EQ(0, dev->get_info().negotiated & FEATURE_DISCARD);
+    EXPECT_EQ(FEATURE_WRITE_ZEROES, dev->get_info().negotiated & FEATURE_WRITE_ZEROES);
+    std::vector<char> back(pat.size(), 0x11);
+    ASSERT_EQ((ssize_t) back.size(), file->pread(back.data(), back.size(), 1 << 20));
+    for (size_t i = 0; i < back.size(); i++)
+        ASSERT_EQ(0, back[i]) << "byte " << i;
 }
 
 // discard without the read-zero guarantee: the feature bit is offered and settled,

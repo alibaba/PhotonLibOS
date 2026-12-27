@@ -630,6 +630,15 @@ TEST_F(TcmuTest, config_validation) {
     EXPECT_EQ(nullptr, sys->new_device(bad));
     EXPECT_EQ(EINVAL, errno);
 
+    // tcmu has its own validate() rather than validate_info(), so the dependency the
+    // other transports enforce has to be enforced here too: the read-zero promise
+    // without a discard to attach it to would advertise LBPRZ with LBPME clear
+    bad = cfg;
+    bad.info.features = FEATURE_FLUSH | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+    errno = 0;
+    EXPECT_EQ(nullptr, sys->new_device(bad));
+    EXPECT_EQ(EINVAL, errno);
+
     // a null backend is start()'s to reject: it is not part of the config
     auto dev = sys->new_device(cfg);
     ASSERT_NE(nullptr, dev);
@@ -1888,6 +1897,111 @@ TEST_F(TcmuTest, write_same_with_a_data_block_of_another_size_is_invalid) {
     }
 }
 
+// UNMAP does not bypass the block: the data-out buffer is checked before the branch
+// that trims, so a short payload is INVALID FIELD with UNMAP set exactly as without
+// it, and the backend is untouched. A full block that is not zeros is written even
+// with UNMAP set -- SBC has a device that does not deallocate write the block (Table
+// 237, note e) -- and a punch hole after writing it would destroy the block.
+TEST_F(TcmuTest, write_same_with_unmap_validates_and_writes_the_block) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    std::vector<char> before(4096, 0x3c);
+    struct iovec biov{before.data(), before.size()};
+    ASSERT_EQ((ssize_t) before.size(), file->pwritev(&biov, 1, IO_OFF));
+    std::vector<char> short_block(256, 0x7e);
+    std::vector<char> block(512);
+    for (size_t i = 0; i < block.size(); i++) block[i] = (char)(i * 17 + 5);
+    const uint64_t lba = IO_OFF / 512;
+    auto write_same_unmap = [&](const std::vector<char>& payload, SgResult& r) -> int {
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            uint8_t cdb[16];
+            memset(cdb, 0, sizeof(cdb));
+            cdb[0] = 0x93;
+            cdb[1] = 0x08;   // UNMAP, NDOB clear: the block is in the data-out buffer
+            for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+            cdb[13] = 8;
+            rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(payload.data()), payload.size(),
+                       SG_DXFER_TO_DEV, r);
+        });
+        return rc;
+    };
+
+    SgResult r;
+    ASSERT_EQ(0, write_same_unmap(short_block, r)) << "SG_IO failed";
+    EXPECT_INVALID_FIELD(r);
+    std::vector<char> after(4096, 0);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    EXPECT_EQ(0, memcmp(before.data(), after.data(), before.size()));
+
+    r = SgResult{};
+    ASSERT_EQ(0, write_same_unmap(block, r)) << "SG_IO failed";
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) with UNMAP and a data block did not return GOOD";
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (uint32_t b = 0; b < 8; b++)
+        ASSERT_EQ(0, memcmp(block.data(), after.data() + (size_t) b * 512, 512))
+            << "block " << b << " does not hold the pattern";
+}
+
+// A WRITE SAME(16) with UNMAP over a zero block is served by trim() on this backend.
+// It is a write-class command (the Linux sd driver routes BLKZEROOUT here, see
+// blk/special-cmds.md), so with FEATURE_FLUSH absent -- WCE=0, no flush command to
+// ask with -- its completion is the only durability promise made, and the punch hole
+// is persisted before it just as the written zeros would be.
+TEST_F(TcmuTest, a_write_same_unmap_served_by_trim_is_persisted_under_write_through) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    cfg.info.features = FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    std::vector<char> pattern(8 * 512);
+    for (size_t i = 0; i < pattern.size(); i++) pattern[i] = (char)(i * 11 + 1);
+    struct iovec piov{pattern.data(), pattern.size()};
+    ASSERT_EQ((ssize_t) pattern.size(), file->pwritev(&piov, 1, IO_OFF));
+    const std::vector<char> zero_block(512, 0);
+    int syncs_before = probe.datasyncs.load();
+
+    const uint64_t lba = IO_OFF / 512;
+    SgResult r;
+    int rc = -1;
+    test::run_off_vcpu([&] {
+        uint8_t cdb[16];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x93;
+        cdb[1] = 0x08;
+        for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+        cdb[13] = 8;
+        rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(zero_block.data()), zero_block.size(),
+                   SG_DXFER_TO_DEV, r);
+    });
+    ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) UNMAP with a zero block did not return GOOD";
+    EXPECT_EQ(0, probe.writes.load());   // trim() served it: nothing was written
+    EXPECT_EQ(syncs_before + 1, probe.datasyncs.load());
+    std::vector<char> after(pattern.size(), 0x5a);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (size_t i = 0; i < after.size(); i++)
+        ASSERT_EQ(0, after[i]) << "backend not zeroed at byte " << i;
+}
+
 TEST_F(TcmuTest, write_same_rejects_anchor_and_block_data_bits) {
     if (skip_reason) return;
     auto cfg = make_cfg(/*loopback=*/true);
@@ -1976,48 +2090,57 @@ TEST_F(TcmuTest, write_same_count_zero_is_invalid_and_vpd_b0_reports_wsnz) {
     EXPECT_INVALID_FIELD(ws_r);   // count 0 is invalid under WSNZ=1
 }
 
-// LBPRZ, advertised in RC16 byte 14, promises reads after an unmap return zeros. When
-// the backend cannot punch a hole -- trim() answers EOPNOTSUPP and zero_range() with it,
-// so zero_fill() falls back to writing zeroes -- emul_unmap must still zero the range
-// instead of swallowing the error and reporting GOOD over the old bytes. NoTrimFile
-// makes that fallback the only path. Killing mutation: restore
-// `trim() < 0 && errno != EOPNOTSUPP && errno != ENOSYS` (the unsupported trim is
-// swallowed, the range keeps its pattern, and the backend readback below is non-zero).
+// LBPRZ is advertised (RC16 byte 14, VPD 0xB2) exactly while FEATURE_DISCARD_AS_ZEROES
+// is in force, and promises reads after an unmap return zeros. When the backend cannot
+// punch a hole -- trim() answers EOPNOTSUPP and zero_range() with it, so zero_fill()
+// falls back to writing zeroes -- emul_unmap must then still zero the range instead of
+// swallowing the error and reporting GOOD over the old bytes. Without the bit UNMAP is a
+// hint, as SBC allows: the same trim failure keeps the pattern. NoTrimFile makes the
+// fallback the only path. Killing mutation: drop the `features & FEATURE_DISCARD_AS_ZEROES`
+// test before zero_fill (the hint case zeroes too), or gate the zeroing on
+// FEATURE_DISCARD alone and request the two bits separately (the premise is the second).
 TEST_F(TcmuTest, unmap_zeroes_when_the_backend_cannot_trim) {
     if (skip_reason) return;
-    auto cfg = make_cfg(/*loopback=*/true);
-    NoTrimFile backend(file);   // trim/zero_range unsupported; pwritev reaches `file`
-    auto dev = sys->new_device(cfg);
-    ASSERT_NE(nullptr, dev);
-    DEFER(delete dev);
-    ASSERT_EQ(0, dev->start(&backend));   // ownership=false: `file` stays the fixture's
-    DEFER(dev->shutdown());
-    std::string sd = wait_photon_sd(IMG_SIZE / 512);
-    ASSERT_FALSE(sd.empty());
+    for (uint64_t with_bit : {FEATURE_DISCARD_AS_ZEROES, uint64_t(0)}) {
+        auto cfg = make_cfg(/*loopback=*/true);
+        cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES | with_bit;
+        NoTrimFile backend(file);   // trim/zero_range unsupported; pwritev reaches `file`
+        auto dev = sys->new_device(cfg);
+        ASSERT_NE(nullptr, dev);
+        DEFER(delete dev);
+        ASSERT_EQ(0, dev->start(&backend));   // ownership=false: `file` stays the fixture's
+        DEFER(dev->shutdown());
+        std::string sd = wait_photon_sd(IMG_SIZE / 512);
+        ASSERT_FALSE(sd.empty());
 
-    std::vector<char> wbuf(IO_LEN);
-    for (size_t i = 0; i < IO_LEN; i++) wbuf[i] = (char)(i * 13 + 7);
-    int rc = -1;
-    test::run_off_vcpu([&] {
-        int fd = open_sd(sd, O_RDWR);
-        if (fd < 0) { rc = errno ? errno : EIO; return; }
-        DEFER(::close(fd));
-        if (::pwrite(fd, wbuf.data(), IO_LEN, IO_OFF) != (ssize_t)IO_LEN) { rc = errno ? errno : EIO; return; }
-        if (::fsync(fd) < 0) { rc = errno ? errno : EIO; return; }
-        uint64_t range[2] = {IO_OFF, IO_LEN};
-        if (::ioctl(fd, BLKDISCARD, range) < 0) { rc = errno ? errno : EIO; return; }
-        rc = 0;
-    });
-    int e = rc;
-    ASSERT_EQ(0, e) << "write/BLKDISCARD with a no-trim backend failed (errno=" << e << ")";
+        std::vector<char> wbuf(IO_LEN);
+        for (size_t i = 0; i < IO_LEN; i++) wbuf[i] = (char)(i * 13 + 7);
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            int fd = open_sd(sd, O_RDWR);
+            if (fd < 0) { rc = errno ? errno : EIO; return; }
+            DEFER(::close(fd));
+            if (::pwrite(fd, wbuf.data(), IO_LEN, IO_OFF) != (ssize_t)IO_LEN) { rc = errno ? errno : EIO; return; }
+            if (::fsync(fd) < 0) { rc = errno ? errno : EIO; return; }
+            uint64_t range[2] = {IO_OFF, IO_LEN};
+            if (::ioctl(fd, BLKDISCARD, range) < 0) { rc = errno ? errno : EIO; return; }
+            rc = 0;
+        });
+        int e = rc;
+        ASSERT_EQ(0, e) << "write/BLKDISCARD with a no-trim backend failed (errno=" << e << ")";
 
-    // authoritative check on the backend image: the trim was unsupported, so the fix
-    // zero-filled the range rather than leave the pattern and report GOOD.
-    std::vector<char> bbuf(IO_LEN, 0x5a);
-    struct iovec iov{bbuf.data(), IO_LEN};
-    ASSERT_EQ((ssize_t)IO_LEN, file->preadv(&iov, 1, IO_OFF));
-    for (size_t i = 0; i < IO_LEN; i++)
-        ASSERT_EQ(0, bbuf[i]) << "backend range not zeroed at byte " << i;
+        // authoritative check on the backend image: the trim was unsupported, so with
+        // the read-zero promise the range was zero-filled; as a hint it kept the pattern
+        std::vector<char> bbuf(IO_LEN, 0x5a);
+        struct iovec iov{bbuf.data(), IO_LEN};
+        ASSERT_EQ((ssize_t)IO_LEN, file->preadv(&iov, 1, IO_OFF));
+        if (with_bit) {
+            for (size_t i = 0; i < IO_LEN; i++)
+                ASSERT_EQ(0, bbuf[i]) << "backend range not zeroed at byte " << i;
+        } else {
+            EXPECT_EQ(0, memcmp(wbuf.data(), bbuf.data(), IO_LEN));
+        }
+    }
 }
 
 TEST_F(TcmuTest, timeout_knobs) {

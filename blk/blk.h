@@ -37,7 +37,12 @@ static constexpr uint64_t FEATURE_DISCARD       = 1ull << 1;
 // transport tell an initiator it may turn a zeroing into a deallocation:
 // tcmu's LBPRZ and virtio-blk's write_zeroes_may_unmap are published only
 // while it is in force, and a write zeroes carrying the UNMAP flag is
-// answered by trim() only then, by clearing the range otherwise.
+// answered by trim() only then, by clearing the range otherwise. While it is
+// negotiated a completed discard leaves the range reading as zeros whatever
+// the backend can do: trim() where it can punch a hole, a zeroing where it
+// cannot (EOPNOTSUPP / ENOSYS). Without it a discard is a hint and a backend
+// that cannot trim keeps the data. ublk does not offer this bit: its kernel
+// parameters cannot carry it back for validate_params() to compare.
 static constexpr uint64_t FEATURE_DISCARD_AS_ZEROES = 1ull << 2;
 static constexpr uint64_t FEATURE_WRITE_ZEROES  = 1ull << 3;
 
@@ -158,7 +163,8 @@ struct BlkDevInfo {
     // and FEATURE_DISCARD, with FEATURE_DISCARD_AS_ZEROES, only where IFile::trim's
     // fallocate punch-hole exists, because zeroing has a portable spelling and
     // discarding does not; a punched hole reads back as zeros by definition, so the
-    // second bit is offered wherever the first is. So `features & ~offered` shows the requests a transport
+    // second bit is offered wherever the first is, except on ublk. So `features &
+    // ~offered` shows the requests a transport
     // accepted and cannot honour only where it accepts them -- nbd turns `features`
     // straight into transmission flags, which a client takes as a whole session or not
     // at all, so its factory refuses an unoffered bit with EINVAL and the expression is
