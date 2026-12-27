@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 #include "../extfs.h"
+#include <photon/fs/fiemap.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -825,6 +826,66 @@ TEST_F(ExtfsTest, Statfs) {
 // while the group descriptors right next to it go through it. The buffered copy
 // must not be allowed to overwrite the superblock when it gets flushed, or every
 // field libext2fs updates at close time is silently rolled back.
+TEST_F(ExtfsTest, Fiemap) {
+    auto file = fs->open("/test_fiemap", O_RDWR | O_CREAT | O_TRUNC, 0755);
+    ASSERT_NE(nullptr, file);
+    DEFER(delete file);
+    char buf[4096];
+    memset(buf, 1, sizeof(buf));
+    // three extents, separated by holes: at 0, at 1 MiB and at 3 MiB
+    ASSERT_EQ((ssize_t)sizeof(buf), file->pwrite(buf, sizeof(buf), 0));
+    ASSERT_EQ((ssize_t)sizeof(buf), file->pwrite(buf, sizeof(buf), 1 << 20));
+    ASSERT_EQ((ssize_t)sizeof(buf), file->pwrite(buf, sizeof(buf), 3 << 20));
+    delete file;  // flushes the writes
+    file = fs->open("/test_fiemap", O_RDONLY, 0);
+    ASSERT_NE(nullptr, file);
+
+    // the count alone
+    photon::fs::fiemap count(0, ~0ULL, 0);
+    ASSERT_EQ(0, file->fiemap(&count));
+    ASSERT_EQ(3u, count.fm_mapped_extents);
+
+    // the whole file
+    photon::fs::fiemap_t<4> all(0, ~0ULL);
+    ASSERT_EQ(0, file->fiemap(&all));
+    ASSERT_EQ(3u, all.fm_mapped_extents);
+    uint64_t logical[3] = {0, 1 << 20, 3 << 20};
+    for (int i = 0; i < 3; i++) {
+        auto &e = all.fm_extents[i];
+        EXPECT_EQ(logical[i], e.fe_logical);
+        EXPECT_EQ(4096u, e.fe_length);
+        EXPECT_EQ(0u, e.fe_physical % 4096);
+        EXPECT_NE(0u, e.fe_physical);
+        for (int j = 0; j < i; j++)
+            EXPECT_NE(all.fm_extents[j].fe_physical, e.fe_physical);
+    }
+
+    // a range of the file, up to but not including its end
+    photon::fs::fiemap_t<4> part(1 << 20, 2 << 20);
+    ASSERT_EQ(0, file->fiemap(&part));
+    ASSERT_EQ(1u, part.fm_mapped_extents);
+    EXPECT_EQ(1 << 20, part.fm_extents[0].fe_logical);
+
+    // a range that starts in a hole
+    photon::fs::fiemap_t<4> from_hole(2 << 20, ~0ULL);
+    ASSERT_EQ(0, file->fiemap(&from_hole));
+    ASSERT_EQ(1u, from_hole.fm_mapped_extents);
+    EXPECT_EQ(3 << 20, from_hole.fm_extents[0].fe_logical);
+
+    // a range past the end of the file
+    photon::fs::fiemap_t<4> past_end(4 << 20, ~0ULL);
+    ASSERT_EQ(0, file->fiemap(&past_end));
+    ASSERT_EQ(0u, past_end.fm_mapped_extents);
+
+    // a buffer too small for the range: what fits is mapped, the
+    // number needed is reported
+    photon::fs::fiemap_t<2> small(0, ~0ULL);
+    ASSERT_EQ(-1, file->fiemap(&small));
+    EXPECT_EQ(EOVERFLOW, errno);
+    EXPECT_EQ(3u, small.fm_mapped_extents);
+    EXPECT_EQ(1 << 20, small.fm_extents[1].fe_logical);
+}
+
 TEST(BufferFile, superblock_survives_a_buffered_session) {
     std::string image_path = "/tmp/test_buffer_coherency.img";
     auto image = photon::fs::open_localfile_adaptor(image_path.c_str(),
