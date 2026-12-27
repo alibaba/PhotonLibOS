@@ -23,6 +23,7 @@ limitations under the License.
 
 #include <chrono>
 #include <list>
+#include <memory>
 #include <thread>
 #include <string>
 
@@ -264,33 +265,50 @@ protected:
     struct IPAddrList : public intrusive_list<IPAddrNode>, spinlock {
         ~IPAddrList() { delete_all(); }
     };
+    struct ResolveCtx {
+        std::string host;
+        spinlock lock;
+        IPAddrList *addrs;
+        photon::semaphore sem;
+    };
+
 public:
     DefaultResolver(uint64_t cache_ttl, uint64_t resolve_timeout)
         : dnscache_(cache_ttl), resolve_timeout_(resolve_timeout) {}
-    IPAddr resolve(const char *host) override {
+    IPAddr resolve(const char *host, uint64_t timeout = -1UL) override {
+        if (timeout > resolve_timeout_)
+            timeout = resolve_timeout_;
         auto ctr = [&]() -> IPAddrList* {
-            auto addrs = new IPAddrList();
-            photon::semaphore sem;
-            std::thread([&]() {
-                auto now = std::chrono::steady_clock::now();
-                IPAddrList ret;
-                auto cb = [&](IPAddr addr) {
-                    ret.push_back(new IPAddrNode(addr));
+            std::unique_ptr<IPAddrList> addrs(new IPAddrList());
+            auto ctx = std::make_shared<ResolveCtx>();
+            ctx->addrs = addrs.get();
+            ctx->host = host;
+            std::thread([ctx]() {
+                auto cb = [&](IPAddr addr) -> int {
+                    SCOPED_LOCK(ctx->lock);
+                    if (ctx->addrs) {
+                        ctx->addrs->push_back(new IPAddrNode(addr));
+                    }
                     return 0;
                 };
-                _gethostbyname(host, cb);
-                auto time_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-                                        std::chrono::steady_clock::now() - now).count();
-                if ((uint64_t)time_elapsed <= resolve_timeout_) {
-                    addrs->push_back(std::move(ret));
-                    sem.signal(1);
-                }
+                _gethostbyname(ctx->host.c_str(), cb);
+                ctx->sem.signal(1);
             }).detach();
-            sem.wait(1, resolve_timeout_);
-            return addrs;
+            auto ret = ctx->sem.wait(1, timeout);
+            auto error = errno;
+            SCOPED_LOCK(ctx->lock);
+            ctx->addrs = nullptr;
+            if (ret < 0)
+                LOG_ERROR_RETURN(error, nullptr, "DNS resolution failed for `", host);
+            if (addrs->empty())
+                LOG_ERROR_RETURN(ENOENT, nullptr, "No usable DNS address for `", host);
+            return addrs.release();
         };
-        auto ips = dnscache_.borrow(host, ctr);
-        if (ips->empty()) LOG_ERRNO_RETURN(0, IPAddr(), "Domain resolution for ` failed", host);
+        auto ips = dnscache_.borrow(host, ctr, 1UL * 1000);
+        if (!ips || ips->empty()) {
+            ips.recycle(true);
+            LOG_ERRNO_RETURN(0, IPAddr(), "Domain resolution for ` failed", host);
+        }
         SCOPED_LOCK(*ips);
         auto ret = ips->front();
         ips->node = ret->next();  // access in round robin order

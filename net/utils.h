@@ -155,7 +155,7 @@ class Resolver : public Object {
 public:
     // When failed, return an Undefined IPAddr
     // Normally dns servers return multiple ips in random order, choosing the first one should suffice.
-    virtual IPAddr resolve(const char* host) = 0;
+    virtual IPAddr resolve(const char* host, uint64_t timeout = -1UL) = 0;
     virtual void resolve(const char* host, Delegate<void, IPAddr> func) = 0;
     virtual void discard_cache(const char* host, IPAddr ip = IPAddr()) = 0;  // discard current cache of ip
 };
