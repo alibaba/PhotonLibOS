@@ -28,6 +28,9 @@ limitations under the License.
 #undef private
 #undef protected
 
+#include <algorithm>
+#include <map>
+#include <set>
 #include <thread>
 #include <functional>
 #include <gmock/gmock.h>
@@ -46,6 +49,7 @@ limitations under the License.
 #include <photon/fs/range-split.h>
 #include <photon/fs/range-split-vi.h>
 #include <photon/fs/filesystem.h>
+#include <photon/fs/forwardfs.h>
 #include <photon/fs/xfile.h>
 #include <photon/fs/aligned-file.h>
 #include <photon/common/utility.h>
@@ -2206,6 +2210,165 @@ TEST(Walker, basic) {
     count++;
   }
   EXPECT_EQ(2, count);
+}
+
+struct WalkerFailOpendirFS : public ForwardFSBase<IFileSystem> {
+  std::string fail_path;
+  WalkerFailOpendirFS(IFileSystem* fs, std::string path)
+      : ForwardFSBase<IFileSystem>(fs), fail_path(std::move(path)) {}
+  photon::fs::DIR* opendir(const char* pathname) override {
+    if (fail_path == pathname) {
+      errno = EIO;
+      return nullptr;
+    }
+    return ForwardFSBase<IFileSystem>::opendir(pathname);
+  }
+};
+
+class WalkerFakeDIR : public photon::fs::DIR {
+ public:
+  struct Entry {
+    std::string name;
+    uint8_t type;
+  };
+  std::vector<::dirent> entries;
+  size_t idx = 0;
+  explicit WalkerFakeDIR(const std::vector<Entry>& list) {
+    for (const auto& e : list) {
+      ::dirent d;
+      memset(&d, 0, sizeof(d));
+      d.d_type = e.type;
+      memcpy(d.d_name, e.name.c_str(), e.name.size() + 1);
+      entries.push_back(d);
+    }
+  }
+  int closedir() override { return 0; }
+  struct dirent* get() override {
+    return idx < entries.size() ? &entries[idx] : nullptr;
+  }
+  int next() override {
+    idx++;
+    return idx < entries.size() ? 1 : 0;
+  }
+  void rewinddir() override { idx = 0; }
+  void seekdir(long long loc) override {
+    idx = loc > 0 ? loc : 0;
+  }
+  long long telldir() override { return idx; }
+};
+
+class WalkerMockFS : public ForwardFSBase<IFileSystem> {
+ public:
+  std::map<std::string, std::vector<WalkerFakeDIR::Entry>> dirs;
+  std::set<std::string> fail_lstat;
+  std::vector<std::string> opened;
+  explicit WalkerMockFS(IFileSystem* fs) : ForwardFSBase<IFileSystem>(fs) {}
+  photon::fs::DIR* opendir(const char* pathname) override {
+    opened.emplace_back(pathname);
+    auto it = dirs.find(pathname);
+    if (it != dirs.end()) return new WalkerFakeDIR(it->second);
+    return ForwardFSBase<IFileSystem>::opendir(pathname);
+  }
+  int lstat(const char* path, struct stat* st) override {
+    if (fail_lstat.count(path)) {
+      errno = EIO;
+      return -1;
+    }
+    return ForwardFSBase<IFileSystem>::lstat(path, st);
+  }
+};
+
+TEST(Walker, root_opendir_failure) {
+  std::string root("/tmp/ease_walker_root_fail");
+  SetupTestDir(root);
+  std::system(std::string("touch " + root + "/testFile").c_str());
+  auto srcFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  DEFER(delete srcFs);
+  auto failFs = WalkerFailOpendirFS(srcFs, "/");
+
+  auto walker = Walker(&failFs, "/");
+  EXPECT_FALSE(walker.valid());
+  EXPECT_EQ(-1, walker.next());
+  int count = 0;
+  for (auto file : enumerable(walker)) {
+    (void)file;
+    count++;
+  }
+  EXPECT_EQ(0, count);
+  std::system(std::string("rm -rf " + root).c_str());
+}
+
+TEST(Walker, skip_unopenable_subdir) {
+  std::string root("/tmp/ease_walker_subdir_fail");
+  SetupTestDir(root);
+  std::string file1("/testFile");
+  std::system(std::string("touch " + root + file1).c_str());
+  std::system(std::string("mkdir -p " + root + "/badDir").c_str());
+  std::system(std::string("touch " + root + "/badDir/hiddenFile").c_str());
+  auto srcFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  DEFER(delete srcFs);
+  auto failFs = WalkerFailOpendirFS(srcFs, "/badDir");
+
+  int count = 0;
+  for (auto file : enumerable(Walker(&failFs, "/"))) {
+    EXPECT_EQ(0, strcmp(file.data(), file1.c_str()));
+    count++;
+  }
+  EXPECT_EQ(1, count);
+  std::system(std::string("rm -rf " + root).c_str());
+}
+
+TEST(Walker, skips_malformed_entries) {
+  std::string root("/tmp/ease_walker_malformed");
+  SetupTestDir(root);
+  auto srcFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  DEFER(delete srcFs);
+  WalkerMockFS mockFs(srcFs);
+  mockFs.dirs["/"] = {
+      {"", DT_REG},
+      {".", DT_DIR},
+      {"..", DT_DIR},
+      {"good", DT_REG},
+      {"bad/inner", DT_DIR},
+      {"tail/", DT_DIR},
+      {"sub", DT_DIR},
+  };
+  mockFs.dirs["/sub"] = {{"inner", DT_REG}};
+
+  std::vector<std::string> files;
+  for (auto file : enumerable(Walker(&mockFs, "/"))) {
+    files.emplace_back(file.data(), file.size());
+  }
+  std::sort(files.begin(), files.end());
+  ASSERT_EQ(2u, files.size());
+  EXPECT_EQ("/good", files[0]);
+  EXPECT_EQ("/sub/inner", files[1]);
+  EXPECT_EQ(mockFs.opened.end(),
+            std::find(mockFs.opened.begin(), mockFs.opened.end(), "/bad/inner"));
+  EXPECT_EQ(mockFs.opened.end(),
+            std::find(mockFs.opened.begin(), mockFs.opened.end(), "/tail/"));
+  std::system(std::string("rm -rf " + root).c_str());
+}
+
+TEST(Walker, skips_lstat_failure) {
+  std::string root("/tmp/ease_walker_lstat_fail");
+  SetupTestDir(root);
+  auto srcFs = new_localfs_adaptor(root.c_str(), ioengine_psync);
+  DEFER(delete srcFs);
+  WalkerMockFS mockFs(srcFs);
+  mockFs.dirs["/"] = {
+      {"bad", DT_UNKNOWN},
+      {"ok", DT_REG},
+  };
+  mockFs.fail_lstat.insert("/bad");
+
+  int count = 0;
+  for (auto file : enumerable(Walker(&mockFs, "/"))) {
+    EXPECT_EQ("/ok", std::string(file));
+    count++;
+  }
+  EXPECT_EQ(1, count);
+  std::system(std::string("rm -rf " + root).c_str());
 }
 
 int main(int argc, char **argv){
