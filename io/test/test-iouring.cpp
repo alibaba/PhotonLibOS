@@ -15,6 +15,8 @@ limitations under the License.
 */
 
 #include <sys/time.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <fcntl.h>
 #include <unordered_map>
@@ -467,6 +469,42 @@ TEST_F(event_engine, cascading_add) {
     ASSERT_EQ(b1 || b2, true);
 
     photon::thread_join((photon::join_handle*) sub);
+}
+
+TEST_F(event_engine, cascading_epoll_ng_drain) {
+    auto ng = photon::new_epoll_ng_cascading_engine();
+    ASSERT_NE(nullptr, ng);
+    DEFER(delete ng);
+    int fd = eventfd(1, EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    DEFER(close(fd));
+    ASSERT_EQ(0, ng->add_interest({fd, EVENT_READ | ONE_SHOT, (void*) 0x1111}));
+    ASSERT_EQ(0, ng->add_interest({fd, EVENT_WRITE | ONE_SHOT, (void*) 0x2222}));
+
+    void* data[2] = {};
+    ASSERT_EQ(0, ng->wait_for_events(data, 0, 0));
+    // A single-slot buffer must leave the other one-shot event pending.
+    ASSERT_EQ(1, ng->wait_for_events(data, 1, 0));
+    ASSERT_EQ(1, ng->wait_for_events(data + 1, 1, 0));
+    ASSERT_TRUE((data[0] == (void*) 0x1111 && data[1] == (void*) 0x2222) ||
+                (data[0] == (void*) 0x2222 && data[1] == (void*) 0x1111));
+    ASSERT_EQ(0, ng->wait_for_events(data, 2, 0));
+}
+
+TEST_F(event_engine, cascading_epoll_ng_remove_pending) {
+    auto ng = photon::new_epoll_ng_cascading_engine();
+    ASSERT_NE(nullptr, ng);
+    DEFER(delete ng);
+    int fd[] = {eventfd(1, EFD_CLOEXEC), eventfd(1, EFD_CLOEXEC)};
+    DEFER({ close(fd[0]); close(fd[1]); });
+    for (auto& f : fd)
+        ASSERT_EQ(0, ng->add_interest({f, EVENT_READ | ONE_SHOT, &f}));
+
+    void* data;
+    ASSERT_EQ(1, ng->wait_for_events(&data, 1, 0));
+    auto other = data == &fd[0] ? &fd[1] : &fd[0];
+    ASSERT_EQ(0, ng->rm_interest({*other, EVENT_READ | ONE_SHOT, other}));
+    EXPECT_EQ(0, ng->wait_for_events(&data, 1, 0));
 }
 
 TEST_F(event_engine, cascading_timeout) {
