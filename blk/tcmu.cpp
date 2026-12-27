@@ -331,6 +331,8 @@ static int cfg_write(const char* path, const char* val) {
     size_t len = strlen(val);
     ssize_t n = ::write(fd, val, len);
     ::close(fd);
+    if (n < 0)
+        LOG_ERRNO_RETURN(0, -1, "failed to write configfs `", path);
     if (n != (ssize_t)len)
         LOG_ERROR_RETURN(EIO, -1, "short write to configfs `, wrote ` of `", path, n, len);
     return 0;
@@ -374,6 +376,22 @@ static uint64_t cfg_read_u64(const char* path, uint64_t dflt) {
     char b[64];
     if (cfg_read(path, b, sizeof(b)) < 0) return dflt;
     return strtoull(b, nullptr, 0);
+}
+// the block size a backstore presents, from its hw_block_size attrib: 0 before
+// enable, then 512 unless the control options set another one. A failed read is
+// an error rather than a value: both callers compare the result against the
+// block they asked for and act on the mismatch, so an unseen attrib must not
+// pass for 512.
+static int cfg_read_block_size(const char* bs_path, uint64_t* out) {
+    char p[PATH_MAX], b[64];
+    snprintf(p, sizeof(p), "%s/attrib/hw_block_size", bs_path);
+    if (cfg_read(p, b, sizeof(b)) < 0)
+        return -1;
+    *out = strtoull(b, nullptr, 0);
+    return 0;
+}
+static uint8_t block_size_shift(uint64_t block) {
+    return (uint8_t)(block ? __builtin_ctzll(block) : 9);
 }
 static int cfg_mkdir(const char* path) {
     if (::mkdir(path, 0755) == 0 || errno == EEXIST) return 0;
@@ -2060,13 +2078,12 @@ struct TcmuDeviceImpl : IBlkDevice {
         if (c.info.identity.size() >= BS_NAME_BUF)
             LOG_ERROR_RETURN(ENAMETOOLONG, -1, "device identity is too long for a tcmu backstore name (` bytes, max `)",
                              c.info.identity.size(), BS_NAME_BUF - 1);
-        // the block size is the logical sector the device presents; start() sets
-        // it through the backstore's control file before enable, and answers
-        // ENOTSUP when the kernel does not take it (see blk.h)
-        uint64_t block = 1ul << c.info.sector_size_shift;
-        if (c.info.size % block)
-            LOG_ERROR_RETURN(EINVAL, -1, "size ` is not a multiple of the `-byte tcmu block",
-                             c.info.size, block);
+        // the block size is the logical sector the device presents, 512..4096
+        // (validate_info bounds the shift and checks the size against it);
+        // start() sets it through the backstore's control file before enable,
+        // and answers ENOTSUP when the kernel did not take it (see blk.h)
+        if (validate_info(c.info, /*virtio=*/false) < 0)
+            return -1;
         // Never derived from the identity: the tcm_loop WWN space is host-wide, so
         // two applications that chose the same identity under different HBAs would
         // compute the same WWN and hang their LUNs off one target.
@@ -2205,14 +2222,14 @@ struct TcmuDeviceImpl : IBlkDevice {
         // it is 512 unless create_backstore() set another one and the kernel
         // accepted it. A kernel that ignored the option keeps 512, and a device of
         // another block size must not be served with 512: the backend would get
-        // I/O the layer cannot serve.
-        char hp[300];
-        snprintf(hp, sizeof(hp), "%s/attrib/hw_block_size", bs_path);
-        server.block_size = (uint32_t)cfg_read_u64(hp, 512);
-        if (!server.block_size) server.block_size = 512;
-        if (server.block_size != (1ul << cfg.info.sector_size_shift)) {
+        // I/O the layer cannot serve. This readback is the only evidence of that
+        // case, so ENOTSUP is raised here and nowhere before.
+        uint64_t block = 0;
+        if (cfg_read_block_size(bs_path, &block) < 0)
+            LOG_ERROR_RETURN(EIO, -1, "cannot read the block size the kernel took for `", bs_path);
+        server.block_size = block ? (uint32_t)block : 512;
+        if (server.block_size != (1ul << cfg.info.sector_size_shift))
             LOG_ERROR_RETURN(ENOTSUP, -1, "this kernel keeps the tcmu block at ` bytes and cannot present `; serve the backend through an aligned adapter and ask for 512-byte blocks", server.block_size, 1ul << cfg.info.sector_size_shift);
-        }
         server.dev_size = cfg.info.size;
         server.num_lbas = cfg.info.size / server.block_size;
         server.backend = backend;
@@ -2527,14 +2544,19 @@ struct TcmuDeviceImpl : IBlkDevice {
         if (cfg.info.sector_size_shift != 9) {
             // the control file takes comma-separated options; `hw_block_size=` is
             // among them on kernels that allow another block size, and a kernel
-            // that does not know it ignores the line silently -- start() reads
-            // hw_block_size back after enable to tell the two apart
+            // that does not know it ignores the line and the write succeeds --
+            // start() reads hw_block_size back after enable to tell the two
+            // apart. A failed write is therefore never that case: it is a real
+            // error (or a missing control file, which no tcmu kernel has)
             snprintf(p, sizeof(p), "%s/control", bs_path);
             char opt[64];
             snprintf(opt, sizeof(opt), "hw_block_size=%llu\n",
                      1ull << cfg.info.sector_size_shift);
-            if (cfg_write(p, opt) < 0)
+            if (cfg_write(p, opt) < 0) {
+                if (errno != ENOENT)
+                    return -1;
                 LOG_ERROR_RETURN(ENOTSUP, -1, "no `: this kernel cannot set the tcmu block size, so a backend of 4 KiB units has to be served through an aligned adapter at 512-byte blocks", p);
+            }
         }
         snprintf(p, sizeof(p), "%s/enable", bs_path);
         if (cfg_write(p, "1") < 0)
@@ -2567,8 +2589,9 @@ struct TcmuDeviceImpl : IBlkDevice {
         uint64_t sz = cfg_read_u64(p, 0);
         if (sz != cfg.info.size)
             LOG_ERROR_RETURN(EINVAL, -1, "size drift: registration `, requested `", sz, cfg.info.size);
-        snprintf(p, sizeof(p), "%s/attrib/hw_block_size", bs_path);
-        uint64_t block = cfg_read_u64(p, 512);
+        uint64_t block = 0;
+        if (cfg_read_block_size(bs_path, &block) < 0)
+            return -1;
         if (block != (1ul << cfg.info.sector_size_shift))
             LOG_ERROR_RETURN(EINVAL, -1, "block size drift: registration `, requested `", block, 1ul << cfg.info.sector_size_shift);
         created = false;
@@ -2896,8 +2919,7 @@ struct TcmuHBAImpl : TcmuHBA {
             snprintf(p, sizeof(p), "%s/dev_size", ap);
             info.size = cfg_read_u64(p, 0);
             snprintf(p, sizeof(p), "%s/hw_block_size", ap);
-            uint64_t hbs = cfg_read_u64(p, 512);
-            info.sector_size_shift = (uint8_t)(hbs ? __builtin_ctzll(hbs) : 9);
+            info.sector_size_shift = block_size_shift(cfg_read_u64(p, 512));
             info.features = 0;
             // read_only stays at its DEFAULT (false) because there is nothing here to
             // read it from. tcmu's write-protect is TcmuServer::read_only: start()
@@ -3477,6 +3499,11 @@ struct TcmuHBAImpl : TcmuHBA {
         char p[PATH_MAX];
         snprintf(p, sizeof(p), "%s/core/%s/%s/attrib/dev_size", TARGET_ROOT, subtype, bs);
         ev.size = cfg_read_u64(p, 0);
+        // the block the registration presents, so the BlkDevInfo built from the
+        // event asks for the same one; a device that guessed 512 would fail
+        // start() with drift on a 4 KiB backstore
+        snprintf(p, sizeof(p), "%s/core/%s/%s/attrib/hw_block_size", TARGET_ROOT, subtype, bs);
+        ev.sector_size_shift = block_size_shift(cfg_read_u64(p, 512));
         // Arm the hand-over BEFORE queueing: the consumer runs on another vcpu and
         // may call new_device() the instant the event is delivered, and this
         // dev_id exists nowhere else for it to be learned from.
@@ -3636,6 +3663,8 @@ struct TcmuHBAImpl : TcmuHBA {
             snprintf(ev.dev_config, sizeof(ev.dev_config), "%s", dc);
             snprintf(p, sizeof(p), "%s/attrib/dev_size", bs_path);
             ev.size = cfg_read_u64(p, 0);
+            snprintf(p, sizeof(p), "%s/attrib/hw_block_size", bs_path);
+            ev.sector_size_shift = block_size_shift(cfg_read_u64(p, 512));
             if (TcmuUio::find(hbanum, e->d_name, node, sizeof(node)) == 0)
                 snprintf(ev.uio_node, sizeof(ev.uio_node), "%s", node);
             queue(ev);

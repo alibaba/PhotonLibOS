@@ -171,9 +171,10 @@ struct BlkDevInfo {
 
     // 2^9 = 512 bytes ... 2^12 = 4096 bytes, REQUESTED. tcmu sets it through the
     // backstore's control options, which only newer kernels know: on a kernel that
-    // keeps 512, start() fails with ENOTSUP instead of exporting a device of the
-    // wrong granularity, so the caller can serve its backend through an aligned
-    // adapter and start again with 512-byte blocks.
+    // keeps 512, start() fails with ENOTSUP once it has read the block size back,
+    // so the caller can serve its backend through an aligned adapter and start
+    // again with 512-byte blocks. Any other start() failure keeps its own errno
+    // and is not that signal.
     uint8_t sector_size_shift = 9;
 
     // REQUESTED, and the one field here a recovery loop cannot do without: a
@@ -661,6 +662,13 @@ public:
                                     // the size the operator asked for -- the kernel commits
                                     // it only after the reply, so the attrib still reads the
                                     // old one
+
+        uint8_t sector_size_shift = 9;   // ADDED: the block the backstore presents
+                                    // (2^shift bytes, read from its hw_block_size), for
+                                    // the same BlkDevInfo; start() compares the config
+                                    // against the registration, so a 4 KiB backstore served
+                                    // with the default here would fail with drift. 9 for
+                                    // the other two kinds
 
         uint32_t dev_id = 0;        // the kernel's dev_index -- the SAME in all three events
                                     // and the key a *_DONE reply is matched by; 0 = none owed

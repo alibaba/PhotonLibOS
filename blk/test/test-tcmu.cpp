@@ -288,6 +288,20 @@ static std::string wait_photon_sd(uint64_t expect_sectors, int tries = 5000) {
     return "";
 }
 
+// a /sys/block/<sd>/queue attribute. The queue's files are populated by async
+// work after the disk has shown its size -- the same work get_device_node()
+// waits for -- so a value that is not there yet (or still the default) is read
+// again rather than failed: a read taken right after the size shows, with
+// another tcm_loop LUN torn down just before, has been seen to miss the file.
+static bool wait_queue_attr(const std::string& sd, const char* attr, const char* expect, int tries = 5000) {
+    for (int i = 0; i < tries; i++) {
+        std::string v;
+        if (sysfs_read("/sys/block/" + sd.substr(5) + "/queue/" + attr, v) && v == expect) return true;
+        photon::thread_usleep(1000);
+    }
+    return false;
+}
+
 // open a freshly-scanned /dev/sdX, retrying the brief window where the device
 // node exists (state=running) but open() still returns ENXIO until the block
 // layer settles. Must be called off the photon vcpu (from a worker std::thread);
@@ -467,7 +481,7 @@ public:
         BlkDevInfo info;
         info.identity = ev.bs_name;
         info.size = ev.size;
-        info.sector_size_shift = 9;   // tcmu is always a 512-byte sector
+        info.sector_size_shift = ev.sector_size_shift;   // the registration's block, not a guess
         info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
         TcmuHBA::Config cfg(info);
         cfg.adopt_external = true;
@@ -535,7 +549,7 @@ public:
         BlkDevInfo i;
         i.identity = TEST_IDENTITY;
         i.size = IMG_SIZE;
-        i.sector_size_shift = 9;  // tcmu is always 512-byte sector
+        i.sector_size_shift = 9;  // the 512-byte default; block_size_4k asks for another
         i.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
         return i;
     }
@@ -628,6 +642,31 @@ TEST_F(TcmuTest, config_validation) {
     errno = 0;
     EXPECT_EQ(nullptr, sys->new_device(bad));
     EXPECT_EQ(EINVAL, errno);
+
+    // the block is bounded to 512..4096 whatever the shift says: outside that
+    // range the config is refused before any shift is taken (64 would be UB)
+    for (uint8_t shift : {uint8_t(8), uint8_t(13), uint8_t(64)}) {
+        bad = cfg;
+        bad.info.sector_size_shift = shift;
+        errno = 0;
+        EXPECT_EQ(nullptr, sys->new_device(bad)) << "shift " << (int)shift;
+        EXPECT_EQ(EINVAL, errno) << "shift " << (int)shift;
+    }
+
+    // a 4 KiB block the size is not a multiple of
+    bad = cfg;
+    bad.info.sector_size_shift = 12;
+    bad.info.size = IMG_SIZE + 512;
+    errno = 0;
+    EXPECT_EQ(nullptr, sys->new_device(bad));
+    EXPECT_EQ(EINVAL, errno);
+
+    // 4 KiB is accepted at construction: whether the kernel takes it is start()'s
+    bad = cfg;
+    bad.info.sector_size_shift = 12;
+    auto fourk = sys->new_device(bad);
+    ASSERT_NE(nullptr, fourk);
+    delete fourk;
 
     // a null backend is start()'s to reject: it is not part of the config
     auto dev = sys->new_device(cfg);
@@ -787,6 +826,44 @@ TEST_F(TcmuTest, loopback_io) {
     const char* np = dev->get_device_node();
     ASSERT_NE(nullptr, np) << "the tcm_loop LUN's node was not resolved";
     EXPECT_EQ(sd, std::string(np));
+
+    std::vector<char> wbuf(IO_LEN);
+    for (size_t i = 0; i < IO_LEN; i++)
+        wbuf[i] = (char)(i * 7 + 3);
+    EXPECT_EQ(0, device_io(sd, wbuf, /*verify_backend=*/true));
+}
+
+// A 4 KiB block: create_backstore() carries hw_block_size in the control
+// options, and the kernel either takes it -- the backstore attrib and the sdX the
+// LUN shows then both say 4096 -- or keeps 512, which start() must refuse with
+// ENOTSUP and roll the registration back, leaving the caller free to retry
+// through an aligned adapter at 512. A kernel that has the option cannot produce
+// that refusal, so the fallback branch below runs only where it is the real
+// behaviour and not an artefact of the test.
+TEST_F(TcmuTest, block_size_4k) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    cfg.info.sector_size_shift = 12;
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    if (dev->start(file) < 0) {
+        EXPECT_EQ(ENOTSUP, errno) << "start() failed for another reason: " << strerror(errno);
+        EXPECT_NE(0, ::access(BS_PATH, F_OK)) << "the refused registration was left behind";
+        EXPECT_NE(0, ::access(LB_PATH, F_OK)) << "the refused LUN was left behind";
+        return report_skip("this kernel keeps the tcmu block at 512 (no hw_block_size option)");
+    }
+    DEFER(dev->shutdown());
+    std::string v;
+    ASSERT_TRUE(sysfs_read(std::string(BS_PATH) + "/attrib/hw_block_size", v));
+    EXPECT_EQ("4096", v);
+
+    // /sys/block/<sd>/size is in 512-byte units whatever the logical block is,
+    // so the LUN is found by the same size as the 512-byte tests; the block
+    // layer's own view is where the 4 KiB must show
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty()) << "no /dev/sdX appeared for the tcm_loop LUN";
+    EXPECT_TRUE(wait_queue_attr(sd, "logical_block_size", "4096")) << "the initiator did not see 4 KiB logical blocks";
 
     std::vector<char> wbuf(IO_LEN);
     for (size_t i = 0; i < IO_LEN; i++)
@@ -2629,6 +2706,67 @@ TEST_F(TcmuTest, stopping_the_hba_refuses_an_unconsumed_added) {
     EXPECT_EQ(-ENOSYS, op.join());
 }
 
+// The operator's 4 KiB backstore: hw_block_size goes into the control file before
+// enable, and the ADDED must carry the block the registration got -- a device
+// built from the event with a guessed 512 fails start() with drift, which is the
+// documented event-only adoption flow. A kernel without the option leaves the
+// attrib at 0 until enable makes it 512; that is a skip, not a failure.
+TEST_F(TcmuTest, passive_daemon_4k) {
+    if (skip_reason) return;
+    delete sys;   // SetUp built this one with netlink_reply off; replace it
+    sys = new_tcmu_hba(SUITE_SUBTYPE, DEV_CONFIG_PREFIX, SUITE_LOCKS,
+                       /*netlink_reply=*/true);
+    ASSERT_NE(nullptr, sys);
+    // every operator write goes off the vcpu: only enable is known to block
+    // until we serve, but with a reply-mode HBA listening this is not the place
+    // to find out which of the others do
+    Operator setup;
+    setup.run([] {
+        if (::mkdir(PASSIVE_BS_PATH, 0755) != 0) return -errno;
+        if (int rc = cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_config", PASSIVE_IMG)) return rc;
+        if (int rc = cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_size", std::to_string(PASSIVE_SIZE))) return rc;
+        return cfs_write(std::string(PASSIVE_BS_PATH) + "/control", "hw_block_size=4096");
+    });
+    ASSERT_EQ(0, setup.join());
+    std::string v;
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    if (v != "4096")
+        return report_skip("this kernel keeps the tcmu block at 512 (no hw_block_size option)");
+    constexpr uint64_t TMO = 30ull * 1000 * 1000;
+
+    Operator op;
+    op.run([] { return cfs_write(std::string(PASSIVE_BS_PATH) + "/enable", "1"); });   // blocks until we serve
+    TcmuHBA::Event ev;
+    ASSERT_EQ(0, sys->wait_for_event(&ev, TMO));
+    ASSERT_EQ(TcmuHBA::EventKind::ADDED, ev.kind);
+    EXPECT_EQ(PASSIVE_SIZE, ev.size);
+    EXPECT_EQ(12, (int)ev.sector_size_shift) << "the event did not carry the registration's block";
+
+    fs::IFile* bk = nullptr;
+    auto dev = serve_added(ev, &bk);
+    ASSERT_NE(nullptr, dev) << "serving a 4 KiB backstore from its event failed";
+    ASSERT_NE(nullptr, bk);
+    DEFER(delete bk);
+    DEFER(delete dev);
+    EXPECT_EQ(0, op.join()) << "the operator's enable did not return once we served";
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    EXPECT_EQ("4096", v);
+
+    int lrc = -1;
+    test::run_off_vcpu([&] { lrc = lun_attach(PASSIVE_WWN, PASSIVE_BS_PATH, PASSIVE_BS); });
+    ASSERT_EQ(0, lrc);
+    std::string sd = wait_photon_sd(PASSIVE_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+    EXPECT_TRUE(wait_queue_attr(sd, "logical_block_size", "4096"));
+
+    // the operator detaches its LUN first (the kernel refuses to remove a
+    // backstore a LUN still references), then the registration goes
+    test::run_off_vcpu([&] { lun_detach(PASSIVE_WWN, PASSIVE_BS); });
+    EXPECT_EQ(0, dev->shutdown());
+    EXPECT_NE(0, ::access(PASSIVE_BS_PATH, F_OK));
+    EXPECT_TRUE(lock_free(PASSIVE_BS));
+}
+
 // netlink_reply=false: no synchronous feedback. Every operator write returns at
 // once and the event loop learns about the device asynchronously.
 TEST_F(TcmuTest, passive_daemon_async) {
@@ -2755,6 +2893,46 @@ TEST_F(TcmuTest, passive_daemon_scan) {
     EXPECT_EQ(0, dev->shutdown());
     EXPECT_NE(0, ::access(PASSIVE_BS_PATH, F_OK));
     EXPECT_TRUE(lock_free(PASSIVE_BS));
+}
+
+// The startup scan reports the block the same way: a 4 KiB backstore configured
+// while no HBA ran is served from its synthesized event, with the block the
+// registration carries rather than the default. (TearDown's force_cleanup
+// removes the backstore this case leaves when it skips.)
+TEST_F(TcmuTest, passive_daemon_scan_4k) {
+    if (skip_reason) return;
+    delete sys;
+    sys = nullptr;
+    ASSERT_EQ(0, ::mkdir(PASSIVE_BS_PATH, 0755));
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_config", PASSIVE_IMG));
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_size", std::to_string(PASSIVE_SIZE)));
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/control", "hw_block_size=4096"));
+    std::string v;
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    if (v != "4096")
+        return report_skip("this kernel keeps the tcmu block at 512 (no hw_block_size option)");
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/enable", "1"));   // nobody listening
+    constexpr uint64_t TMO = 30ull * 1000 * 1000;
+
+    sys = new_tcmu_hba(SUITE_SUBTYPE, DEV_CONFIG_PREFIX, SUITE_LOCKS);
+    ASSERT_NE(nullptr, sys);
+    TcmuHBA::Event ev;
+    ASSERT_EQ(0, sys->wait_for_event(&ev, TMO));
+    ASSERT_EQ(TcmuHBA::EventKind::ADDED, ev.kind);
+    EXPECT_TRUE(ev.synthesized);
+    EXPECT_EQ(PASSIVE_SIZE, ev.size);
+    EXPECT_EQ(12, (int)ev.sector_size_shift);
+
+    fs::IFile* bk = nullptr;
+    auto dev = serve_added(ev, &bk);
+    ASSERT_NE(nullptr, dev) << "serving a scanned 4 KiB backstore from its event failed";
+    ASSERT_NE(nullptr, bk);
+    DEFER(delete bk);
+    DEFER(delete dev);
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    EXPECT_EQ("4096", v);
+    EXPECT_EQ(0, dev->shutdown());
+    EXPECT_NE(0, ::access(PASSIVE_BS_PATH, F_OK));
 }
 
 // BlkConfig::spin_us has three modes that select what the pump does when idle:
