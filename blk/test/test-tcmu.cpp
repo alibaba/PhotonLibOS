@@ -877,8 +877,9 @@ TEST_F(TcmuTest, block_size_4k) {
 // device was detached, which validate_existing() sees before it clears `created`
 // -- the failure path used to roll back as if this attempt had made them: it
 // detached the LUN and destroyed the registration. Only what an attempt acquires
-// is undone now; what it found stays, and stays tracked, so the restart that
-// follows can take it over and shutdown() can still remove it.
+// is undone now; what it found stays, and stays tracked -- across any number of
+// failed restarts -- so that a later start() can take it over and shutdown()
+// can still remove it.
 TEST_F(TcmuTest, failed_restart_after_detach_keeps_what_detach_kept) {
     if (skip_reason) return;
     auto dev = sys->new_device(make_cfg(/*loopback=*/true));
@@ -893,15 +894,22 @@ TEST_F(TcmuTest, failed_restart_after_detach_keeps_what_detach_kept) {
     // reads the operator's value
     std::string dev_size = std::string(BS_PATH) + "/attrib/dev_size";
     ASSERT_EQ(0, cfs_write(dev_size, std::to_string(IMG_SIZE + 512)));
-    errno = 0;
-    EXPECT_EQ(-1, dev->start(file));
-    EXPECT_EQ(EINVAL, errno);
-    EXPECT_EQ(0, ::access(BS_PATH, F_OK)) << "the failed restart destroyed the retained registration";
-    EXPECT_EQ(0, ::access(lun.c_str(), F_OK)) << "the failed restart detached the retained LUN";
-    EXPECT_TRUE(lock_free(TEST_IDENTITY)) << "the failed restart kept the lock";
+    // Two failed restarts in a row: the second must find the same kept state as
+    // the first, whatever the first one left behind in the object's flags
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        errno = 0;
+        EXPECT_EQ(-1, dev->start(file)) << "attempt " << attempt;
+        EXPECT_EQ(EINVAL, errno) << "attempt " << attempt;
+        EXPECT_EQ(0, ::access(BS_PATH, F_OK)) << "attempt " << attempt << " destroyed the retained registration";
+        EXPECT_EQ(0, ::access(lun.c_str(), F_OK)) << "attempt " << attempt << " detached the retained LUN";
+        EXPECT_TRUE(lock_free(TEST_IDENTITY)) << "attempt " << attempt << " kept the lock";
+    }
+    // and shutdown() still knows about both, and removes them
+    EXPECT_EQ(0, dev->shutdown());
+    EXPECT_NE(0, ::access(BS_PATH, F_OK));
+    EXPECT_NE(0, ::access(lun.c_str(), F_OK));
 
-    // with the drift gone, the same object takes over what was kept
-    ASSERT_EQ(0, cfs_write(dev_size, std::to_string(IMG_SIZE)));
+    // with the registration gone the same object starts over from scratch
     ASSERT_EQ(0, dev->start(file));
     DEFER(dev->shutdown());
     EXPECT_NE(nullptr, dev->get_device_node());

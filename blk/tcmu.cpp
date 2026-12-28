@@ -2191,8 +2191,12 @@ struct TcmuDeviceImpl : IBlkDevice {
         // acquires. A registration and LUN that an earlier run left and detach()
         // kept for this restart were here before it, and a failed restart must
         // leave them exactly as detach() did -- in place, and still tracked here,
-        // for a later start() or shutdown() to handle.
-        const bool registration_kept = created, lun_kept = lun_attached;
+        // for a later start() or shutdown() to handle. The registration's
+        // presence is read from configfs, not from `created`: that flag only says
+        // whether some run of this object made the registration, and a restart
+        // that got past validate_existing() clears it while the registration stays.
+        const bool registration_kept = path_exists(bs_path);
+        const bool lun_kept = lun_attached;
         bool ok = false;
         link.starting = true;   // an ADDED arriving from here on is ours to answer
         // One may also have arrived BEFORE this start(): detach() keeps the
