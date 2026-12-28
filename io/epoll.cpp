@@ -207,8 +207,14 @@ ok:     entry.interests |= eint;
         // in such condition, timeout_ms should be at least 1
         // or it may call epoll_wait without any idle
         timeout = (timeout && timeout < 1024) ? 1 : timeout / 1024;
+<<<<<<< HEAD
         while (_engine_fd > 0) {
             int ret = epoll_wait(_engine_fd, _events, LEN(_events), timeout);
+=======
+        timeout &= 0x7fffffff;  // make sure less than INT32_MAX
+        while (_engine_fd >= 0) {
+            int ret = ::epoll_wait(_engine_fd, _events, LEN(_events), timeout);
+>>>>>>> 657142e ([Backport][0.9 to 0.8] | | fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869) (#1873) (#1883))
             if (ret < 0) {
                 ERRNO err;
                 if (err.no == EINTR) continue;
@@ -264,22 +270,32 @@ ok:     entry.interests |= eint;
         return 0;
     }
     virtual ssize_t wait_for_events(void** data, size_t count,
+<<<<<<< HEAD
                                     uint64_t timeout = -1) override {
         int ret = get_vcpu()->master_event_engine->wait_for_fd_readable(
             _engine_fd, timeout);
         if (ret < 0) {
             return errno == ETIMEDOUT ? 0 : -1;
+=======
+                                    Timeout timeout) override {
+        // A nonblocking drain must not compete with a waiter on the epoll fd.
+        if (timeout.expiration()) {
+            int ret = ::photon::wait_for_fd_readable(_engine_fd, timeout);
+            if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
+>>>>>>> 657142e ([Backport][0.9 to 0.8] | | fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869) (#1873) (#1883))
         }
         auto ptr = data;
         auto end = data + count;
-        wait_for_events(0,  // pass timeout as 0 to avoid another wait
+    again:
+        auto cached = _events_remain;
+        int ret = wait_for_events(0,  // pass timeout as 0 to avoid another wait
             [&](void* data) __INLINE__ { *ptr++ = data; },
             [&]() __INLINE__ {  // make sure each fd receives all possible events
                 return (end - ptr) >= 3;
             });
-        if (ptr == data) {
-            return 0;
-        }
+        if (ret < 0) return -1;
+        // Cached events may all have lost their watches.
+        if (cached && !_events_remain && ptr == data) goto again;
         return ptr - data;
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout = -1) override {
