@@ -125,20 +125,27 @@ ssize_t FileCacheStore::do_pwritev(const struct iovec *iov, int iovcnt, off_t of
 }
 
 ssize_t FileCacheStore::do_pwritev2(const struct iovec *iov, int iovcnt, off_t offset, int flags) {
-  if (cacheIsFull()) {
-    errno = ENOSPC;
-    return -1;
+  if (offset < 0) {
+    LOG_ERROR_RETURN(EINVAL, -1, "negative write offset, ", VALUE(offset));
+  }
+  const auto bytes = iovector_view((iovec*)iov, iovcnt).sum();
+  if (!bytes) return 0;
+  if (bytes > static_cast<uint64_t>(INT64_MAX - offset)) {
+    LOG_ERROR_RETURN(EINVAL, -1, "invalid write range, ", VALUE(offset), VALUE(bytes));
   }
 
+  // Reserve before taking rangeLock_: recycling may truncate this very file.
+  const auto need = align_up(offset % kBlockSize + bytes, kBlockSize);
+  auto reservation = cachePool_->reserveSpace(need);
+  if (!reservation.held()) return -1;
+
   auto ret = do_pwritev(iov, iovcnt, offset);
-  // Account before recycling: eviction relies on totalUsed_, and must not pick
-  // the file just written as its victim.
   if (ret > 0) {
     cachePool_->updateLru(iterator_);
-    cachePool_->updateSpace(iterator_, localFile_);
-  }
-  if ((ret < 0 && ENOSPC == errno) || cacheIsFull()) {
+    cachePool_->updateSpace(iterator_, localFile_, &reservation);
+  } else if (ret < 0 && errno == ENOSPC) {
     cachePool_->forceRecycle();
+    errno = ENOSPC;
   }
   return ret;
 }

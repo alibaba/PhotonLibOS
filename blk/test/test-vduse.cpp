@@ -977,7 +977,7 @@ static BlkDevInfo make_info() {
     i.identity = TEST_NAME;
     i.size = IMG_SIZE;
     i.sector_size_shift = 9;
-    i.features = FEATURE_FLUSH;   // DISCARD/WRITE_ZEROES not offered in P1
+    i.features = FEATURE_FLUSH;
     return i;
 }
 
@@ -1384,21 +1384,18 @@ TEST_F(VduseTest, negotiated_stays_unwitnessed_until_a_guest_negotiates) {
     EXPECT_EQ(0ull, dev->get_info().negotiated);
 }
 
-// The requested/offered split. This transport accepts DISCARD and WRITE_ZEROES in a
-// config and serves neither; before the split a caller could only learn that by reading
-// the constructor, and now it is arithmetic on the descriptor. All of it is arithmetic
-// on a constructed device, so it belongs to the ungated fixture.
-TEST_F(VduseConfigTest, offered_exposes_requests_the_transport_cannot_honour) {
+// DISCARD and WRITE_ZEROES are served by the shared engine and offered when asked
+// for, so nothing a caller asks for is left outside `offered` on this platform.
+TEST_F(VduseConfigTest, discard_and_write_zeroes_are_offered_when_asked_for) {
     BlkConfig cfg(make_info());
-    cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
+    cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
     auto dev = ctl->new_device(cfg);
     // accepted: validate_info checks geometry, not the feature set
     ASSERT_NE(nullptr, dev);
     DEFER(delete dev);
     const BlkDevInfo& i = dev->get_info();
-    EXPECT_EQ(FEATURE_FLUSH, i.offered);
-    EXPECT_EQ(cfg.info.features, i.features);   // the request is recorded, not rewritten
-    EXPECT_EQ(FEATURE_DISCARD | FEATURE_WRITE_ZEROES, i.features & ~i.offered);
+    EXPECT_EQ(cfg.info.features, i.offered & cfg.info.features);
+    EXPECT_EQ(0ull, i.features & ~i.offered);
 }
 
 // The ring capacity VDUSE_VQ_SETUP advertises is DERIVED from queue_depth rather than
@@ -1772,6 +1769,59 @@ TEST_F(VduseTest, write_through_when_flush_is_not_offered) {
 // daemon's bounce mappings. The self-describing blocks (harness.h) attribute
 // any misrouted, torn or lost IO; DISJOINT additionally requires each block to
 // carry its reader's own tid+seq.
+// DISCARD and WRITE_ZEROES offered, so the kernel advertises them on the block
+// device and routes BLKDISCARD and BLKZEROOUT to the two request types; both
+// have to leave zeros where the backend held a pattern.
+TEST_F(VduseTest, discard_and_write_zeroes_reach_the_backend) {
+    if (skip_reason) return;
+    BlkConfig cfg(make_info());
+    cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+    auto dev = ctl->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(file));
+    DEFER(dev->shutdown());          // fires LAST (declared first)
+    DEFER(vdpa_detach(TEST_NAME));   // consumer off BEFORE the daemon: an
+    std::string node = vdpa_attach(TEST_NAME);
+    ASSERT_FALSE(node.empty());
+
+    // the kernel read the config space the device published
+    std::string disk = node.substr(node.rfind('/') + 1);
+    auto sysfs = [&](const char* attr) {
+        return test::sh_off_vcpu("cat /sys/block/" + disk + "/queue/" + attr);
+    };
+    EXPECT_NE(std::string::npos, sysfs("discard_max_bytes").find_first_of("123456789"));
+    EXPECT_NE(std::string::npos, sysfs("write_zeroes_max_bytes").find_first_of("123456789"));
+
+    const off_t off = 1 << 20;
+    const size_t len = 64 << 10;
+    std::vector<uint8_t> pat(len), got(len);
+    for (size_t i = 0; i < len; i++) pat[i] = (uint8_t)(i * 37 + 11);
+    const std::vector<uint8_t> zeros(len, 0);
+    int fd = -1;
+    test::run_off_vcpu([&] { fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC); });
+    ASSERT_GE(fd, 0);
+    DEFER(::close(fd));
+    // both ioctls take the range in bytes
+    uint64_t range[2] = {(uint64_t) off, (uint64_t) len};
+
+    // writes the pattern, issues `op` over the range through the kernel, and
+    // reads the range back: it has to be zeros
+    auto round = [&](unsigned long op, const char* what) {
+        ssize_t n = -1;
+        test::run_off_vcpu([&] { n = ::pwrite(fd, pat.data(), len, off); });
+        ASSERT_EQ((ssize_t) len, n);
+        int rc = -1;
+        test::run_off_vcpu([&] { rc = ::ioctl(fd, op, range); });
+        ASSERT_EQ(0, rc) << what << ": " << strerror(errno);
+        test::run_off_vcpu([&] { n = ::pread(fd, got.data(), len, off); });
+        ASSERT_EQ((ssize_t) len, n);
+        EXPECT_EQ(0, memcmp(zeros.data(), got.data(), len)) << what;
+    };
+    round(BLKZEROOUT, "BLKZEROOUT");
+    round(BLKDISCARD, "BLKDISCARD");
+}
+
 TEST_F(VduseTest, concurrent_stress) {
     if (skip_reason) return;
     BlkConfig cfg(make_info());

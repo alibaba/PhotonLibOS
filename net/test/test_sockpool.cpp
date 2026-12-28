@@ -6,6 +6,7 @@
 #include <photon/thread/thread.h>
 #include <photon/thread/thread11.h>
 #ifndef _WIN32
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/tcp.h>
 #ifdef __APPLE__
@@ -79,6 +80,67 @@ TEST(Socket, pooled) {
     task(client, server->getsockname());
     EXPECT_EQ(1, conncount);
 }
+
+#ifndef _WIN32
+TEST(Socket, pooled_unread_before_checkout) {
+    std::unique_ptr<ISocketServer> server(new_tcp_socket_server());
+    ASSERT_EQ(0, server->bind_v4localhost());
+    ASSERT_EQ(0, server->listen());
+    std::unique_ptr<ISocketClient> client(new_tcp_socket_client());
+    TCPSocketPool pool(SocketPoolArgs{});
+    int connects = 0;
+    auto connector = [&]() {
+        ++connects;
+        return client->connect(server->getsockname());
+    };
+
+    // Wait for the byte without yielding to the collector.
+    auto make_readable = [](ISocketStream* peer, int fd) {
+        ASSERT_EQ(1, peer->write("x", 1));
+        pollfd pfd{fd, POLLIN, 0};
+        ASSERT_EQ(1, ::poll(&pfd, 1, 1000));
+        ASSERT_TRUE(pfd.revents & POLLIN);
+    };
+
+    // More than one batch of idle connections, all for the same key.
+    constexpr int count = 17;
+    std::unique_ptr<ISocketStream> streams[count], peers[count];
+    int fds[count];
+    for (int i = 0; i < count; ++i) {
+        streams[i].reset(pool.connect("key", connector));
+        ASSERT_NE(nullptr, streams[i]);
+        fds[i] = streams[i]->get_underlay_fd();
+        peers[i].reset(server->accept());
+        ASSERT_NE(nullptr, peers[i]);
+    }
+    for (auto& stream : streams) stream.reset();
+    for (int i = 0; i < count; ++i) make_readable(peers[i].get(), fds[i]);
+    std::unique_ptr<ISocketStream> next(pool.connect("key", connector));
+    ASSERT_NE(nullptr, next);
+    ASSERT_EQ(count + 1, connects);
+
+    // Also cover data already pending when the stream is returned.
+    std::unique_ptr<ISocketStream> peer(server->accept());
+    ASSERT_NE(nullptr, peer);
+    make_readable(peer.get(), next->get_underlay_fd());
+    next.reset();
+    next.reset(pool.connect("key", connector));
+    ASSERT_NE(nullptr, next);
+    ASSERT_EQ(count + 2, connects);
+
+    // The peer can half-close while the connection is idle.
+    peer.reset(server->accept());
+    ASSERT_NE(nullptr, peer);
+    pollfd pfd{next->get_underlay_fd(), POLLIN, 0};
+    next.reset();
+    ASSERT_EQ(0, ::shutdown(peer->get_underlay_fd(), SHUT_WR));
+    ASSERT_EQ(1, ::poll(&pfd, 1, 1000));
+    ASSERT_TRUE(pfd.revents & (POLLIN | POLLHUP));
+    next.reset(pool.connect("key", connector));
+    ASSERT_NE(nullptr, next);
+    EXPECT_EQ(count + 3, connects);
+}
+#endif
 
 TEST(Socket, pooled_multisock) {
     auto server = photon::net::new_tcp_socket_server();
@@ -1283,6 +1345,22 @@ public:
     }
 };
 
+TEST(socket_pool_failure, reject_connect_during_pool_destruction) {
+    auto pool = new TCPSocketPool(SocketPoolArgs{});
+    auto onDestroy = [&] {
+        EXPECT_EQ(nullptr, pool->connect("key", []() -> ISocketStream* {
+            ADD_FAILURE() << "connector called during pool destruction";
+            return nullptr;
+        }));
+    };
+    DEFER(delete pool);
+    auto stream = pool->connect("key", [&]() -> ISocketStream* {
+        return new ReentrantStream(onDestroy);
+    });
+    ASSERT_NE(nullptr, stream);
+    delete stream;
+}
+
 TEST(socket_pool_failure, collector_pins_head_during_reentrant_destruction) {
     SocketPoolArgs args;
     args.expiration = 1000;
@@ -1386,12 +1464,20 @@ TEST(socket_pool_failure, reentrant_heartbeat_reuses_remaining_node) {
     int connectors = 0;
     auto heartbeater = [&](ISocketStream*) -> int {
         ++heartbeats;
-        if (heartbeats != 1) return 0;
         auto grabbed = poolPtr->connect("heartbeat", [&]() -> ISocketStream* {
             ++connectors;
             return nullptr;
         });
         EXPECT_NE(nullptr, grabbed);
+        // Both streams are now in use, even if the round marker is still linked.
+        bool called = false;
+        auto extra = poolPtr->connect("heartbeat", [&]() -> ISocketStream* {
+            called = true;
+            return nullptr;
+        });
+        EXPECT_TRUE(called);
+        EXPECT_EQ(nullptr, extra);
+        delete extra;
         delete grabbed;
         return 0;
     };
@@ -1409,14 +1495,87 @@ TEST(socket_pool_failure, reentrant_heartbeat_reuses_remaining_node) {
     EXPECT_EQ(2U, idle_count(pool));
 }
 
+#ifndef _WIN32
+TEST(socket_pool_failure, readable_after_heartbeat_does_not_skip_next) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    DEFER(::close(fds[1]));
+    int heartbeats = 0;
+    auto heartbeater = [&](ISocketStream* stream) -> int {
+        if (++heartbeats == 1) {
+            EXPECT_EQ(fds[0], stream->get_underlay_fd());
+            EXPECT_EQ(1, ::write(fds[1], "x", 1));
+        } else {
+            EXPECT_NE(fds[0], stream->get_underlay_fd());
+        }
+        return 0;
+    };
+    SocketPoolArgs args;
+    args.heartbeater = heartbeater;
+    TCPSocketPool pool(args);
+    auto first = pool.connect("heartbeat", [&] {
+        return new_kernel_socket_stream(fds[0]);
+    });
+    auto second = pool.connect("heartbeat", []() -> ISocketStream* {
+        return new_string_socket_stream();
+    });
+    ASSERT_NE(nullptr, first);
+    ASSERT_NE(nullptr, second);
+    delete first;
+    delete second;
+    pool.check_expire_heartbeat();
+    EXPECT_EQ(2, heartbeats);
+    ASSERT_NE(nullptr, pool._key_head);
+    EXPECT_EQ(1U, idle_count(pool));
+}
+
+TEST(socket_pool_failure, reentrant_heartbeat_skips_unread_stream) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    DEFER(::close(fds[1]));
+    TCPSocketPool pool(SocketPoolArgs{});
+    auto first = pool.connect("heartbeat", []() -> ISocketStream* {
+        return new_string_socket_stream();
+    });
+    auto second = pool.connect("heartbeat", [&] {
+        return new_kernel_socket_stream(fds[0]);
+    });
+    ASSERT_NE(nullptr, first);
+    ASSERT_NE(nullptr, second);
+    delete first;
+    delete second;
+
+    int heartbeats = 0;
+    auto heartbeater = [&](ISocketStream* stream) -> int {
+        EXPECT_NE(fds[0], stream->get_underlay_fd());
+        if (++heartbeats == 1) {
+            auto grabbed = pool.connect("heartbeat", []() -> ISocketStream* {
+                return nullptr;
+            });
+            EXPECT_NE(nullptr, grabbed);
+            if (!grabbed) return -1;
+            EXPECT_EQ(fds[0], grabbed->get_underlay_fd());
+            EXPECT_EQ(1, ::write(fds[1], "x", 1));
+            delete grabbed;
+        }
+        return 0;
+    };
+    pool.args.heartbeater = heartbeater;
+    pool.check_expire_heartbeat();
+    pool.args.heartbeater = {};
+    EXPECT_EQ(1, heartbeats);
+    ASSERT_NE(nullptr, pool._key_head);
+    EXPECT_EQ(1U, idle_count(pool));
+}
+#endif
+
 TEST(socket_pool_failure, concurrent_connect_reuses_during_yielding_heartbeat) {
     semaphore enter(0), leave(0);
-    bool fired = false;
+    int heartbeats = 0;
     int connectors = 0;
     ISocketStream* grabbed = nullptr;
     auto heartbeater = [&](ISocketStream*) -> int {
-        if (!fired) {
-            fired = true;
+        if (++heartbeats == 1) {
             enter.signal(1);
             leave.wait(1);
         }
@@ -1437,6 +1596,7 @@ TEST(socket_pool_failure, concurrent_connect_reuses_during_yielding_heartbeat) {
     }));
     pool.check_expire_heartbeat();
     thread_join(th);
+    EXPECT_EQ(1, heartbeats);
     EXPECT_NE(nullptr, grabbed);
     EXPECT_EQ(0, connectors);
     delete grabbed;

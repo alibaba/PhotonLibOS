@@ -23,6 +23,7 @@ limitations under the License.
 #include <photon/common/estring.h>
 #include <photon/common/object.h>
 #include <photon/common/string_view.h>
+#include <photon/common/timeout.h>
 #include <photon/net/http/headers.h>
 #include <photon/net/socket.h>
 
@@ -68,8 +69,7 @@ using ProxyAuthenticator = Delegate<int, const DialTarget&, ProxyAuth&>;
 
 class IDialer : public Object {
 public:
-    virtual ISocketStream* dial(const DialTarget& target,
-                                uint64_t timeout = -1ULL) = 0;
+    virtual ISocketStream* dial(const DialTarget& target, Timeout timeout = {}) = 0;
 };
 
 enum class TLSLayer : uint8_t {

@@ -607,7 +607,8 @@ TEST_F(TcmuTest, capabilities_descriptor) {
     // unconditionally -- so detach(false) leaves the backlog alone and still waits for
     // the requests already dispatched.
     EXPECT_EQ(false, i.detach_no_wait);
-    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES, i.offered);
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES,
+              i.offered);
     EXPECT_EQ(0ull, i.negotiated);   // nothing registered yet
 
     ASSERT_EQ(0, dev->start(file));
@@ -657,6 +658,15 @@ TEST_F(TcmuTest, config_validation) {
     bad = cfg;
     bad.info.sector_size_shift = 12;
     bad.info.size = IMG_SIZE + 512;
+    errno = 0;
+    EXPECT_EQ(nullptr, sys->new_device(bad));
+    EXPECT_EQ(EINVAL, errno);
+
+    // tcmu's validate() gets the dependency the other transports have from
+    // validate_info(): the read-zero promise without a discard to attach it to
+    // would advertise LBPRZ with LBPME clear
+    bad = cfg;
+    bad.info.features = FEATURE_FLUSH | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
     errno = 0;
     EXPECT_EQ(nullptr, sys->new_device(bad));
     EXPECT_EQ(EINVAL, errno);
@@ -1835,6 +1845,284 @@ TEST_F(TcmuTest, data_cdb_count_must_match_the_transfer) {
 // refused (no logical/physical block data), while true NDOB (0x01) still zero-fills.
 // Killing mutation: read ndob from 0x10 (ANCHOR then zero-fills and returns GOOD
 // instead of INVALID FIELD) or drop either the 0x06 or the 0x10 rejection.
+// A WRITE SAME with a data-out block that is not all zeros repeats the block over
+// the range; 2100 blocks is more than IOV_MAX (1024) entries, so this covers the
+// batching of the pwritev as well. SBC gives WRITE SAME no FUA bit, so with
+// FEATURE_FLUSH negotiated the completion carries no durability promise: no sync.
+TEST_F(TcmuTest, write_same_repeats_a_data_block_over_the_range) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    const uint32_t nblocks = 2100;
+    const size_t len = (size_t) nblocks * 512;
+    std::vector<char> block(512);
+    for (size_t i = 0; i < block.size(); i++) block[i] = (char)(i * 29 + 3);
+    std::vector<char> before(len, 0x5a);
+    struct iovec biov{before.data(), before.size()};
+    ASSERT_EQ((ssize_t) before.size(), file->pwritev(&biov, 1, IO_OFF));
+
+    const uint64_t lba = IO_OFF / 512;
+    SgResult r;
+    int rc = -1;
+    test::run_off_vcpu([&] {
+        uint8_t cdb[16];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x93;   // WRITE SAME(16)
+        for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+        cdb[10] = (uint8_t)(nblocks >> 24); cdb[11] = (uint8_t)(nblocks >> 16);
+        cdb[12] = (uint8_t)(nblocks >> 8);  cdb[13] = (uint8_t) nblocks;
+        rc = sg_io(sd, cdb, sizeof(cdb), block.data(), block.size(), SG_DXFER_TO_DEV, r);
+    });
+    ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) with a data block did not return GOOD";
+    EXPECT_EQ(0, probe.datasyncs.load());
+
+    std::vector<char> after(len);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (uint32_t b = 0; b < nblocks; b++)
+        ASSERT_EQ(0, memcmp(block.data(), after.data() + (size_t) b * 512, 512))
+            << "block " << b << " does not hold the pattern";
+}
+
+// A data-out block that is all zeros clears the range through zero_range
+// instead of writing the zeros, so the result is the same and nothing is
+// written: no sync is owed, and the backend holds zeros.
+TEST_F(TcmuTest, write_same_with_a_zero_block_clears_the_range) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    const uint32_t nblocks = 8;
+    std::vector<char> pattern(nblocks * 512);
+    for (size_t i = 0; i < pattern.size(); i++) pattern[i] = (char)(i * 11 + 1);
+    struct iovec piov{pattern.data(), pattern.size()};
+    ASSERT_EQ((ssize_t) pattern.size(), file->pwritev(&piov, 1, IO_OFF));
+    const std::vector<char> zero_block(512, 0);
+
+    const uint64_t lba = IO_OFF / 512;
+    SgResult r;
+    int rc = -1;
+    test::run_off_vcpu([&] {
+        uint8_t cdb[16];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x93;
+        for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+        cdb[13] = (uint8_t) nblocks;
+        rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(zero_block.data()), zero_block.size(),
+                   SG_DXFER_TO_DEV, r);
+    });
+    ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) with a zero block did not return GOOD";
+    // FEATURE_FLUSH negotiated: no sync is owed; nothing was written either
+    EXPECT_EQ(0, probe.datasyncs.load());
+
+    std::vector<char> after(pattern.size(), 0x5a);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (size_t i = 0; i < after.size(); i++)
+        ASSERT_EQ(0, after[i]) << "backend not zeroed at byte " << i;
+}
+
+// VPD 0xB2 (logical block provisioning) answers the same question as RC16 byte 14:
+// LBPRZ, bit 2 of byte 5, says reads after an unmap return zeros. It follows
+// FEATURE_DISCARD_AS_ZEROES, not FEATURE_DISCARD alone, so that the two
+// advertisements cannot disagree.
+TEST_F(TcmuTest, vpd_b2_lbprz_follows_discard_as_zeroes) {
+    if (skip_reason) return;
+    auto read_b2 = [&](uint64_t features, uint8_t* b2, SgResult& r) -> int {
+        auto cfg = make_cfg(/*loopback=*/true);
+        cfg.info.features = features;
+        auto dev = sys->new_device(cfg);
+        if (!dev) return EINVAL;
+        DEFER(delete dev);
+        if (dev->start(file) != 0) return EIO;
+        DEFER(dev->shutdown());
+        std::string sd = wait_photon_sd(IMG_SIZE / 512);
+        if (sd.empty()) return ENODEV;
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            uint8_t icdb[6] = {0x12, 0x01, 0xb2, 0x00, 8, 0x00};
+            rc = sg_io(sd, icdb, sizeof(icdb), b2, 8, SG_DXFER_FROM_DEV, r);
+        });
+        return rc;
+    };
+    uint8_t b2[8] = {};
+    SgResult r;
+    ASSERT_EQ(0, read_b2(FEATURE_FLUSH | FEATURE_DISCARD, b2, r));
+    ASSERT_EQ(0x00, (int) r.status) << "INQUIRY VPD 0xB2 did not return GOOD";
+    ASSERT_EQ(0xb2, (int) b2[1]);
+    EXPECT_TRUE(b2[5] & 0x80) << "LBPU not set with FEATURE_DISCARD";
+    EXPECT_FALSE(b2[5] & 0x04) << "LBPRZ set without FEATURE_DISCARD_AS_ZEROES";
+
+    memset(b2, 0, sizeof(b2));
+    ASSERT_EQ(0, read_b2(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES, b2, r));
+    ASSERT_EQ(0x00, (int) r.status);
+    EXPECT_TRUE(b2[5] & 0x04) << "LBPRZ not set with FEATURE_DISCARD_AS_ZEROES";
+}
+
+// The data-out buffer of a WRITE SAME is one logical block; one of another size
+// names a block this device cannot repeat, whether or not it holds zeros.
+TEST_F(TcmuTest, write_same_with_a_data_block_of_another_size_is_invalid) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(file));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    std::vector<char> before(4096, 0x3c);
+    struct iovec biov{before.data(), before.size()};
+    ASSERT_EQ((ssize_t) before.size(), file->pwritev(&biov, 1, IO_OFF));
+    std::vector<char> short_block(256, 0x7e);
+    std::vector<char> short_zeros(256, 0);
+
+    const uint64_t lba = IO_OFF / 512;
+    for (const std::vector<char>* payload : {&short_block, &short_zeros}) {
+        SgResult r;
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            uint8_t cdb[16];
+            memset(cdb, 0, sizeof(cdb));
+            cdb[0] = 0x93;
+            for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+            cdb[13] = 8;
+            rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(payload->data()), payload->size(),
+                       SG_DXFER_TO_DEV, r);
+        });
+        ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+        EXPECT_INVALID_FIELD(r);   // the pattern payload, then the all-zero one
+
+        std::vector<char> after(4096, 0);
+        struct iovec aiov{after.data(), after.size()};
+        ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+        EXPECT_EQ(0, memcmp(before.data(), after.data(), before.size()));
+    }
+}
+
+// UNMAP does not bypass the block: the data-out buffer is checked before the branch
+// that trims, so a short payload is INVALID FIELD with UNMAP set exactly as without
+// it, and the backend is untouched. A full block that is not zeros is written even
+// with UNMAP set -- SBC has a device that does not deallocate write the block (Table
+// 237, note e) -- and a punch hole after writing it would destroy the block.
+TEST_F(TcmuTest, write_same_with_unmap_validates_and_writes_the_block) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    std::vector<char> before(4096, 0x3c);
+    struct iovec biov{before.data(), before.size()};
+    ASSERT_EQ((ssize_t) before.size(), file->pwritev(&biov, 1, IO_OFF));
+    std::vector<char> short_block(256, 0x7e);
+    std::vector<char> block(512);
+    for (size_t i = 0; i < block.size(); i++) block[i] = (char)(i * 17 + 5);
+    const uint64_t lba = IO_OFF / 512;
+    auto write_same_unmap = [&](const std::vector<char>& payload, SgResult& r) -> int {
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            uint8_t cdb[16];
+            memset(cdb, 0, sizeof(cdb));
+            cdb[0] = 0x93;
+            cdb[1] = 0x08;   // UNMAP, NDOB clear: the block is in the data-out buffer
+            for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+            cdb[13] = 8;
+            rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(payload.data()), payload.size(),
+                       SG_DXFER_TO_DEV, r);
+        });
+        return rc;
+    };
+
+    SgResult r;
+    ASSERT_EQ(0, write_same_unmap(short_block, r)) << "SG_IO failed";
+    EXPECT_INVALID_FIELD(r);
+    std::vector<char> after(4096, 0);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    EXPECT_EQ(0, memcmp(before.data(), after.data(), before.size()));
+
+    r = SgResult{};
+    ASSERT_EQ(0, write_same_unmap(block, r)) << "SG_IO failed";
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) with UNMAP and a data block did not return GOOD";
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (uint32_t b = 0; b < 8; b++)
+        ASSERT_EQ(0, memcmp(block.data(), after.data() + (size_t) b * 512, 512))
+            << "block " << b << " does not hold the pattern";
+}
+
+// A WRITE SAME(16) with UNMAP over a zero block is served by trim() on this backend.
+// It is a write-class command (the Linux sd driver routes BLKZEROOUT here, see
+// blk/special-cmds.md), so with FEATURE_FLUSH absent -- WCE=0, no flush command to
+// ask with -- its completion is the only durability promise made, and the punch hole
+// is persisted before it just as the written zeros would be.
+TEST_F(TcmuTest, a_write_same_unmap_served_by_trim_is_persisted_under_write_through) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    cfg.info.features = FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    test::BackendProbe probe(file);
+    ASSERT_EQ(0, dev->start(&probe));
+    DEFER(dev->shutdown());
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+
+    std::vector<char> pattern(8 * 512);
+    for (size_t i = 0; i < pattern.size(); i++) pattern[i] = (char)(i * 11 + 1);
+    struct iovec piov{pattern.data(), pattern.size()};
+    ASSERT_EQ((ssize_t) pattern.size(), file->pwritev(&piov, 1, IO_OFF));
+    const std::vector<char> zero_block(512, 0);
+    int syncs_before = probe.datasyncs.load();
+
+    const uint64_t lba = IO_OFF / 512;
+    SgResult r;
+    int rc = -1;
+    test::run_off_vcpu([&] {
+        uint8_t cdb[16];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x93;
+        cdb[1] = 0x08;
+        for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
+        cdb[13] = 8;
+        rc = sg_io(sd, cdb, sizeof(cdb), const_cast<char*>(zero_block.data()), zero_block.size(),
+                   SG_DXFER_TO_DEV, r);
+    });
+    ASSERT_EQ(0, rc) << "SG_IO failed, errno=" << rc;
+    EXPECT_EQ(0x00, (int) r.status) << "WRITE SAME(16) UNMAP with a zero block did not return GOOD";
+    EXPECT_EQ(0, probe.writes.load());   // trim() served it: nothing was written
+    EXPECT_EQ(syncs_before + 1, probe.datasyncs.load());
+    std::vector<char> after(pattern.size(), 0x5a);
+    struct iovec aiov{after.data(), after.size()};
+    ASSERT_EQ((ssize_t) after.size(), file->preadv(&aiov, 1, IO_OFF));
+    for (size_t i = 0; i < after.size(); i++)
+        ASSERT_EQ(0, after[i]) << "backend not zeroed at byte " << i;
+}
+
 TEST_F(TcmuTest, write_same_rejects_anchor_and_block_data_bits) {
     if (skip_reason) return;
     auto cfg = make_cfg(/*loopback=*/true);
@@ -1923,48 +2211,57 @@ TEST_F(TcmuTest, write_same_count_zero_is_invalid_and_vpd_b0_reports_wsnz) {
     EXPECT_INVALID_FIELD(ws_r);   // count 0 is invalid under WSNZ=1
 }
 
-// LBPRZ, advertised in RC16 byte 14, promises reads after an unmap return zeros. When
-// the backend cannot punch a hole -- trim() answers EOPNOTSUPP and zero_range() with it,
-// so zero_fill() falls back to writing zeroes -- emul_unmap must still zero the range
-// instead of swallowing the error and reporting GOOD over the old bytes. NoTrimFile
-// makes that fallback the only path. Killing mutation: restore
-// `trim() < 0 && errno != EOPNOTSUPP && errno != ENOSYS` (the unsupported trim is
-// swallowed, the range keeps its pattern, and the backend readback below is non-zero).
+// LBPRZ is advertised (RC16 byte 14, VPD 0xB2) exactly while FEATURE_DISCARD_AS_ZEROES
+// is in force, and promises reads after an unmap return zeros. When the backend cannot
+// punch a hole -- trim() answers EOPNOTSUPP and zero_range() with it, so zero_fill()
+// falls back to writing zeroes -- emul_unmap must then still zero the range instead of
+// swallowing the error and reporting GOOD over the old bytes. Without the bit UNMAP is a
+// hint, as SBC allows: the same trim failure keeps the pattern. NoTrimFile makes the
+// fallback the only path. Killing mutation: drop the `features & FEATURE_DISCARD_AS_ZEROES`
+// test before zero_fill (the hint case zeroes too), or gate the zeroing on
+// FEATURE_DISCARD alone and request the two bits separately (the premise is the second).
 TEST_F(TcmuTest, unmap_zeroes_when_the_backend_cannot_trim) {
     if (skip_reason) return;
-    auto cfg = make_cfg(/*loopback=*/true);
-    NoTrimFile backend(file);   // trim/zero_range unsupported; pwritev reaches `file`
-    auto dev = sys->new_device(cfg);
-    ASSERT_NE(nullptr, dev);
-    DEFER(delete dev);
-    ASSERT_EQ(0, dev->start(&backend));   // ownership=false: `file` stays the fixture's
-    DEFER(dev->shutdown());
-    std::string sd = wait_photon_sd(IMG_SIZE / 512);
-    ASSERT_FALSE(sd.empty());
+    for (uint64_t with_bit : {FEATURE_DISCARD_AS_ZEROES, uint64_t(0)}) {
+        auto cfg = make_cfg(/*loopback=*/true);
+        cfg.info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES | with_bit;
+        NoTrimFile backend(file);   // trim/zero_range unsupported; pwritev reaches `file`
+        auto dev = sys->new_device(cfg);
+        ASSERT_NE(nullptr, dev);
+        DEFER(delete dev);
+        ASSERT_EQ(0, dev->start(&backend));   // ownership=false: `file` stays the fixture's
+        DEFER(dev->shutdown());
+        std::string sd = wait_photon_sd(IMG_SIZE / 512);
+        ASSERT_FALSE(sd.empty());
 
-    std::vector<char> wbuf(IO_LEN);
-    for (size_t i = 0; i < IO_LEN; i++) wbuf[i] = (char)(i * 13 + 7);
-    int rc = -1;
-    test::run_off_vcpu([&] {
-        int fd = open_sd(sd, O_RDWR);
-        if (fd < 0) { rc = errno ? errno : EIO; return; }
-        DEFER(::close(fd));
-        if (::pwrite(fd, wbuf.data(), IO_LEN, IO_OFF) != (ssize_t)IO_LEN) { rc = errno ? errno : EIO; return; }
-        if (::fsync(fd) < 0) { rc = errno ? errno : EIO; return; }
-        uint64_t range[2] = {IO_OFF, IO_LEN};
-        if (::ioctl(fd, BLKDISCARD, range) < 0) { rc = errno ? errno : EIO; return; }
-        rc = 0;
-    });
-    int e = rc;
-    ASSERT_EQ(0, e) << "write/BLKDISCARD with a no-trim backend failed (errno=" << e << ")";
+        std::vector<char> wbuf(IO_LEN);
+        for (size_t i = 0; i < IO_LEN; i++) wbuf[i] = (char)(i * 13 + 7);
+        int rc = -1;
+        test::run_off_vcpu([&] {
+            int fd = open_sd(sd, O_RDWR);
+            if (fd < 0) { rc = errno ? errno : EIO; return; }
+            DEFER(::close(fd));
+            if (::pwrite(fd, wbuf.data(), IO_LEN, IO_OFF) != (ssize_t)IO_LEN) { rc = errno ? errno : EIO; return; }
+            if (::fsync(fd) < 0) { rc = errno ? errno : EIO; return; }
+            uint64_t range[2] = {IO_OFF, IO_LEN};
+            if (::ioctl(fd, BLKDISCARD, range) < 0) { rc = errno ? errno : EIO; return; }
+            rc = 0;
+        });
+        int e = rc;
+        ASSERT_EQ(0, e) << "write/BLKDISCARD with a no-trim backend failed (errno=" << e << ")";
 
-    // authoritative check on the backend image: the trim was unsupported, so the fix
-    // zero-filled the range rather than leave the pattern and report GOOD.
-    std::vector<char> bbuf(IO_LEN, 0x5a);
-    struct iovec iov{bbuf.data(), IO_LEN};
-    ASSERT_EQ((ssize_t)IO_LEN, file->preadv(&iov, 1, IO_OFF));
-    for (size_t i = 0; i < IO_LEN; i++)
-        ASSERT_EQ(0, bbuf[i]) << "backend range not zeroed at byte " << i;
+        // authoritative check on the backend image: the trim was unsupported, so with
+        // the read-zero promise the range was zero-filled; as a hint it kept the pattern
+        std::vector<char> bbuf(IO_LEN, 0x5a);
+        struct iovec iov{bbuf.data(), IO_LEN};
+        ASSERT_EQ((ssize_t)IO_LEN, file->preadv(&iov, 1, IO_OFF));
+        if (with_bit) {
+            for (size_t i = 0; i < IO_LEN; i++)
+                ASSERT_EQ(0, bbuf[i]) << "backend range not zeroed at byte " << i;
+        } else {
+            EXPECT_EQ(0, memcmp(wbuf.data(), bbuf.data(), IO_LEN));
+        }
+    }
 }
 
 TEST_F(TcmuTest, timeout_knobs) {
@@ -3186,7 +3483,9 @@ TEST_F(TcmuTest, an_ordinary_write_stays_cached_when_flush_is_configured) {
 TEST_F(TcmuTest, zeroing_completions_are_durable_when_flush_is_not_configured) {
     if (skip_reason) return;
     BlkDevInfo no_flush = make_info();
-    no_flush.features = 0;
+    // no FLUSH, but the read-zero promise: NoTrimFile cannot punch a hole, and it is
+    // FEATURE_DISCARD_AS_ZEROES that makes an UNMAP clear the range instead of keeping it
+    no_flush.features = FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES;
     TcmuHBA::Config cfg(no_flush);
     cfg.loopback_lun = true;
     cfg.loopback_wwn = TEST_WWN;
@@ -3240,7 +3539,8 @@ TEST_F(TcmuTest, zeroing_completions_are_durable_when_flush_is_not_configured) {
         c[13] = (uint8_t)nblocks;
         wrc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, ws);
         d1 = backend.datasyncs.load();
-        c[1] = 0x08;   // same CDB with the UNMAP bit instead: the other zeroing branch
+        c[1] = 0x09;   // same CDB with UNMAP as well: the other zeroing branch. NDOB stays
+                       // set, since without it the data-out buffer is one block, not none
         wurc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, wu);
         d2 = backend.datasyncs.load();
         uint8_t u[10] = {0x42, 0, 0, 0, 0, 0, 0, 0, (uint8_t)p.size(), 0};
@@ -3283,6 +3583,9 @@ TEST_F(TcmuTest, zeroing_completions_are_durable_when_flush_is_not_configured) {
 TEST_F(TcmuTest, zeroing_completions_stay_cached_when_flush_is_configured) {
     if (skip_reason) return;
     auto cfg = make_cfg(/*loopback=*/true);   // make_info() sets FEATURE_FLUSH
+    // the UNMAP below has to clear the range rather than keep it, or the "no sync" claim
+    // would be about a no-op
+    cfg.info.features |= FEATURE_DISCARD_AS_ZEROES;
     NoTrimFile backend(file);
     auto dev = sys->new_device(cfg);
     ASSERT_NE(nullptr, dev);
@@ -3314,7 +3617,7 @@ TEST_F(TcmuTest, zeroing_completions_stay_cached_when_flush_is_configured) {
         for (int i = 0; i < 8; i++) c[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
         c[13] = (uint8_t)nblocks;
         wrc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, ws);
-        c[1] = 0x08;   // UNMAP bit: the second zeroing branch
+        c[1] = 0x09;   // UNMAP bit added: the second zeroing branch (NDOB stays set, as above)
         wurc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, wu);
         uint8_t u[10] = {0x42, 0, 0, 0, 0, 0, 0, 0, (uint8_t)p.size(), 0};
         urc = sg_io(sd, u, sizeof(u), p.data(), p.size(), SG_DXFER_TO_DEV, um);
@@ -3343,7 +3646,8 @@ TEST_F(TcmuTest, zeroing_completions_stay_cached_when_flush_is_configured) {
 TEST_F(TcmuTest, a_failed_sync_after_a_zeroing_completion_reaches_the_initiator) {
     if (skip_reason) return;
     BlkDevInfo no_flush = make_info();
-    no_flush.features = 0;
+    // as in the durability case above: the UNMAP below clears the range under these bits
+    no_flush.features = FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES;
     TcmuHBA::Config cfg(no_flush);
     cfg.loopback_lun = true;
     cfg.loopback_wwn = TEST_WWN;

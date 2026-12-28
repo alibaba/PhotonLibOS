@@ -60,8 +60,8 @@ struct ClientOptions {
   // the virtual-hosted style http(s)://bucket.endpoint/object
   bool path_style = false;
   uint64_t request_timeout_us = 60ull * 1000 * 1000;
-  // Per-attempt cap in microseconds on connection establishment; -1ULL (or 0)
-  // adds no cap beyond request_timeout_us.
+  // Per-attempt cap in microseconds on DNS resolution and connection
+  // establishment; -1ULL (or 0) adds no cap beyond request_timeout_us.
   uint64_t dial_timeout_us = -1ULL;
   // Max idle time in microseconds before the underlying HTTP client closes a
   // pooled connection; -1ULL keeps it until the peer closes it.

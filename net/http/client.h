@@ -197,7 +197,7 @@ public:
 
     // Per-attempt cap in microseconds on connection establishment, further
     // capped by the remaining overall timeout. -1ULL (default) adds no cap;
-    // 0 is treated as -1ULL. Does not cover DNS resolution or the origin TLS
+    // 0 is treated as -1ULL. Includes DNS resolution but not the origin TLS
     // handshake, which happens on first I/O under the overall timeout.
     void dial_timeout(uint64_t timeout_us) { m_dial_timeout = timeout_us ? timeout_us : -1ULL; }
     void dial_timeout_ms(uint64_t tmo) { dial_timeout(tmo * 1000ULL); }

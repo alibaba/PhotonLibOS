@@ -97,9 +97,9 @@ public:
         EV_SET(entry, fd, event, action, event_flags, 0, udata);
         if (immediate || _n == LEN(_events)) {
             int ret = ff_kevent(_kq, _events, _n, nullptr, 0, nullptr);
+            _n = 0;
             if (ret < 0)
                 LOG_ERRNO_RETURN(0, -1, "failed to submit events with kevent()");
-            _n = 0;
         }
         return 0;
     }
@@ -178,21 +178,23 @@ public:
                 LOG_ERROR_RETURN(EALREADY, -1, "conflicted interest(s)");
             }
         }
-        entry.interests |= e.interests;
-        if (e.interests & EVENT_READ) entry.reader_data = e.data;
-        if (e.interests & EVENT_WRITE) entry.writer_data = e.data;
-        if (e.interests & EVENT_ERROR) entry.error_data = e.data;
         if (e.interests & EVENT_READ) {
             int ret = enqueue(e.fd, evmap.UNDERLAY_EVENT_READ, EV_ADD, 0, e.data, true);
             if (ret < 0) return ret;
+            entry.interests |= EVENT_READ;
+            entry.reader_data = e.data;
         }
         if (e.interests & EVENT_WRITE) {
             int ret = enqueue(e.fd, evmap.UNDERLAY_EVENT_WRITE, EV_ADD, 0, e.data, true);
             if (ret < 0) return ret;
+            entry.interests |= EVENT_WRITE;
+            entry.writer_data = e.data;
         }
         if (e.interests & EVENT_ERROR) {
             int ret = enqueue(e.fd, evmap.UNDERLAY_EVENT_ERROR, EV_ADD, 0, e.data, true);
             if (ret < 0) return ret;
+            entry.interests |= EVENT_ERROR;
+            entry.error_data = e.data;
         }
         return 0;
     }
@@ -225,11 +227,13 @@ public:
 
     ssize_t wait_for_events(void** data,
             size_t count, Timeout timeout) override {
-        int ret = ::photon::wait_for_fd_readable(_kq, timeout);
-        if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
+        if (timeout.expiration()) {
+            int ret = ::photon::wait_for_fd_readable(_kq, timeout);
+            if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
+        }
         if (count > LEN(_events))
             count = LEN(_events);
-        ret = ff_kevent(_kq, _events, _n, _events, count, &_tm);
+        int ret = ff_kevent(_kq, _events, _n, _events, count, &_tm);
         if (ret < 0)
             LOG_ERRNO_RETURN(0, -1, "failed to call kevent()");
 

@@ -168,6 +168,10 @@ namespace fs
     class Walker    // to walk recursively the dir tree
     {
     public:
+        // Walk files recursively under `path` in depth-first order, directories
+        // themselves are not yielded. Sub-directories that can not be opened and
+        // entries that fail lstat are logged and skipped, so the walk is
+        // best-effort on corrupted or partially unreadable directory trees.
         Walker(IFileSystem* fs, string_view path);
         string_view path() { return {m_path_buffer, m_path_len}; }
         string_view get() { return path(); }
@@ -179,9 +183,10 @@ namespace fs
         IFileSystem* m_filesystem;
         std::stack<std::unique_ptr<DIR>> m_stack;
         char m_path_buffer[PATH_MAX];
+        size_t m_entry_len = 0;  // length of the pending entry name at the path end, 0 if none
         int is_dir(dirent* entry);
         int enter_dir();
-        void path_push_back(string_view s);
+        int path_push_back(string_view s);
         void path_pop_back(size_t len1);
     };
 

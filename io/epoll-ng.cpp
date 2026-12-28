@@ -24,6 +24,7 @@ limitations under the License.
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "reset_handle.h"
@@ -100,15 +101,15 @@ public:
             return fired;
         }
 
-        int reap(uint64_t timeout) {
+        int reap(uint64_t timeout, size_t count) {
             uint8_t cool_down_ms = 1;
             // since timeout may less than 1ms
             // in such condition, timeout_ms should be at least 1
             // or it may call epoll_wait without any idle
             timeout = (timeout && timeout < 1024) ? 1 : timeout / 1024;
             timeout &= 0x7fffffff;  // make sure less than INT32_MAX
-            while (epfd > 0) {
-                int ret = epoll_wait(epfd, events, LEN(events), timeout);
+            while (epfd >= 0) {
+                int ret = epoll_wait(epfd, events, std::min(count, LEN(events)), timeout);
                 if (ret < 0) {
                     ERRNO err;
                     if (err.no == EINTR) continue;
@@ -221,7 +222,7 @@ public:
 
     template <typename DataCB, typename FDCB>
     int wait_for_events(uint64_t timeout, const DataCB& datacb,
-                         const FDCB& fdcb) {
+                         const FDCB& fdcb, size_t count = SIZE_MAX) {
         auto notify = [&]() {
             int fired = 0, turn;
             do {
@@ -236,16 +237,21 @@ public:
         if (!fired) {
             // no events ready
             eventfd_t value;
-            if (engine.reap(timeout) < 0) return -1;
+            if (engine.reap(timeout, count) < 0) return -1;
             int error = 0;
             engine.notify_all(
                 [&](epoll_data_t data) __INLINE__ {
                     switch (data.u64) {
                         case (uint64_t)POLLERTYPE::READER:
                         case (uint64_t)POLLERTYPE::WRITER:
-                        case (uint64_t)POLLERTYPE::ERROR:
-                            if (poller(data.u64).reap(0) < 0) error = -1;
+                        case (uint64_t)POLLERTYPE::ERROR: {
+                            // Reserve a slot for each remaining poller. Leave excess
+                            // events in the kernel so rm_interest() can cancel them.
+                            auto& p = poller(data.u64);
+                            if (p.reap(0, count - engine.remains) < 0) error = -1;
+                            count -= p.remains;
                             return;
+                        }
                         case (uint64_t)POLLERTYPE::EVENT:
                             eventfd_read(evfd, &value);
                             return;
@@ -265,22 +271,17 @@ public:
     }
     virtual ssize_t wait_for_events(void** data, size_t count,
                                     Timeout timeout) override {
-        int ret = ::photon::wait_for_fd_readable(engine.epfd, timeout);
-        if (ret < 0) {
-            return errno == ETIMEDOUT ? 0 : -1;
+        if (timeout.expiration()) {
+            int ret = ::photon::wait_for_fd_readable(engine.epfd, timeout);
+            if (ret < 0) return errno == ETIMEDOUT ? 0 : -1;
         }
+        if (!count) return 0;
         auto ptr = data;
         auto end = data + count;
-        wait_for_events(
+        int ret = wait_for_events(
             0, [&](epoll_data_t data) __INLINE__ { *ptr++ = data.ptr; },
-            [&]()
-                __INLINE__ {  // make sure each fd receives all possible events
-                    return end > ptr;
-                });
-        if (ptr == data) {
-            return 0;
-        }
-        return ptr - data;
+            [&]() __INLINE__ { return end > ptr; }, count);
+        return ret < 0 ? -1 : ptr - data;
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout) override {
         ssize_t n = 0;

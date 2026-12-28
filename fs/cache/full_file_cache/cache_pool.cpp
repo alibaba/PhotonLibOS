@@ -73,11 +73,8 @@ FileCachePool::FileCachePool(IFileSystem* mediaFs, uint64_t capacityInGB,
     int64_t capacityInBytes = capacityInGB_ * kGB;
     waterMark_ = calcWaterMark(capacityInBytes, kMaxFreeSpace);
     // keep this relation : waterMark < riskMark < capacity
-    riskMark_ = std::max(capacityInBytes - kEvictionMark, (static_cast<int64_t>(waterMark_) + capacityInBytes) >> 1);
-    // Probe disk free space on the write path at most once per this many bytes
-    // written, bounding how far we may overshoot the diskAvailInBytes_ floor
-    // between probes. Never smaller than one refill unit.
-    diskCheckStepBytes_ = std::max<uint64_t>(diskAvailInBytes_ / 8, refillUnit_);
+    riskMark_ = std::max(capacityInBytes - kEvictionMark,
+                         (static_cast<int64_t>(waterMark_) + capacityInBytes) >> 1);
 }
 
 FileCachePool::~FileCachePool() {
@@ -211,26 +208,22 @@ int FileCachePool::stat(CacheStat* stat, std::string_view pathname) {
 // Opens `name`, truncates it, then finalizes eviction.
 // MUST be called WITHOUT m_lock_ held.
 bool FileCachePool::evictOpenedFile(const std::string& name) {
-  int err = 0;
-  auto cacheStore = static_cast<FileCacheStore*>(open(name, O_RDWR, 0644));
-  if (cacheStore) {
-    DEFER(cacheStore->release());
-    err = cacheStore->evict(0);
+  auto cacheStore = open(name, O_RDWR, 0644);
+  const int openErr = cacheStore ? 0 : errno;
+  DEFER(if (cacheStore) cacheStore->release());
+  if (cacheStore && cacheStore->evict(0) != 0) {
+    LOG_ERRNO_RETURN(0, false, "cache eviction failed, ", VALUE(name));
   }
-  if (err) {
-    ERRNO e;
-    LOG_ERROR("truncate(0) failed, name: `, ret: `, error code: `", name, err, e);
-    // Fall through: afterFtrucate can still remove the file directly.
-  }
-  return finalizeEvicted(name);
-}
 
-// Acquires m_lock_ and finalizes eviction bookkeeping for `name`.
-bool FileCachePool::finalizeEvicted(const std::string& name) {
   SCOPED_LOCK(m_lock_);
   auto it = fileIndex_.find(name);
-  if (it == fileIndex_.end()) return true;  // already evicted concurrently
-  it->second->truncate_done = false;
+  if (it == fileIndex_.end()) return true;
+  if (cacheStore) {
+    it->second->truncate_done = false;
+  } else if (it->second->openCount != 0) {
+    // Without a store we can only unlink a closed victim, not truncate a live one.
+    LOG_ERROR_RETURN(openErr, false, "failed to open cache file for eviction, ", VALUE(name), ERRNO(openErr));
+  }
   return afterFtrucate(it);
 }
 
@@ -287,47 +280,101 @@ void FileCachePool::updateLru(FileNameMap::iterator iter) {
   lru_.access(iter->second->lruIter);
 }
 
-//  currently, we exist duplicate pwrite
-int64_t FileCachePool::updateSpace(FileNameMap::iterator iter, IFile* localFile) {
+int64_t FileCachePool::updateSpace(FileNameMap::iterator iter, IFile* localFile,
+                                   SpaceReservation* reservation) {
   SCOPED_LOCK(m_lock_);
+  const auto reservedBytes = reservation ? reservation->bytes_ : 0;
+  if (reservation) {
+    assert(reservation->pool_ == this);
+    reservation->releaseLocked();
+  }
+  // Serialize snapshots with accounting so an older observation cannot
+  // overwrite one taken after a concurrent write or eviction.
   struct stat st = {};
   if (localFile->fstat(&st) != 0) {
-    LOG_ERRNO_RETURN(0, 0, "fstat failed");
+    diskBudget_ = 0;
+    LOG_ERRNO_RETURN(0, 0, "fstat failed updating cache usage, ", iter->first);
   }
   uint64_t size = kDiskBlockSize * st.st_blocks;
   auto lruEntry = iter->second.get();
   auto diff = static_cast<int64_t>(size) - static_cast<int64_t>(lruEntry->size);
   totalUsed_ += diff;
   lruEntry->size = size;
-  if (diff > 0) bytesSinceDiskCheck_ += diff;
+  if (diff > 0 && static_cast<uint64_t>(diff) > reservedBytes) diskBudget_ = 0;
 
-  bool full = totalUsed_ >= riskMark_;
-  if (full) {
-    LOG_WARN("pwrite is so heavy, totalUsed:`,riskMark:` || lruEntry->size = `",totalUsed_, riskMark_, lruEntry->size);
-  } else if (diskAvailInBytes_ > 0 &&
-             (bytesSinceDiskCheck_ >= diskCheckStepBytes_ ||
-              photon::now - lastDiskCheckUs_ >= kDiskCheckIntervalUs)) {
-    // Throttled real statvfs: react to low disk free space even when our
-    // totalUsed_ is far below riskMark_.
-    lastDiskCheckUs_ = photon::now;
-    bytesSinceDiskCheck_ = 0;
-    full = diskSpaceLow();
-    if (full) {
-      LOG_WARN("disk free space below floor `, force recycle", diskAvailInBytes_);
-    }
+  if (totalUsed_ >= riskMark_) {
+    LOG_WARN("cache usage at risk mark, ", VALUE(totalUsed_), VALUE(riskMark_), VALUE(lruEntry->size));
+    isFull_ = true;
   }
-  if (full) isFull_ = true;
   return diff;
 }
 
-bool FileCachePool::diskSpaceLow() {
-  struct statvfs stFs = {};
-  if (mediaFs_->statvfs("/", &stFs) != 0) {
-    LOG_ERROR("statvfs failed, error code : `", ERRNO());
-    return false; // don't force eviction on a failed probe
+void FileCachePool::SpaceReservation::releaseLocked() {
+  pool_->reserved_ -= bytes_;
+  pool_ = nullptr;
+}
+
+FileCachePool::SpaceReservation::~SpaceReservation() {
+  if (!pool_) return;
+  SCOPED_LOCK(pool_->m_lock_);
+  // A cancelled write may not have consumed any of the cached disk budget.
+  if (bytes_) pool_->diskBudget_ = 0;
+  releaseLocked();
+}
+
+int64_t FileCachePool::checkDiskBudgetLocked() {
+  struct statvfs st = {};
+  diskBudget_ = 0;
+  if (mediaFs_->statvfs("/", &st) != 0) {
+    if (!diskAvailInBytes_ && (errno == ENOSYS || errno == ENOTSUP)) return 0;
+    LOG_ERRNO_RETURN(0, -1, "statvfs failed");
   }
-  uint64_t avail = static_cast<uint64_t>(stFs.f_bavail) * stFs.f_frsize;
-  return avail < diskAvailInBytes_;
+
+  const auto avail = static_cast<uint64_t>(st.f_bavail) * st.f_frsize;
+  const auto required = sat_add(reserved_, diskAvailInBytes_);
+  diskBudget_ = avail > required ? avail - required : 0;
+  // Bound stale headroom on shared media by bytes as well as by time.
+  if (diskAvailInBytes_) {
+    const auto step = std::max<uint64_t>(diskAvailInBytes_ / 8, refillUnit_);
+    diskBudget_ = std::min(diskBudget_, step);
+  }
+  diskBudgetUpdatedUs_ = photon::now;
+  return required > avail ? std::min<uint64_t>(required - avail, INT64_MAX) : 0;
+}
+
+FileCachePool::SpaceReservation FileCachePool::reserveSpace(size_t need) {
+  if (!need) return SpaceReservation(this, 0);
+  const auto capacity = capacityInGB_ * kGB;
+  {
+    SCOPED_LOCK(m_lock_);
+    if (need > capacity - reserved_) {
+      errno = ENOSPC;
+      return {};
+    }
+    reserved_ += need;
+    int64_t needEvictBytes = 0;
+    if (diskBudget_ < need || photon::now - diskBudgetUpdatedUs_ >= kDiskCheckIntervalUs) {
+      needEvictBytes = checkDiskBudgetLocked();
+    } else {
+      diskBudget_ -= need;
+    }
+    // Neither a failed probe nor a deficit larger than the entire cache
+    // can be resolved by eviction.
+    if (needEvictBytes < 0 || needEvictBytes > totalUsed_) {
+      reserved_ -= need;
+      LOG_ERROR_RETURN(ENOSPC, {}, "cannot reserve cache space, ", VALUE(need), VALUE(needEvictBytes));
+    }
+    if (needEvictBytes == 0 && totalUsed_ + reserved_ <= capacity)
+      return SpaceReservation(this, need);
+  }
+
+  forceRecycle();
+  SCOPED_LOCK(m_lock_);
+  if (totalUsed_ + reserved_ > capacity || checkDiskBudgetLocked() != 0) {
+    reserved_ -= need;
+    LOG_ERROR_RETURN(ENOSPC, {}, "cannot reserve cache space after eviction, ", VALUE(need));
+  }
+  return SpaceReservation(this, need);
 }
 
 uint64_t FileCachePool::timerHandler(void* data) {
@@ -342,37 +389,20 @@ uint64_t FileCachePool::timerHandler(void* data) {
 }
 
 void FileCachePool::eviction() {
-  uint64_t evictByDisk = 0;
-  uint64_t evictByCache = 0;
-  uint64_t fsCapacity = 0;
-
-  DEFER(isFull_ = false);
-  struct statvfs stFs = {};
-  auto err = mediaFs_->statvfs("/", &stFs);
-  if (err) {
-    LOG_ERROR("statvfs failed, ret : `, error code : `", err, ERRNO());
-    return;
-  } else {
-    fsCapacity = stFs.f_frsize * stFs.f_blocks;
-    uint64_t diskAvailInBytes = stFs.f_bavail * stFs.f_frsize;
-    if (diskAvailInBytes < diskAvailInBytes_) {
-      evictByDisk = diskAvailInBytes_ - diskAvailInBytes;
-    } else if (fsCapacity <= waterMark_) { // we occupy the whole disk
-      return;
-    }
-  }
-
+  uint64_t bytes = 0;
+  DEFER({
+    SCOPED_LOCK(m_lock_);
+    if (bytes) diskBudget_ = 0;
+    if (totalUsed_ < riskMark_) isFull_ = false;
+  });
   int64_t actualEvict;
   {
     SCOPED_LOCK(m_lock_);
-    if (totalUsed_ >= static_cast<int64_t>(waterMark_)) {
-      evictByCache = totalUsed_ - waterMark_;
-    }
-
-    actualEvict = std::min(
-      static_cast<int64_t>(std::max(evictByCache, evictByDisk)),
-      totalUsed_
-    );
+    const auto used = static_cast<uint64_t>(totalUsed_);
+    const auto projected = used + reserved_;
+    uint64_t needEvictBytes = std::max<int64_t>(0, checkDiskBudgetLocked());
+    bytes = std::max(projected - std::min(projected, waterMark_), needEvictBytes);
+    actualEvict = std::min(bytes, used);
 
     if (actualEvict <= 0) {
       return;
@@ -389,7 +419,7 @@ void FileCachePool::eviction() {
     }
 
     if (!lru_.empty() && !exit_) {
-      LOG_AUDIT("eviction", VALUE(actualEvict), VALUE(evictByCache), VALUE(evictByDisk), VALUE(totalUsed_));
+      LOG_AUDIT("eviction", VALUE(actualEvict), VALUE(bytes), VALUE(totalUsed_));
     }
   }
 
@@ -440,25 +470,32 @@ uint64_t FileCachePool::calcWaterMark(uint64_t capacity, uint64_t maxFreeSpace) 
 // With m_lock_ held.
 bool FileCachePool::afterFtrucate(FileNameMap::iterator iter) {
   auto lruEntry = iter->second.get();
-  totalUsed_ -= static_cast<int64_t>(lruEntry->size);
-  lruEntry->size = 0;
-  if (totalUsed_ < 0) {
-    totalUsed_ = 0;
-  }
-  if (0 == iter->second->openCount) {
-    auto err = mediaFs_->unlink(iter->first.data());
-    if (err) {
-      ERRNO e;
-      LOG_ERROR("unlink failed, name : `, ret : `, error code : `", iter->first, err, e);
-      // unlink failed may caused by multiple reasons
-      // only EBUSY should may be able to trying to unlink again
-      // other reason should never try to clean it.
-      if (err && (e.no == EBUSY)) {
-        return false;
+  if (lruEntry->openCount == 0) {
+    // No store can refill this file while we hold m_lock_.
+    if (mediaFs_->unlink(iter->first.data()) != 0 && errno != ENOENT) {
+      // mark_key_cleared() detached this victim. Keep charged files eligible for retry.
+      if (lruEntry->size) {
+        lru_.remove(lruEntry->lruIter);
+        lruEntry->lruIter = lru_.push_front(iter);
       }
+      LOG_ERRNO_RETURN(0, false, "failed to unlink cache file, ", iter->first);
     }
+    totalUsed_ -= static_cast<int64_t>(lruEntry->size);
     lru_.remove(lruEntry->lruIter);
     fileIndex_.erase(iter);
+  } else {
+    // A refill can land after truncate(0). Serialize this snapshot with
+    // updateSpace() so we never overwrite a newer write with a stale zero.
+    struct stat st = {};
+    if (mediaFs_->stat(iter->first.data(), &st) != 0) {
+      LOG_ERRNO_RETURN(0, false, "stat failed after cache eviction, ", iter->first);
+    }
+    const auto size = st.st_blocks * kDiskBlockSize;
+    totalUsed_ += static_cast<int64_t>(size) - static_cast<int64_t>(lruEntry->size);
+    lruEntry->size = size;
+  }
+  if (totalUsed_ < 0) {
+    totalUsed_ = 0;
   }
   return true;
 }

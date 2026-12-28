@@ -280,28 +280,6 @@ struct JHandler : public BaseReaderHandler<UTF8<>, JHandler> {
     }
 };
 
-// As the text is not guaranteed to be null-terminated, we locate the
-// last trailer (followed by white spaces only) to bound the parsers.
-static char* find_trail(estring_view text, char header, char trailer) {
-    auto i = text.rfind(trailer);
-    if (i == estring_view::npos)
-        LOG_ERROR_RETURN(EINVAL, nullptr, "no trailer found");
-    for (char c: text.substr(i+1))
-        if (!isspace(c))
-            LOG_ERROR_RETURN(EINVAL, nullptr, "illegal character after trailer");
-    size_t k = 0;
-    for (char c: text.substr(0, i+1)) {
-        if (!c)
-            LOG_ERROR_RETURN(EINVAL, nullptr, "unexpected '\\0'");
-        if (c == header) ++k;
-        else if (c == trailer)
-                if (k-- == 0) goto failed;
-    }
-    if (k != 0) failed:
-        LOG_ERROR_RETURN(EINVAL, nullptr, "unbalanced header/trailer");
-    return (char*)&text[i];
-}
-
 static NodeImpl* parse_json(char* text, size_t size, int flags) {
     const auto kFlags = kParseNumbersAsStringsFlag |
                         kParseInsituFlag | kParseCommentsFlag |
@@ -362,18 +340,26 @@ public:
 };
 
 static NodeImpl* parse_xml(char* text, size_t size, int flags) {
-    auto trail = find_trail({text, size}, '<', '>');
-    if (!trail) return nullptr;
+    // The text is not guaranteed to be null-terminated. Trim surrounding
+    // white spaces and require the root's closing delimiter. XML permits '>'
+    // inside text and attribute values, so counting angle brackets would
+    // reject valid documents.
+    auto xml = estring_view(text, size).trim();
+    if (xml.empty() || xml.back() != '>')
+        LOG_ERROR_RETURN(EINVAL, nullptr, "no trailer found");
+    if (xml.find('\0') != estring_view::npos)
+        LOG_ERROR_RETURN(EINVAL, nullptr, "unexpected '\\0'");
     // rapidxml requires the text to be null-terminated, so we shift the '>'
     // of the root's closing tag left by one char, overwriting the last char
     // of the tag name (or a white space), and put the '\0' in its place.
     // This is safe as closing tag names are not validated by rapidxml
     // without parse_validate_closing_tags.
-    estring_view head(text, trail - text);
+    auto head = xml.substr(0, xml.size() - 1);
     auto i = head.rfind("</");
     if (i == estring_view::npos || i + 2 >= head.size() ||
         head.substr(i + 2).find_first_of(charset("<>")) != estring_view::npos)
         LOG_ERROR_RETURN(EINVAL, nullptr, "the last tag is not a closing tag with name");
+    auto trail = (char*)&xml.back();
     trail[-1] = '>';
     trail[0] = '\0';
     xml_document<char> doc;

@@ -47,7 +47,7 @@ public:
         if (destroyed) ++*destroyed;
     }
 
-    ISocketStream* dial(const DialTarget&, uint64_t) override {
+    ISocketStream* dial(const DialTarget&, Timeout) override {
         ++calls;
         last = new_string_socket_stream();
         last->set_input(input);
@@ -125,7 +125,7 @@ class FailingStreamDialer : public IDialer {
 public:
     explicit FailingStreamDialer(int* destroyed) : destroyed(destroyed) {}
 
-    ISocketStream* dial(const DialTarget&, uint64_t) override {
+    ISocketStream* dial(const DialTarget&, Timeout) override {
         return new TrackedStream(destroyed);
     }
 
@@ -154,7 +154,7 @@ public:
             state->wrong_vcpu_destructions.fetch_add(1, std::memory_order_relaxed);
         state->destroyed.fetch_add(1, std::memory_order_relaxed);
     }
-    ISocketStream* dial(const DialTarget&, uint64_t) override {
+    ISocketStream* dial(const DialTarget&, Timeout) override {
         state->calls.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
@@ -344,7 +344,7 @@ TEST(dialer, tunnel_distinguishes_eof_from_receive_errors) {
     };
     struct Transport : IDialer {
         int error = 0, destroyed = 0;
-        ISocketStream* dial(const DialTarget&, uint64_t) override {
+        ISocketStream* dial(const DialTarget&, Timeout) override {
             return new ReceiveFailure(&destroyed, error);
         }
     };
@@ -601,14 +601,14 @@ TEST(dialer, pool_updates_timeout_on_reuse) {
 
     auto stream = pool->dial(target, 10'000'000);
     ASSERT_NE(nullptr, stream);
-    EXPECT_EQ(10'000'000U, stream->timeout());
+    EXPECT_LE(stream->timeout(), 10'000'000U);
     auto first = stream->get_underlay_object();
     delete stream;
 
     stream = pool->dial(target, 1'000);
     ASSERT_NE(nullptr, stream);
     EXPECT_EQ(first, stream->get_underlay_object());
-    EXPECT_EQ(1'000U, stream->timeout());
+    EXPECT_LE(stream->timeout(), 1'000U);
     delete stream;
     pool.reset();
     EXPECT_EQ(1, destroyed);
