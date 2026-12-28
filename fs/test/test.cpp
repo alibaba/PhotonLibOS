@@ -1334,7 +1334,1262 @@ TEST(AlignedFile, pwrite_at_tail) {
     struct stat stat;
     afs->stat("/tmp/ease_aligned_file_test.data", &stat);
     EXPECT_EQ(3, stat.st_size);
+<<<<<<< HEAD
     delete afs;
+=======
+}
+
+// yields before every IO, so concurrent writers interleave deterministically
+class YieldingFile : public ForwardFile {
+public:
+    YieldingFile(IFile* file, bool ownership) : ForwardFile(file), m_ownership(ownership) { }
+    ~YieldingFile() override
+    {
+        if (m_ownership) delete m_file;
+    }
+    ssize_t pread(void* buf, size_t count, off_t offset) override
+    {
+        photon::thread_usleep(1000);
+        return m_file->pread(buf, count, offset);
+    }
+    ssize_t pwrite(const void* buf, size_t count, off_t offset) override
+    {
+        photon::thread_usleep(1000);
+        return m_file->pwrite(buf, count, offset);
+    }
+    int fstat(struct stat* buf) override
+    {
+        photon::thread_usleep(1000);
+        return m_file->fstat(buf);
+    }
+    int ftruncate(off_t length) override
+    {
+        photon::thread_usleep(1000);
+        return m_file->ftruncate(length);
+    }
+private:
+    bool m_ownership;
+};
+
+class YieldingFS : public ForwardFS {
+public:
+    explicit YieldingFS(IFileSystem* fs) : ForwardFS(fs) { }
+    IFile* open(const char* path, int flags, mode_t mode) override
+    {
+        auto file = m_fs->open(path, flags, mode);
+        return file ? new YieldingFile(file, true) : nullptr;
+    }
+    IFile* open(const char* path, int flags) override
+    {
+        auto file = m_fs->open(path, flags);
+        return file ? new YieldingFile(file, true) : nullptr;
+    }
+};
+
+TEST(AlignedFile, concurrent_pwrite_same_block) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    DEFER(delete fs);
+    IFile* raw = fs->open("test_aligned_concurrent_block", O_RDWR | O_CREAT | O_TRUNC, 0666);
+    ASSERT_NE(nullptr, raw);
+    DEFER(delete raw);
+    ASSERT_EQ(0, raw->ftruncate(65536));
+
+    IFile* target = new_aligned_file_adaptor(new YieldingFile(raw, false), 4096, true, true);
+    ASSERT_NE(nullptr, target);
+    DEFER(delete target);
+
+    auto write_at = [&](off_t offset, char c) {
+        std::string buf(512, c);
+        EXPECT_EQ(512, target->pwrite(buf.data(), buf.size(), offset));
+    };
+    photon::semaphore done(0);
+    photon::WorkPool pool(4, photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE, 0);
+    pool.async_call(new auto([&] { write_at(0, 'a'); done.signal(1); }));
+    pool.async_call(new auto([&] { write_at(1024, 'b'); done.signal(1); }));
+    ASSERT_EQ(0, done.wait(2, 30ULL * 1000 * 1000));
+
+    char buf[2048] = {};
+    ASSERT_EQ(2048, raw->pread(buf, sizeof(buf), 0));
+    for (int i = 0; i < 512; i++) EXPECT_EQ('a', buf[i]);
+    for (int i = 512; i < 1024; i++) EXPECT_EQ(0, buf[i]);
+    for (int i = 1024; i < 1536; i++) EXPECT_EQ('b', buf[i]);
+    for (int i = 1536; i < 2048; i++) EXPECT_EQ(0, buf[i]);
+}
+
+TEST(AlignedFileSystem, concurrent_pwrite_through_two_handles) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    DEFER(delete fs);
+    IFileSystem* afs = new_aligned_fs_adaptor(new YieldingFS(fs), 4096, true, true);
+    ASSERT_NE(nullptr, afs);
+    DEFER(delete afs);
+
+    IFile* f1 = afs->open("test_aligned_concurrent_handles", O_RDWR | O_CREAT | O_TRUNC, 0666);
+    ASSERT_NE(nullptr, f1);
+    DEFER(delete f1);
+    ASSERT_EQ(0, f1->ftruncate(65536));
+    IFile* f2 = afs->open("test_aligned_concurrent_handles", O_RDWR);
+    ASSERT_NE(nullptr, f2);
+    DEFER(delete f2);
+
+    auto write_at = [](IFile* file, off_t offset, char c) {
+        std::string buf(512, c);
+        EXPECT_EQ(512, file->pwrite(buf.data(), buf.size(), offset));
+    };
+    photon::semaphore done(0);
+    photon::WorkPool pool(4, photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE, 0);
+    pool.async_call(new auto([&] { write_at(f1, 0, 'c'); done.signal(1); }));
+    pool.async_call(new auto([&] { write_at(f2, 1024, 'd'); done.signal(1); }));
+    ASSERT_EQ(0, done.wait(2, 30ULL * 1000 * 1000));
+
+    char buf[2048] = {};
+    ASSERT_EQ(2048, f1->pread(buf, sizeof(buf), 0));
+    for (int i = 0; i < 512; i++) EXPECT_EQ('c', buf[i]);
+    for (int i = 1024; i < 1536; i++) EXPECT_EQ('d', buf[i]);
+}
+
+TEST(AlignedFile, concurrent_unaligned_extend) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    DEFER(delete fs);
+    IFile* raw = fs->open("test_aligned_concurrent_extend", O_RDWR | O_CREAT | O_TRUNC, 0666);
+    ASSERT_NE(nullptr, raw);
+    DEFER(delete raw);
+    IFile* target = new_aligned_file_adaptor(new YieldingFile(raw, false), 4096, true, true);
+    ASSERT_NE(nullptr, target);
+    DEFER(delete target);
+
+    auto write_at = [&](off_t offset, char c) {
+        std::string buf(100, c);
+        EXPECT_EQ(100, target->pwrite(buf.data(), buf.size(), offset));
+    };
+    photon::semaphore done(0);
+    photon::WorkPool pool(4, photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE, 0);
+    pool.async_call(new auto([&] { write_at(0, 'e'); done.signal(1); }));
+    pool.async_call(new auto([&] { write_at(8192, 'f'); done.signal(1); }));
+    ASSERT_EQ(0, done.wait(2, 30ULL * 1000 * 1000));
+
+    char buf[100];
+    ASSERT_EQ(100, raw->pread(buf, sizeof(buf), 0));
+    for (int i = 0; i < 100; i++) EXPECT_EQ('e', buf[i]);
+    ASSERT_EQ(100, raw->pread(buf, sizeof(buf), 8192));
+    for (int i = 0; i < 100; i++) EXPECT_EQ('f', buf[i]);
+    struct stat st;
+    ASSERT_EQ(0, raw->fstat(&st));
+    EXPECT_EQ(8292, st.st_size);
+}
+
+TEST(AlignedFileSystem, lock_reused_after_last_handle) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    DEFER(delete fs);
+    auto afs = new AlignedFSAdaptor(fs, 4096, true, false, nullptr);
+    ASSERT_NE(nullptr, afs);
+    DEFER(delete afs);
+
+    const char* path = "test_aligned_lock_reuse";
+    auto f1 = static_cast<AlignedFileAdaptor*>(
+        afs->open(path, O_RDWR | O_CREAT, 0666));
+    ASSERT_NE(nullptr, f1);
+    auto f2 = static_cast<AlignedFileAdaptor*>(afs->open(path, O_RDWR));
+    ASSERT_NE(nullptr, f2);
+    auto lock = f1->m_lock;
+    ASSERT_EQ(0, f1->ftruncate(8192));
+    EXPECT_EQ(lock, f2->m_lock);
+    EXPECT_EQ(1u, afs->m_lock_table->size());
+
+    delete f1;
+    EXPECT_EQ(1u, afs->m_lock_table->size());
+    delete f2;
+
+    // the table keeps the released lock until it expires, so a reopen reuses it
+    EXPECT_EQ(1u, afs->m_lock_table->size());
+    ASSERT_EQ(0, fs->truncate(path, 16384));
+    auto f3 = static_cast<AlignedFileAdaptor*>(afs->open(path, O_RDWR));
+    ASSERT_NE(nullptr, f3);
+    EXPECT_EQ(lock, f3->m_lock);
+    EXPECT_EQ(16384, f3->m_lock->size);
+    delete f3;
+}
+
+// test doubles
+
+static bool wait_for(photon::semaphore& sem, uint64_t us = 5ULL * 1000 * 1000)
+{
+    return sem.wait(1, us) == 0;
+}
+
+// pauses after the first pread that matches the watched path, so a truncating
+// operation can be attempted while the write holds its range lock
+class PausingFile : public ForwardFile_Ownership {
+public:
+    PausingFile(IFile* file, photon::semaphore& reached, photon::semaphore& resume,
+                bool& armed, bool pausing)
+        : ForwardFile_Ownership(file, true), m_reached(reached), m_resume(resume),
+          m_armed(armed), m_pausing(pausing) { }
+    ssize_t pread(void* buf, size_t count, off_t offset) override
+    {
+        auto ret = m_file->pread(buf, count, offset);
+        pause_if_armed();
+        return ret;
+    }
+    ssize_t preadv2(const struct iovec* iov, int iovcnt, off_t offset, int flags) override
+    {
+        auto ret = m_file->preadv2(iov, iovcnt, offset, flags);
+        pause_if_armed();
+        return ret;
+    }
+protected:
+    void pause_if_armed()
+    {
+        if (m_pausing && m_armed) {
+            m_armed = false;
+            m_reached.signal(1);
+            m_resume.wait(1, 5ULL * 1000 * 1000);
+        }
+    }
+    photon::semaphore& m_reached;
+    photon::semaphore& m_resume;
+    bool& m_armed;
+    bool m_pausing;
+};
+
+class PausingFS : public ForwardFS_Ownership {
+public:
+    photon::semaphore reached{0}, resume{0};
+    bool armed = false;
+    std::string target;     // empty matches every path
+    explicit PausingFS(IFileSystem* fs) : ForwardFS_Ownership(fs, true) { }
+    IFile* open(const char* path, int flags, mode_t mode) override
+    {
+        auto file = m_fs->open(path, flags, mode);
+        return file ? wrap(path, file) : nullptr;
+    }
+    IFile* open(const char* path, int flags) override
+    {
+        auto file = m_fs->open(path, flags);
+        return file ? wrap(path, file) : nullptr;
+    }
+protected:
+    IFile* wrap(const char* path, IFile* file)
+    {
+        bool pausing = target.empty() || target == path;
+        return new PausingFile(file, reached, resume, armed, pausing);
+    }
+};
+
+class FailingFile : public ForwardFile_Ownership {
+public:
+    enum Fault { NONE, FSTAT, PREAD, PWRITE, PWRITE_AFTER_WRITE, FTRUNCATE, FALLOCATE };
+    Fault fault = NONE;
+    int stat_calls = 0, truncate_calls = 0;
+    int stat_errno = EIO;
+    bool stat_failed = false;
+    bool fail_stat_after_write = false, fail_stat_after_fallocate = false;
+    size_t write_limit = SIZE_MAX;
+    explicit FailingFile(IFile* file) : ForwardFile_Ownership(file, true) { }
+    int fstat(struct stat* buf) override
+    {
+        stat_calls++;
+        if (fault == FSTAT || stat_failed)
+            LOG_ERROR_RETURN(stat_errno, -1, "injected fstat failure");
+        return m_file->fstat(buf);
+    }
+    ssize_t preadv2(const struct iovec* iov, int iovcnt, off_t offset, int flags) override
+    {
+        if (fault == PREAD)
+            LOG_ERROR_RETURN(EIO, -1, "injected preadv2 failure");
+        return m_file->preadv2(iov, iovcnt, offset, flags);
+    }
+    ssize_t pwrite(const void* buf, size_t count, off_t offset) override
+    {
+        if (fault == PWRITE)
+            LOG_ERROR_RETURN(EIO, -1, "injected pwrite failure");
+        return m_file->pwrite(buf, count, offset);
+    }
+    ssize_t pwritev2_mutable(struct iovec* iov, int iovcnt, off_t offset, int flags) override
+    {
+        if (fail_stat_after_write)
+            stat_failed = true;
+        if (fault == PWRITE)
+            LOG_ERROR_RETURN(EIO, -1, "injected pwritev2 failure");
+        iovector_view view(iov, iovcnt);
+        if (view.sum() > write_limit)
+            view.extract_back(view.sum() - write_limit);
+#ifdef __APPLE__
+        // Darwin rejects iovcnt == 0; simulate a zero-byte short write here.
+        auto ret = view.empty() ? 0 :
+            m_file->pwritev2_mutable(view.iov, view.iovcnt, offset, flags);
+#else
+        auto ret = m_file->pwritev2_mutable(view.iov, view.iovcnt, offset, flags);
+#endif
+        if (ret >= 0 && fault == PWRITE_AFTER_WRITE)
+            LOG_ERROR_RETURN(EIO, -1, "injected failure after write progress");
+        return ret;
+    }
+    int ftruncate(off_t length) override
+    {
+        truncate_calls++;
+        if (fault == FTRUNCATE)
+            LOG_ERROR_RETURN(EIO, -1, "injected ftruncate failure");
+        return m_file->ftruncate(length);
+    }
+    int fallocate(int mode, off_t offset, off_t len) override
+    {
+        if (fail_stat_after_fallocate)
+            stat_failed = true;
+        if (fault == FALLOCATE)
+            LOG_ERROR_RETURN(EIO, -1, "injected fallocate failure");
+        return m_file->fallocate(mode, offset, len);
+    }
+};
+
+class CountingFS : public ForwardFS {
+public:
+    int stat_calls = 0, truncate_calls = 0, creat_calls = 0;
+    int open_calls = 0, last_open_flags = 0;
+    int closed_file_stat_calls = 0, closed_file_truncate_calls = 0;
+    bool fail_open_stat = false, fail_open_truncate = false;
+    FailingFile* last_file = nullptr;
+
+    class CountingFile : public FailingFile {
+    public:
+        CountingFS& fs;
+        CountingFile(IFile* file, CountingFS& fs) : FailingFile(file), fs(fs) { }
+        ~CountingFile() override
+        {
+            fs.closed_file_stat_calls += stat_calls;
+            fs.closed_file_truncate_calls += truncate_calls;
+            if (fs.last_file == this)
+                fs.last_file = nullptr;
+            if (fault == FTRUNCATE && fs.fail_open_truncate)
+                errno = EBADF;
+        }
+    };
+
+    explicit CountingFS(IFileSystem* fs) : ForwardFS(fs) { }
+    IFile* wrap(IFile* file)
+    {
+        if (!file) return nullptr;
+        last_file = new CountingFile(file, *this);
+        if (fail_open_stat)
+            last_file->fault = FailingFile::FSTAT;
+        else if (fail_open_truncate)
+            last_file->fault = FailingFile::FTRUNCATE;
+        return last_file;
+    }
+    IFile* open(const char* path, int flags, mode_t mode) override
+    {
+        open_calls++;
+        last_open_flags = flags;
+        return wrap(m_fs->open(path, flags, mode));
+    }
+    IFile* open(const char* path, int flags) override
+    {
+        return open(path, flags, 0);
+    }
+    IFile* creat(const char* path, mode_t mode) override
+    {
+        creat_calls++;
+        return wrap(m_fs->creat(path, mode));
+    }
+    int stat(const char* path, struct stat* st) override
+    {
+        stat_calls++;
+        return m_fs->stat(path, st);
+    }
+    int truncate(const char* path, off_t length) override
+    {
+        truncate_calls++;
+        return m_fs->truncate(path, length);
+    }
+};
+
+// fixtures
+
+class AlignedFileSizeCache : public testing::Test {
+public:
+    IFileSystem* fs = nullptr;
+    IFile* raw = nullptr;
+    FailingFile* faulty = nullptr;
+    AlignedFileAdaptor* file = nullptr;
+    void SetUp() override
+    {
+        fs = new_localfs_adaptor("/tmp/");
+        ASSERT_NE(nullptr, fs);
+        raw = fs->open("test_aligned_size_cache.data", O_RDWR | O_CREAT | O_TRUNC, 0666);
+        ASSERT_NE(nullptr, raw);
+        faulty = new FailingFile(raw);
+        file = static_cast<AlignedFileAdaptor*>(
+            new_aligned_file_adaptor(faulty, 4096, false, true));
+        ASSERT_NE(nullptr, file);
+    }
+    void TearDown() override
+    {
+        delete file;
+        delete fs;
+    }
+    void expect_size(off_t size)
+    {
+        struct stat st;
+        ASSERT_EQ(0, raw->fstat(&st));
+        EXPECT_EQ(size, st.st_size);
+        EXPECT_EQ(size, file->m_lock->size);
+    }
+};
+
+TEST_F(AlignedFileSizeCache, in_file_writes_reuse_size)
+{
+    ASSERT_EQ(-1, file->m_lock->size);
+    ASSERT_EQ(0, file->ftruncate(8192));
+    ASSERT_EQ(1, faulty->stat_calls);
+    std::string block(4096, 'a');
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(4096, file->pwrite(block.data(), block.size(), 0));
+        ASSERT_EQ(100, file->pwrite(block.data(), 100, 1));
+    }
+    EXPECT_EQ(1, faulty->stat_calls);
+    ASSERT_EQ(0, file->ftruncate(8192));
+    EXPECT_EQ(2, faulty->truncate_calls);
+    EXPECT_EQ(1, faulty->stat_calls);
+    expect_size(8192);
+}
+
+TEST_F(AlignedFileSizeCache, extending_writes_update_size)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    std::string block(4096, 'b');
+    ASSERT_EQ(4096, file->pwrite(block.data(), block.size(), 0));
+    EXPECT_EQ(1, faulty->stat_calls);
+    expect_size(4096);
+    ASSERT_EQ(100, file->pwrite(block.data(), 100, 4097));
+    EXPECT_EQ(1, faulty->stat_calls);
+    expect_size(4197);
+    ASSERT_EQ(100, file->pwrite(block.data(), 100, 1));
+    EXPECT_EQ(1, faulty->stat_calls);
+    expect_size(4197);
+}
+
+TEST_F(AlignedFileSizeCache, short_writes_update_actual_size)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    std::string block(8192, 's');
+    faulty->write_limit = 0;
+    ASSERT_EQ(0, file->pwrite(block.data(), 4096, 8192));
+    expect_size(0);
+    ASSERT_EQ(0, file->pwrite(block.data(), 100, 0));
+    expect_size(0);
+    faulty->write_limit = 4096;
+    ASSERT_EQ(4096, file->pwrite(block.data(), block.size(), 0));
+    expect_size(4096);
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->write_limit = 200;
+    ASSERT_EQ(100, file->pwrite(block.data(), 100, 1));
+    expect_size(101);
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->write_limit = 1;
+    EXPECT_EQ(-1, file->pwrite(block.data(), 100, 2));
+    EXPECT_EQ(EIO, errno);
+    expect_size(1);
+}
+
+TEST_F(AlignedFileSizeCache, failed_rollback_invalidates_size)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->fault = FailingFile::FTRUNCATE;
+    EXPECT_EQ(-1, file->pwrite("a", 1, 1));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(-1, file->m_lock->size);
+    EXPECT_EQ(1, faulty->stat_calls);
+    faulty->fault = FailingFile::NONE;
+    ASSERT_EQ(1, file->pwrite("b", 1, 1));
+    expect_size(4096);
+}
+
+TEST_F(AlignedFileSizeCache, successful_write_does_not_query_size)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->stat_errno = EBADF;
+    faulty->fail_stat_after_write = true;
+    std::string block(4096, 'c');
+    errno = EINTR;
+    ASSERT_EQ(4096, file->pwrite(block.data(), block.size(), 0));
+    EXPECT_EQ(EINTR, errno);
+    EXPECT_EQ(4096, file->m_lock->size);
+    EXPECT_EQ(1, faulty->stat_calls);
+    ASSERT_EQ(4096, file->pwrite(block.data(), block.size(), 0));
+    EXPECT_EQ(1, faulty->stat_calls);
+    faulty->stat_failed = faulty->fail_stat_after_write = false;
+    ASSERT_EQ(4096, file->pwrite(block.data(), block.size(), 0));
+    expect_size(4096);
+}
+
+TEST_F(AlignedFileSizeCache, failed_write_invalidates_size_without_query)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->stat_errno = EBADF;
+    faulty->fail_stat_after_write = true;
+    faulty->fault = FailingFile::PWRITE;
+    std::string block(4096, 'd');
+    EXPECT_EQ(-1, file->pwrite(block.data(), block.size(), 0));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(-1, file->m_lock->size);
+    EXPECT_EQ(1, faulty->stat_calls);
+    EXPECT_EQ(-1, file->pwrite(block.data(), block.size(), 0));
+    EXPECT_EQ(EBADF, errno);
+    faulty->stat_failed = faulty->fail_stat_after_write = false;
+    faulty->fault = FailingFile::NONE;
+    ASSERT_EQ(4096, file->pwrite(block.data(), block.size(), 0));
+    expect_size(4096);
+}
+
+TEST_F(AlignedFileSizeCache, truncate_failure_invalidates_size)
+{
+    ASSERT_EQ(0, file->ftruncate(8192));
+    faulty->fault = FailingFile::FTRUNCATE;
+    EXPECT_EQ(-1, file->ftruncate(4096));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(-1, file->m_lock->size);
+    faulty->fault = FailingFile::FSTAT;
+    EXPECT_EQ(-1, file->ftruncate(0));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(2, faulty->truncate_calls);
+    faulty->fault = FailingFile::NONE;
+    ASSERT_EQ(0, file->ftruncate(0));
+    expect_size(0);
+    int calls = faulty->stat_calls;
+    EXPECT_EQ(-1, file->ftruncate(-1));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(calls, faulty->stat_calls);
+}
+
+TEST_F(AlignedFileSizeCache, write_failure_after_progress_invalidates_size)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->write_limit = 100;
+    faulty->fault = FailingFile::PWRITE_AFTER_WRITE;
+    std::string block(4096, 'p');
+    EXPECT_EQ(-1, file->pwrite(block.data(), block.size(), 0));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(-1, file->m_lock->size);
+    EXPECT_EQ(1, faulty->stat_calls);
+    faulty->fault = FailingFile::NONE;
+    struct stat st;
+    ASSERT_EQ(0, raw->fstat(&st));
+    EXPECT_EQ(100, st.st_size);
+    ASSERT_EQ(1, file->pwrite("r", 1, 1));
+    EXPECT_EQ(2, faulty->stat_calls);
+    expect_size(100);
+}
+
+TEST_F(AlignedFileSizeCache, read_failure_preserves_known_size)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->fault = FailingFile::PREAD;
+    faulty->stat_failed = true;
+    EXPECT_EQ(-1, file->pwrite("a", 1, 1));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(1, faulty->stat_calls);
+    expect_size(0);
+}
+
+#ifdef __linux__
+TEST_F(AlignedFileSizeCache, fallocate_updates_size_without_query)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    ASSERT_EQ(0, file->fallocate(FALLOC_FL_KEEP_SIZE, 0, 8192));
+    EXPECT_EQ(1, faulty->stat_calls);
+    expect_size(0);
+    ASSERT_EQ(0, file->fallocate(0, 0, 8192));
+    EXPECT_EQ(1, faulty->stat_calls);
+    expect_size(8192);
+}
+
+TEST_F(AlignedFileSizeCache, fallocate_shifts_update_size_without_query)
+{
+    using namespace testing;
+    NiceMock<PMock::MockNullFile> mock;
+    struct stat st = {};
+    st.st_size = 8192;
+    EXPECT_CALL(mock, fstat(_)).Times(1)
+        .WillOnce(DoAll(SetArgPointee<0>(st), Return(0)));
+    EXPECT_CALL(mock, ftruncate(8192)).WillOnce(Return(0));
+    EXPECT_CALL(mock, fallocate(FALLOC_FL_COLLAPSE_RANGE, 4096, 4096))
+        .WillOnce(Return(0));
+    EXPECT_CALL(mock, fallocate(FALLOC_FL_INSERT_RANGE, 0, 4096))
+        .WillOnce(Return(0));
+    auto aligned = static_cast<AlignedFileAdaptor*>(
+        new_aligned_file_adaptor(&mock, 4096, false, false));
+    ASSERT_NE(nullptr, aligned);
+    DEFER(delete aligned);
+    ASSERT_EQ(0, aligned->ftruncate(8192));
+    ASSERT_EQ(0, aligned->fallocate(FALLOC_FL_COLLAPSE_RANGE, 4096, 4096));
+    EXPECT_EQ(4096, aligned->m_lock->size);
+    ASSERT_EQ(0, aligned->fallocate(FALLOC_FL_INSERT_RANGE, 0, 4096));
+    EXPECT_EQ(8192, aligned->m_lock->size);
+}
+
+TEST_F(AlignedFileSizeCache, fallocate_failure_invalidates_size_without_query)
+{
+    ASSERT_EQ(0, file->ftruncate(0));
+    faulty->fault = FailingFile::FALLOCATE;
+    faulty->stat_errno = EBADF;
+    faulty->fail_stat_after_fallocate = true;
+    EXPECT_EQ(-1, file->fallocate(0, 0, 4096));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(-1, file->m_lock->size);
+    EXPECT_EQ(1, faulty->stat_calls);
+    faulty->stat_failed = faulty->fail_stat_after_fallocate = false;
+    faulty->fault = FailingFile::NONE;
+    ASSERT_EQ(0, file->fallocate(0, 0, 4096));
+    EXPECT_EQ(-1, file->m_lock->size);
+    ASSERT_EQ(1, file->pwrite("r", 1, 1));
+    EXPECT_EQ(2, faulty->stat_calls);
+    expect_size(4096);
+}
+#endif
+
+class AlignedFileSystemSizeCache : public testing::Test {
+public:
+    const char* path = "test_aligned_fs_size_cache.data";
+    IFileSystem* raw_fs = nullptr;
+    CountingFS* gate = nullptr;
+    AlignedFSAdaptor* fs = nullptr;
+    void SetUp() override
+    {
+        raw_fs = new_localfs_adaptor("/tmp/");
+        ASSERT_NE(nullptr, raw_fs);
+        gate = new CountingFS(raw_fs);
+        fs = new AlignedFSAdaptor(gate, 4096, false, true, nullptr);
+    }
+    void TearDown() override
+    {
+        delete fs;
+        delete raw_fs;
+    }
+};
+
+TEST_F(AlignedFileSystemSizeCache, truncates_share_cached_size)
+{
+    auto f1 = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR | O_CREAT | O_TRUNC, 0666));
+    ASSERT_NE(nullptr, f1);
+    DEFER(delete f1);
+    auto first = gate->last_file;
+    auto f2 = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR));
+    ASSERT_NE(nullptr, f2);
+    DEFER(delete f2);
+    auto second = gate->last_file;
+    EXPECT_EQ(f1->m_lock, f2->m_lock);
+    ASSERT_EQ(0, f1->ftruncate(8192));
+    ASSERT_EQ(0, fs->truncate(path, 4096));
+    EXPECT_EQ(4096, f1->m_lock->size);
+    ASSERT_EQ(0, f2->ftruncate(4096));
+    EXPECT_EQ(1, first->stat_calls);
+    EXPECT_EQ(1, second->stat_calls);
+    second->fault = FailingFile::FTRUNCATE;
+    EXPECT_EQ(-1, f2->ftruncate(0));
+    EXPECT_EQ(-1, f1->m_lock->size);
+    ASSERT_EQ(0, fs->truncate(path, 0));
+    EXPECT_EQ(0, gate->stat_calls);
+    EXPECT_EQ(0, f2->m_lock->size);
+}
+
+TEST_F(AlignedFileSystemSizeCache, path_truncate_uses_file_handle)
+{
+    IFile* raw = raw_fs->open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    ASSERT_NE(nullptr, raw);
+    delete raw;
+    ASSERT_EQ(0, fs->truncate(path, 4096));
+    ASSERT_EQ(0, fs->truncate(path, 4096));
+    EXPECT_EQ(2, gate->open_calls);
+    EXPECT_EQ(O_WRONLY, gate->last_open_flags & O_ACCMODE);
+    EXPECT_EQ(0, gate->last_open_flags & (O_CREAT | O_TRUNC));
+#ifdef O_NONBLOCK
+    EXPECT_NE(0, gate->last_open_flags & O_NONBLOCK);
+#endif
+    EXPECT_EQ(2, gate->closed_file_stat_calls);
+    EXPECT_EQ(2, gate->closed_file_truncate_calls);
+    EXPECT_EQ(0, gate->stat_calls);
+    EXPECT_EQ(0, gate->truncate_calls);
+    EXPECT_EQ(-1, fs->truncate(path, -1));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(2, gate->open_calls);
+    EXPECT_EQ(-1, fs->truncate("test_aligned_missing_parent/file", 0));
+    EXPECT_EQ(ENOENT, errno);
+    EXPECT_EQ(2, gate->closed_file_truncate_calls);
+}
+
+TEST_F(AlignedFileSystemSizeCache, path_truncate_preserves_file_error)
+{
+    auto file = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR | O_CREAT | O_TRUNC, 0666));
+    ASSERT_NE(nullptr, file);
+    DEFER(delete file);
+    ASSERT_EQ(0, file->ftruncate(4096));
+    gate->fail_open_truncate = true;
+    EXPECT_EQ(-1, fs->truncate(path, 0));
+    EXPECT_EQ(EIO, errno);
+    gate->fail_open_truncate = false;
+    EXPECT_EQ(1, gate->closed_file_truncate_calls);
+    EXPECT_EQ(-1, file->m_lock->size);
+}
+
+TEST_F(AlignedFileSystemSizeCache, open_trunc_and_creat_reset_shared_size)
+{
+    auto f1 = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR | O_CREAT | O_TRUNC, 0666));
+    ASSERT_NE(nullptr, f1);
+    DEFER(delete f1);
+    ASSERT_EQ(0, f1->ftruncate(8192));
+    auto f2 = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR | O_TRUNC));
+    ASSERT_NE(nullptr, f2);
+    DEFER(delete f2);
+    EXPECT_EQ(f1->m_lock, f2->m_lock);
+    EXPECT_EQ(0, f1->m_lock->size);
+    ASSERT_EQ(0, f1->ftruncate(8192));
+    IFile* created = fs->creat(path, 0666);
+    ASSERT_NE(nullptr, created);
+    DEFER(delete created);
+    auto aligned = dynamic_cast<AlignedFileAdaptor*>(created);
+    ASSERT_NE(nullptr, aligned);
+    EXPECT_EQ(f1->m_lock, aligned->m_lock);
+    EXPECT_EQ(0, f1->m_lock->size);
+    EXPECT_EQ(1, gate->creat_calls);
+    std::string block(4096, 'e');
+    ASSERT_EQ(4096, created->pwrite(block.data(), block.size(), 0));
+    EXPECT_EQ(4096, f1->m_lock->size);
+}
+
+TEST_F(AlignedFileSystemSizeCache, open_succeeds_when_size_refresh_fails)
+{
+    gate->fail_open_stat = true;
+    auto file = static_cast<AlignedFileAdaptor*>(fs->open(path, O_RDWR | O_CREAT | O_TRUNC, 0666));
+    ASSERT_NE(nullptr, file);
+    DEFER(delete file);
+    EXPECT_EQ(-1, file->m_lock->size);
+    EXPECT_EQ(-1, file->pwrite("a", 1, 0));
+    EXPECT_EQ(EIO, errno);
+    gate->last_file->fault = FailingFile::NONE;
+    ASSERT_EQ(1, file->pwrite("a", 1, 0));
+    EXPECT_EQ(1, file->m_lock->size);
+}
+
+class AlignedFileSystemTruncation : public testing::Test {
+public:
+    const char* path = "test_aligned_truncation.data";
+    IFileSystem* fs = nullptr;
+    PausingFS* gate = nullptr;
+    IFileSystem* afs = nullptr;
+    IFile* f = nullptr;
+
+    void SetUp() override
+    {
+        fs = new_localfs_adaptor("/tmp/");
+        ASSERT_NE(nullptr, fs);
+        gate = new PausingFS(new YieldingFS(fs));
+        afs = new_aligned_fs_adaptor(gate, 4096, false, true, nullptr);
+        ASSERT_NE(nullptr, afs);
+        f = afs->open(path, O_RDWR | O_CREAT, 0666);
+        ASSERT_NE(nullptr, f);
+        ASSERT_EQ(0, f->ftruncate(65536));
+    }
+
+    void TearDown() override
+    {
+        delete f;
+        delete afs;
+        delete fs;
+    }
+
+    // starts an unaligned write, runs `op` while it is parked inside the
+    // read-modify-write, and expects `op` to complete only after the write
+    void expect_waits_for_inflight_write(const std::function<void()>& op, off_t expected_size = 0)
+    {
+        gate->target = path;
+        gate->armed = true;
+        std::string buf(100, 'a');
+        auto w = photon::thread_enable_join(photon::thread_create11([&] {
+            EXPECT_EQ(100, f->pwrite(buf.data(), buf.size(), 1));
+        }));
+        ASSERT_TRUE(wait_for(gate->reached));
+
+        bool done = false;
+        photon::semaphore started(0);
+        auto o = photon::thread_enable_join(photon::thread_create11([&] {
+            started.signal(1);
+            op();
+            done = true;
+        }));
+        ASSERT_TRUE(wait_for(started));
+        photon::thread_usleep(1000);
+        EXPECT_FALSE(done) << "the truncating operation must wait for the write";
+
+        gate->resume.signal(1);
+        photon::thread_join(w);
+        photon::thread_join(o);
+        EXPECT_TRUE(done);
+
+        struct stat st = {};
+        ASSERT_EQ(0, f->fstat(&st));
+        EXPECT_EQ(expected_size, st.st_size);
+    }
+};
+
+TEST_F(AlignedFileSystemTruncation, ftruncate_waits_for_inflight_write)
+{
+    expect_waits_for_inflight_write([&] {
+        EXPECT_EQ(0, f->ftruncate(0));
+    });
+}
+
+TEST_F(AlignedFileSystemTruncation, path_truncate_waits_for_inflight_write)
+{
+    expect_waits_for_inflight_write([&] {
+        EXPECT_EQ(0, afs->truncate(path, 0));
+    });
+}
+
+TEST_F(AlignedFileSystemTruncation, open_trunc_waits_for_inflight_write)
+{
+    expect_waits_for_inflight_write([&] {
+        IFile* opened = afs->open(path, O_RDWR | O_TRUNC);
+        ASSERT_NE(nullptr, opened);
+        delete opened;
+    });
+}
+
+TEST_F(AlignedFileSystemTruncation, creat_waits_for_inflight_write)
+{
+    expect_waits_for_inflight_write([&] {
+        IFile* created = afs->creat(path, 0666);
+        ASSERT_NE(nullptr, created);
+        delete created;
+    });
+}
+
+// localfs implements fallocate() only on Linux, so the case is Linux-only.
+#ifdef __linux__
+TEST_F(AlignedFileSystemTruncation, fallocate_waits_for_inflight_write)
+{
+    expect_waits_for_inflight_write([&] {
+        EXPECT_EQ(0, f->fallocate(0, 0, 131072));
+    }, 131072);
+}
+#endif
+
+class AlignedFileSystemResize : public testing::Test {
+public:
+    const char* path = "test_aligned_resize.data";
+    IFileSystem* fs = nullptr;
+    PausingFS* gate = nullptr;
+    IFileSystem* afs = nullptr;
+    IFile* f = nullptr;
+
+    void SetUp() override
+    {
+        fs = new_localfs_adaptor("/tmp/");
+        ASSERT_NE(nullptr, fs);
+        gate = new PausingFS(new YieldingFS(fs));
+        afs = new_aligned_fs_adaptor(gate, 4096, false, true, nullptr);
+        ASSERT_NE(nullptr, afs);
+        f = afs->open(path, O_RDWR | O_CREAT, 0666);
+        ASSERT_NE(nullptr, f);
+        ASSERT_EQ(0, f->ftruncate(65536));
+    }
+
+    void TearDown() override
+    {
+        delete f;
+        delete afs;
+        delete fs;
+    }
+
+    // parks an unaligned write inside the read-modify-write below 4096, then
+    // expects `op` to complete without waiting for it
+    void expect_does_not_wait(const std::function<void()>& op)
+    {
+        gate->target = path;
+        gate->armed = true;
+        std::string buf(100, 'a');
+        auto w = photon::thread_enable_join(photon::thread_create11([&] {
+            EXPECT_EQ(100, f->pwrite(buf.data(), buf.size(), 1));
+        }));
+        ASSERT_TRUE(wait_for(gate->reached));
+
+        bool done = false;
+        photon::semaphore started(0);
+        auto o = photon::thread_enable_join(photon::thread_create11([&] {
+            started.signal(1);
+            op();
+            done = true;
+        }));
+        ASSERT_TRUE(wait_for(started));
+        for (int i = 0; i < 2000 && !done; i++)
+            photon::thread_usleep(1000);
+        EXPECT_TRUE(done) << "the resize operation must not wait for a write below it";
+
+        gate->resume.signal(1);
+        photon::thread_join(w);
+        photon::thread_join(o);
+    }
+};
+
+TEST_F(AlignedFileSystemResize, ftruncate_shrink_above_write_does_not_wait)
+{
+    expect_does_not_wait([&] { EXPECT_EQ(0, f->ftruncate(32768)); });
+    struct stat st = {};
+    ASSERT_EQ(0, f->fstat(&st));
+    EXPECT_EQ(32768, st.st_size);
+    EXPECT_EQ(32768, static_cast<AlignedFileAdaptor*>(f)->m_lock->size);
+}
+
+TEST_F(AlignedFileSystemResize, ftruncate_expand_does_not_wait)
+{
+    expect_does_not_wait([&] { EXPECT_EQ(0, f->ftruncate(131072)); });
+    struct stat st = {};
+    ASSERT_EQ(0, f->fstat(&st));
+    EXPECT_EQ(131072, st.st_size);
+    EXPECT_EQ(131072, static_cast<AlignedFileAdaptor*>(f)->m_lock->size);
+}
+
+#ifdef __linux__
+TEST_F(AlignedFileSystemResize, fallocate_above_write_does_not_wait)
+{
+    expect_does_not_wait([&] { EXPECT_EQ(0, f->fallocate(0, 32768, 4096)); });
+}
+#endif
+
+TEST(AlignedFileSystem, aliases_get_separate_locks) {
+    // locks are keyed by path, so an alias of the same file is not serialized
+    // against the original path; this documents the known limitation
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    DEFER(delete fs);
+    IFileSystem* afs = new_aligned_fs_adaptor(fs, 4096, false, false, nullptr);
+    ASSERT_NE(nullptr, afs);
+    DEFER(delete afs);
+
+    const char* path = "test_aligned_alias.data";
+    const char* dot = "./test_aligned_alias.data";
+    IFile* f1 = afs->open(path, O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, f1);
+    DEFER(delete f1);
+    IFile* f2 = afs->open(dot, O_RDWR);
+    ASSERT_NE(nullptr, f2);
+    DEFER(delete f2);
+    EXPECT_NE(static_cast<AlignedFileAdaptor*>(f1)->m_lock,
+              static_cast<AlignedFileAdaptor*>(f2)->m_lock);
+}
+
+TEST(AlignedFile, write_errors_are_reported) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    DEFER(delete fs);
+    IFile* raw = fs->open("test_aligned_errors.data", O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, raw);
+    ASSERT_EQ(0, raw->ftruncate(0));
+    ASSERT_EQ(0, raw->ftruncate(65536));
+    FailingFile* faulty = new FailingFile(raw);
+    IFile* f = new_aligned_file_adaptor(faulty, 4096, false, true);
+    ASSERT_NE(nullptr, f);
+    DEFER(delete f);
+    char buf[100] = {};
+
+    faulty->fault = FailingFile::FSTAT;
+    errno = 0;
+    EXPECT_EQ(-1, f->pwrite(buf, sizeof(buf), 1));
+    EXPECT_EQ(EIO, errno);
+
+    faulty->fault = FailingFile::PWRITE;
+    errno = 0;
+    EXPECT_EQ(-1, f->pwrite(buf, sizeof(buf), 1));
+    EXPECT_EQ(EIO, errno);
+
+    faulty->fault = FailingFile::NONE;
+    ASSERT_EQ(0, f->ftruncate(0));
+    faulty->fault = FailingFile::FTRUNCATE;
+    errno = 0;
+    EXPECT_EQ(-1, f->pwrite(buf, sizeof(buf), 1));
+    EXPECT_EQ(EIO, errno);
+
+    faulty->fault = FailingFile::NONE;
+    EXPECT_EQ(100, f->pwrite(buf, sizeof(buf), 1));
+}
+
+TEST(AlignedFile, tail_write_inside_file_allows_adjacent_write) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    PausingFS gate(fs);
+    const char* path = "test_aligned_tail_narrow.data";
+    gate.target = path;
+    IFile* raw = gate.open(path, O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, raw);
+    ASSERT_EQ(0, raw->ftruncate(65536));
+    IFile* f = new_aligned_file_adaptor(raw, 4096, false, true);
+    ASSERT_NE(nullptr, f);
+    DEFER(delete f);
+
+    // the precheck sees 65536 >= 4096, so the tail write takes a narrow lock
+    gate.armed = true;
+    std::string abuf(100, 'a');
+    auto a = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(100, f->pwrite(abuf.data(), abuf.size(), 1));
+    }));
+    ASSERT_TRUE(wait_for(gate.reached));
+
+    bool adjacent_done = false;
+    photon::semaphore adjacent_started(0);
+    std::string bbuf(4096, 'b');
+    auto b = photon::thread_enable_join(photon::thread_create11([&] {
+        adjacent_started.signal(1);
+        EXPECT_EQ(4096, f->pwrite(bbuf.data(), bbuf.size(), 32768));
+        adjacent_done = true;
+    }));
+    ASSERT_TRUE(wait_for(adjacent_started));
+    for (int i = 0; i < 2000 && !adjacent_done; i++)
+        photon::thread_usleep(1000);
+    EXPECT_TRUE(adjacent_done) << "an aligned write above the tail write must not wait";
+
+    gate.resume.signal(1);
+    photon::thread_join(a);
+    photon::thread_join(b);
+
+    char buf[100] = {};
+    ASSERT_EQ(100, f->pread(buf, sizeof(buf), 1));
+    for (int i = 0; i < 100; i++) EXPECT_EQ('a', buf[i]);
+}
+
+TEST(AlignedFile, aligned_extend_not_truncated_by_tail_write) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    PausingFS gate(fs);
+    const char* path = "test_aligned_extend_race.data";
+    gate.target = path;
+    IFile* raw = gate.open(path, O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, raw);
+    ASSERT_EQ(0, raw->ftruncate(0));
+    IFile* f = new_aligned_file_adaptor(raw, 4096, false, true);
+    ASSERT_NE(nullptr, f);
+    DEFER(delete f);
+
+    // A parks inside the read-modify-write of [1, 4098) and will shrink the
+    // file back to 4098 afterwards
+    gate.armed = true;
+    std::string abuf(4097, 'a');
+    auto a = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(4097, f->pwrite(abuf.data(), abuf.size(), 1));
+    }));
+    ASSERT_TRUE(wait_for(gate.reached));
+
+    // B extends the file above the rewritten range, so it must not run next to
+    // the pending shrink
+    bool b_done = false;
+    photon::semaphore b_started(0);
+    std::string bbuf(4096, 'b');
+    auto b = photon::thread_enable_join(photon::thread_create11([&] {
+        b_started.signal(1);
+        EXPECT_EQ(4096, f->pwrite(bbuf.data(), bbuf.size(), 8192));
+        b_done = true;
+    }));
+    ASSERT_TRUE(wait_for(b_started));
+    photon::thread_usleep(1000);
+    EXPECT_FALSE(b_done) << "an extending write must wait for the pending tail write";
+
+    gate.resume.signal(1);
+    photon::thread_join(a);
+    photon::thread_join(b);
+    EXPECT_TRUE(b_done);
+
+    struct stat st = {};
+    ASSERT_EQ(0, f->fstat(&st));
+    EXPECT_EQ(12288, st.st_size);
+    char buf[4096] = {};
+    ASSERT_EQ(4096, f->pread(buf, sizeof(buf), 8192));
+    for (int i = 0; i < 4096; i++) EXPECT_EQ('b', buf[i]);
+}
+
+TEST(AlignedFile, pread_is_not_blocked_by_write) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    PausingFS gate(fs);
+    const char* path = "test_aligned_pread_unblocked.data";
+    gate.target = path;
+    IFile* raw = gate.open(path, O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, raw);
+    ASSERT_EQ(0, raw->ftruncate(65536));
+    IFile* f = new_aligned_file_adaptor(raw, 4096, false, true);
+    ASSERT_NE(nullptr, f);
+    DEFER(delete f);
+
+    gate.armed = true;
+    std::string wbuf(100, 'a');
+    auto w = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(100, f->pwrite(wbuf.data(), wbuf.size(), 1));
+    }));
+    ASSERT_TRUE(wait_for(gate.reached));
+
+    bool read_done = false;
+    char rbuf[100] = {};
+    auto r = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(100, f->pread(rbuf, sizeof(rbuf), 1));
+        read_done = true;
+    }));
+    for (int i = 0; i < 2000 && !read_done; i++)
+        photon::thread_usleep(1000);
+    EXPECT_TRUE(read_done) << "pread must not wait for the write lock";
+
+    gate.resume.signal(1);
+    photon::thread_join(w);
+    photon::thread_join(r);
+}
+
+TEST(AlignedFile, vector_write_waits_for_scalar_write) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    PausingFS gate(fs);
+    const char* path = "test_aligned_vector_vs_scalar.data";
+    gate.target = path;
+    IFile* raw = gate.open(path, O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, raw);
+    ASSERT_EQ(0, raw->ftruncate(65536));
+    IFile* f = new_aligned_file_adaptor(raw, 4096, false, true);
+    ASSERT_NE(nullptr, f);
+    DEFER(delete f);
+
+    gate.armed = true;
+    std::string wbuf(100, 'a');
+    auto w = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(100, f->pwrite(wbuf.data(), wbuf.size(), 1));
+    }));
+    ASSERT_TRUE(wait_for(gate.reached));
+
+    bool vec_done = false;
+    photon::semaphore vec_started(0);
+    std::string vbuf(100, 'b');
+    iovec iov[2] = {{&vbuf[0], 50}, {&vbuf[0] + 50, 50}};
+    auto v = photon::thread_enable_join(photon::thread_create11([&] {
+        vec_started.signal(1);
+        EXPECT_EQ(100, f->pwritev(iov, 2, 200));
+        vec_done = true;
+    }));
+    ASSERT_TRUE(wait_for(vec_started));
+    photon::thread_usleep(1000);
+    EXPECT_FALSE(vec_done) << "pwritev must wait for a conflicting scalar write";
+
+    gate.resume.signal(1);
+    photon::thread_join(w);
+    photon::thread_join(v);
+    EXPECT_TRUE(vec_done);
+
+    char buf[100] = {};
+    ASSERT_EQ(100, f->pread(buf, sizeof(buf), 1));
+    for (int i = 0; i < 100; i++) EXPECT_EQ('a', buf[i]);
+    ASSERT_EQ(100, f->pread(buf, sizeof(buf), 200));
+    for (int i = 0; i < 100; i++) EXPECT_EQ('b', buf[i]);
+}
+
+TEST(AlignedFile, lock_range_allows_adjacent_write) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    PausingFS gate(fs);
+    const char* path = "test_aligned_lock_range.data";
+    gate.target = path;
+    IFile* raw = gate.open(path, O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, raw);
+    ASSERT_EQ(0, raw->ftruncate(65536));
+    IFile* f = new_aligned_file_adaptor(raw, 4096, false, true);
+    ASSERT_NE(nullptr, f);
+    DEFER(delete f);
+
+    // ends on a block boundary, so the lock covers [0, 4096) only
+    gate.armed = true;
+    std::string abuf(4095, 'a');
+    auto a = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(4095, f->pwrite(abuf.data(), abuf.size(), 1));
+    }));
+    ASSERT_TRUE(wait_for(gate.reached));
+
+    bool adjacent_done = false;
+    photon::semaphore adjacent_started(0);
+    std::string adjacent(4096, 'b');
+    auto t1 = photon::thread_enable_join(photon::thread_create11([&] {
+        adjacent_started.signal(1);
+        EXPECT_EQ(4096, f->pwrite(adjacent.data(), adjacent.size(), 4096));
+        adjacent_done = true;
+    }));
+    ASSERT_TRUE(wait_for(adjacent_started));
+    for (int i = 0; i < 2000 && !adjacent_done; i++)
+        photon::thread_usleep(1000);
+    EXPECT_TRUE(adjacent_done) << "an adjacent aligned write must not wait";
+
+    bool overlap_done = false;
+    photon::semaphore overlap_started(0);
+    std::string overlap(4096, 'c');
+    auto t2 = photon::thread_enable_join(photon::thread_create11([&] {
+        overlap_started.signal(1);
+        EXPECT_EQ(4096, f->pwrite(overlap.data(), overlap.size(), 0));
+        overlap_done = true;
+    }));
+    ASSERT_TRUE(wait_for(overlap_started));
+    photon::thread_usleep(1000);
+    EXPECT_FALSE(overlap_done) << "an overlapping aligned write must wait";
+
+    gate.resume.signal(1);
+    photon::thread_join(a);
+    photon::thread_join(t1);
+    photon::thread_join(t2);
+
+    char buf[4096] = {};
+    ASSERT_EQ(4096, f->pread(buf, sizeof(buf), 4096));
+    for (int i = 0; i < 4096; i++) EXPECT_EQ('b', buf[i]);
+    ASSERT_EQ(4096, f->pread(buf, sizeof(buf), 0));
+    for (int i = 0; i < 4096; i++) EXPECT_EQ('c', buf[i]);
+}
+
+TEST(AlignedFileSystem, different_files_write_concurrently) {
+    IFileSystem* fs = new_localfs_adaptor("/tmp/");
+    ASSERT_NE(nullptr, fs);
+    DEFER(delete fs);
+    PausingFS* gate = new PausingFS(new YieldingFS(fs));
+    DEFER(delete gate);
+    IFileSystem* afs = new_aligned_fs_adaptor(gate, 4096, false, false, nullptr);
+    ASSERT_NE(nullptr, afs);
+    DEFER(delete afs);
+
+    IFile* a = afs->open("test_aligned_conc_a", O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, a);
+    DEFER(delete a);
+    IFile* b = afs->open("test_aligned_conc_b", O_RDWR | O_CREAT, 0666);
+    ASSERT_NE(nullptr, b);
+    DEFER(delete b);
+    ASSERT_EQ(0, a->ftruncate(65536));
+    ASSERT_EQ(0, b->ftruncate(65536));
+    EXPECT_NE(static_cast<AlignedFileAdaptor*>(a)->m_lock,
+              static_cast<AlignedFileAdaptor*>(b)->m_lock);
+
+    gate->target = "test_aligned_conc_a";
+    gate->armed = true;
+    std::string sa(100, 'a'), sb(100, 'b');
+    auto t1 = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(100, a->pwrite(sa.data(), sa.size(), 1));
+    }));
+    ASSERT_TRUE(wait_for(gate->reached));
+
+    bool b_done = false;
+    photon::semaphore b_started(0);
+    auto t2 = photon::thread_enable_join(photon::thread_create11([&] {
+        b_started.signal(1);
+        EXPECT_EQ(100, b->pwrite(sb.data(), sb.size(), 1));
+        b_done = true;
+    }));
+    ASSERT_TRUE(wait_for(b_started));
+    for (int i = 0; i < 2000 && !b_done; i++)
+        photon::thread_usleep(1000);
+    EXPECT_TRUE(b_done) << "writes to different files must not serialize";
+
+    gate->resume.signal(1);
+    photon::thread_join(t1);
+    photon::thread_join(t2);
+>>>>>>> 83b4bda (perf(fs): cache aligned file size and unify truncate (#1797) (#1879) (#1885))
 }
 
 inline static void SetupTestDir(const std::string& dir) {
