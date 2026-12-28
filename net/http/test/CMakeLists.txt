@@ -28,5 +28,10 @@ target_link_libraries(headers_test PRIVATE photon_shared ${testing_libs})
 add_test(NAME headers_test COMMAND $<TARGET_FILE:headers_test>)
 
 add_executable(client_tls_test client_tls_test.cpp)
+<<<<<<< HEAD
 target_link_libraries(client_tls_test PRIVATE photon_shared ${testing_libs})
+=======
+target_include_directories(client_tls_test PRIVATE ${OPENSSL_INCLUDE_DIRS})
+target_link_libraries(client_tls_test PRIVATE photon_shared ${testing_libs} ${OPENSSL_LIBRARIES})
+>>>>>>> 9e7205d ([Backport][0.9 to 0.8] | | build: link the shared library's dependencies privately (#1859) (#1861) (#1872) (#1876) (#1882))
 add_test(NAME client_tls_test COMMAND $<TARGET_FILE:client_tls_test>)
