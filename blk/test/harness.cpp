@@ -1882,8 +1882,14 @@ int stress_node_both_modes(const std::string& node, uint64_t size, const char* l
 // fixture scaffolding
 // ---------------------------------------------------------------------------
 
+// A prerequisite a host does not meet is a FAILED case, never a skipped one: a
+// skip is invisible in the pass count, so a suite whose every case found no kernel
+// module, or no root, reports "N passed" having run nothing (tcmu did exactly that
+// on a host without target_core_mod, and read as a green run). The reason is still
+// recorded, because the fixture bodies that check skip_reason keep working.
 void SkippableTest::report_skip(const char* why) {
-    LOG_INFO("[ SKIPPED ] `", why);
+    LOG_ERROR("[ FAILED ] prerequisite not met, the case cannot run: ", why);
+    ADD_FAILURE() << "prerequisite not met, the case cannot run: " << why;
     skip_reason = why;
 }
 

@@ -2267,16 +2267,15 @@ TEST_F(NbdTest, a_zeroing_stays_cached_when_flush_is_offered) {
 // errno therefore reported whatever the last unrelated failure happened to leave
 // behind -- and errno_to_nbd(0) is NBD_SUCCESS, so a zero-fill that wrote 8191 of
 // 8192 bytes was acked as complete and the last byte was never anybody's problem.
+//
+// Linux-only by compilation, not by a runtime skip: not the COMMAND is Linux-only --
+// WRITE_ZEROES is served on every platform -- but the fallback under test is. This
+// case pins nbd's own write_zeroes_fallback, which only the Linux branch calls,
+// because it maps a short pwritev count to NBD_EIO where the portable branch's
+// zero_fill has nothing but errno to report one with. Off Linux the same probe would
+// be exercising zero_fill rather than anything in nbd.cpp, so the case is not built.
+#ifdef __linux__
 TEST_F(NbdTest, a_short_zero_fill_is_not_success) {
-#ifndef __linux__
-    // Not the COMMAND that is Linux-only here -- WRITE_ZEROES is served on every
-    // platform -- but the fallback under test is: this case pins nbd's own
-    // write_zeroes_fallback, which only the Linux branch calls, because it maps a short
-    // pwritev count to NBD_EIO where the portable branch's zero_fill has nothing but
-    // errno to report one with. Off Linux the same probe would be exercising zero_fill
-    // rather than anything in nbd.cpp.
-    report_skip("the short-count-to-EIO mapping under test lives in nbd's Linux-only write_zeroes_fallback");
-#else
     ShortZeroFile probe(file);
     NbdConfig cfg(make_info());
     cfg.loopback_device = false;
@@ -2297,8 +2296,8 @@ TEST_F(NbdTest, a_short_zero_fill_is_not_success) {
     // the fallback really did run and really did write: this is a short write, not a
     // refused one, and the distinction is the whole finding
     EXPECT_GT(probe.writes.load(), 0);
-#endif
 }
+#endif
 
 // An option payload used to be skip_read and discarded, which let a 4-byte OPT_GO
 // through although even an empty name with no items needs 6, and left the export name
