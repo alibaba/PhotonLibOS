@@ -62,7 +62,6 @@ int do_mkfs(io_manager manager, size_t size, char *uuid) {
 
     ext2fs_set_feature_64bit(&fs_param);
     ext2fs_set_feature_sparse_super(&fs_param);
-    ext2fs_set_feature_sparse_super2(&fs_param);
     ext2fs_set_feature_filetype(&fs_param);
     ext2fs_set_feature_resize_inode(&fs_param);
     ext2fs_set_feature_dir_index(&fs_param);
@@ -76,7 +75,16 @@ int do_mkfs(io_manager manager, size_t size, char *uuid) {
 
     fs_param.s_log_cluster_size = fs_param.s_log_block_size = 2;
     fs_param.s_desc_size = EXT2_MIN_DESC_SIZE_64BIT;
-    fs_param.s_log_groups_per_flex = 0;
+    // One flex of up to 2^16 groups. ext2fs_allocate_group_tables() then
+    // allocates the bitmaps and inode tables of every group (1/16 of the
+    // image) from the first block of the flex's first group on, running on
+    // into the following groups as needed. The free space after that is
+    // interrupted only where sparse_super puts a backup superblock and
+    // group descriptors (groups 1, 3, 5, 7, 9, 25, 27, 49, ...): a file is
+    // contiguous on the device except at the start of such a group. One
+    // extent holds at most 32768 blocks, so a larger file is several
+    // extents that are adjacent on the device.
+    fs_param.s_log_groups_per_flex = 16;
     fs_param.s_inode_size = inode_size;
 
     ext2fs_blocks_count_set(&fs_param, blocks_count);
@@ -84,11 +92,6 @@ int do_mkfs(io_manager manager, size_t size, char *uuid) {
     fs_param.s_inodes_count = (n > UINT_MAX) ? UINT_MAX : n;
 
     ext2fs_r_blocks_count_set(&fs_param, reserved_ratio * ext2fs_blocks_count(&fs_param));
-    // two backup superblocks, the same way mke2fs spells num_backup_sb=2: one in
-    // block group 1, and ~0 as a placeholder for the last group, which
-    // ext2fs_initialize() clamps down to group_desc_count - 1
-    fs_param.s_backup_bgs[0] = 1;
-    fs_param.s_backup_bgs[1] = ~0;
 
     ext2_filsys fs;
     // init superblock
@@ -110,6 +113,26 @@ int do_mkfs(io_manager manager, size_t size, char *uuid) {
     if (ret) {
         LOG_ERRNO_RETURN(0, -1, "error while allocating tables ", VALUE(ret));
     }
+    // ext4 initializes inode tables lazily: a block group whose descriptor
+    // lacks EXT2_BG_INODE_ZEROED ("on-disk itable initialized to zero") has
+    // its table zeroed by the kernel's ext4lazyinit thread after a
+    // read-write mount, one group at a time. For an image of this layout
+    // that is 1/16 of the image size (16 MiB per GiB), written into
+    // whatever writable layer sits on top of the image, and the device
+    // stays busy for a while after mount; a daemon torn down in the
+    // meantime leaves "ext4lazyinit: Cannot read block bitmap" in the
+    // kernel log. ext2fs_initialize() and ext2fs_allocate_tables() leave
+    // the flag unset, as mke2fs does when it is asked for lazy init.
+    // make_extfs() runs on a zero-filled file, so the tables are zero
+    // already: set the flag on every group, and no lazy init runs.
+    // The group descriptors are written back only when the file system is
+    // dirty (ext2fs_close2() calls ext2fs_flush2() under EXT2_FLAG_DIRTY),
+    // hence the mark. No descriptor checksum to refresh: this file system
+    // does not have metadata_csum.
+    for (dgrp_t g = 0; g < fs->group_desc_count; g++)
+        ext2fs_bg_flags_set(fs, g, EXT2_BG_INODE_ZEROED);
+    ext2fs_mark_super_dirty(fs);
+
     // create root dir
     ret = ext2fs_mkdir(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, 0);
     if (ret) {
