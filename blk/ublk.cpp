@@ -1648,8 +1648,8 @@ struct UblkDeviceImpl : IBlkDevice {
         if (dev_id >= 0 && !started) {
             // The re-attach above failed, so nothing serves the device. When
             // it is LIVE because I/O is queued that nobody fetches, the kernel
-            // (6.6.102 measured) keeps waiting for that I/O inside TRY_STOP_DEV
-            // and STOP_DEV -- ublk_wait_tagset_rqs_idle -- and the wait ends
+            // (6.6.102 measured) keeps waiting for that I/O inside STOP_DEV --
+            // ublk_wait_tagset_rqs_idle -- and the wait ends
             // only when some daemon serves the I/O, which no later start()
             // can do while the device never quiesces. Stopping it here would
             // park this process in the kernel for good; leave the registration
@@ -1681,9 +1681,10 @@ struct UblkDeviceImpl : IBlkDevice {
             // scan, udev's probe) hold the disk briefly right after start --
             // ride them out with a bounded retry; a real holder (mounted fs,
             // open fd) never releases, so EBUSY after the deadline is genuine.
-            // That answer is the kernel's, not this transport's: on 6.6.102
-            // TRY_STOP_DEV was measured succeeding on a mounted disk, and
-            // the DEL_DEV below then waits for the mount to go away.
+            // Whether a stop refuses at all is the kernel's, not this
+            // transport's: 6.6.102 has no TRY_STOP_DEV, so the stop below is a
+            // plain STOP_DEV there, which does not refuse a mounted disk, and
+            // the DEL_DEV after it then waits for the mount to go away.
             uint64_t max_retry = cfg.mgmt_timeout == -1ul
                                      ? UINT64_MAX
                                      : cfg.mgmt_timeout / 10000;   // 10ms retries
