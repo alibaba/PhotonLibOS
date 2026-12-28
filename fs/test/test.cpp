@@ -2251,10 +2251,10 @@ class WalkerFakeDIR : public photon::fs::DIR {
     return idx < entries.size() ? 1 : 0;
   }
   void rewinddir() override { idx = 0; }
-  void seekdir(long long loc) override {
+  void seekdir(long loc) override {
     idx = loc > 0 ? loc : 0;
   }
-  long long telldir() override { return idx; }
+  long telldir() override { return idx; }
 };
 
 class WalkerMockFS : public ForwardFSBase<IFileSystem> {
