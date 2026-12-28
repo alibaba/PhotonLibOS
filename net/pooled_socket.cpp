@@ -123,12 +123,20 @@ protected:
     // all fd < 0 treated as socket not based on fd
     // and always alive. Using such socket needs user
     // to check if connected socket is still usable.
+<<<<<<< HEAD
     bool stream_alive(int fd) {
         return (fd < 0) || (wait_for_fd_readable(fd, 0) != 0);
     }
 
     void add_watch(StreamListNode* node) {
         if (node->fd >= 0) ev->add_interest({node->fd, EVENT_READ, node});
+=======
+    // if there still have unread bytes in stream, it should be closed.
+    int add_watch(StreamListNode* node) {
+        auto fd = node->stream->get_underlay_fd();
+        node->fd = fd;
+        return fd < 0 ? 0 : ev->add_interest({fd, EVENT_READ, node});
+>>>>>>> 657142e ([Backport][0.9 to 0.8] | | fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869) (#1873) (#1883))
     }
 
     void rm_watch(StreamListNode* node) {
@@ -146,17 +154,20 @@ protected:
         return node->stream.release();
     }
 
-    void push_into_pool(StreamListNode* node) {
+    int push_into_pool(StreamListNode* node) {
+        if (add_watch(node) < 0) return -1;
         fdmap[node->key].push_back(node);
-        add_watch(node);
+        return 0;
     }
 
     void drop_from_pool(StreamListNode* node) {
         // or node have no record
         auto it = fdmap.find(node->key);
-        auto& list = it->second;
-        list.erase(node);
-        if (list.empty()) fdmap.erase(it);
+        if (it != fdmap.end()) {
+            auto& list = it->second;
+            list.erase(node);
+            if (list.empty()) fdmap.erase(it);
+        }
         rm_watch(node);
     }
 
@@ -188,16 +199,27 @@ public:
                          "Socket pool supports TCP-like socket only");
     }
 
+<<<<<<< HEAD
     ISocketStream* connect(EndPoint remote,
                            EndPoint local = EndPoint()) override {
     again:
+=======
+    ISocketStream* connect(const EndPoint& remote,
+                           const EndPoint* local) override {
+        // The collector may not have run yet. Drain pending events before
+        // checking the pool to avoid reusing a stream with unread data.
+        if (check_fd_state(Timeout(0)) < 0) return nullptr;
+>>>>>>> 657142e ([Backport][0.9 to 0.8] | | fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869) (#1873) (#1883))
         auto stream = get_from_pool(remote);
         if (!stream) {
             stream = m_underlay->connect(remote, local);
             if (!stream) return nullptr;
+<<<<<<< HEAD
         } else if (!stream_alive(stream->get_underlay_fd())) {
             delete stream;
             goto again;
+=======
+>>>>>>> 657142e ([Backport][0.9 to 0.8] | | fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869) (#1873) (#1883))
         }
         return new PooledTCPSocketStream(stream, this, remote);
     }
@@ -226,26 +248,55 @@ public:
         return near_expire;
     }
 
+<<<<<<< HEAD
     bool release(EndPoint ep, ISocketStream* stream) {
         auto fd = stream->get_underlay_fd();
         if (!stream_alive(fd)) return false;
         auto node = new StreamListNode(ep, stream, fd, expiration);
         push_into_pool(node);
+=======
+    bool release(const EndPoint& ep, ISocketStream* stream) {
+        ERRNO err;
+        auto node = new StreamListNode(ep, stream, stream->get_underlay_fd(), TTL_us);
+        if (push_into_pool(node) < 0) {
+            // Return ownership of the stream to the caller (the pooled stream
+            // destructor will delete it) to avoid double free.
+            node->stream.release();
+            delete node;
+            errno = err.no;
+            return false;
+        }
+        errno = err.no;
+>>>>>>> 657142e ([Backport][0.9 to 0.8] | | fix(net): prevent reuse of pooled TCP connections with unread data (#1829) (#1869) (#1873) (#1883))
         return true;
     }
 
-    void collect() {
+    int check_fd_state(Timeout timeout) {
+    again:
         StreamListNode* nodes[16];
+        auto ret = ev->wait_for_events((void**)nodes, LEN(nodes), timeout);
+        if (ret <= 0) return ret;
+        // Unlink the entire batch before any stream destructor can reenter.
+        for (int i = 0; i < ret; i++) {
+            // since destructed socket should never become readable before
+            // it have been acquired again
+            // if it is readable or RDHUP, both condition should treat as
+            // socket shutdown
+            drop_from_pool(nodes[i]);
+        }
+        for (int i = 0; i < ret; i++) delete nodes[i];
+        // A short batch can still leave events pending.
+        timeout = Timeout(0);
+        goto again;
+    }
+
+    void collect() {
         while (collector) {
-            auto ret = ev->wait_for_events((void**)nodes, 16, -1UL);
-            for (int i = 0; i < ret; i++) {
-                // since destructed socket should never become readable before
-                // it have been acquired again
-                // if it is readable or RDHUP, both condition should treat as
-                // socket shutdown
-                drop_from_pool(nodes[i]);
+            auto ret = check_fd_state(Timeout(-1UL));
+            if (ret < 0 && collector) {
+                // Avoid busy spinning on unexpected event-engine errors.
+                photon::thread_usleep(1000);
             }
-            for (int i = 0; i < ret; i++) delete nodes[i];
         }
     }
 };
