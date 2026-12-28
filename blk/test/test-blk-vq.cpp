@@ -1266,9 +1266,19 @@ TEST_F(ChainFixture, a_write_zeroes_with_the_unmap_flag_served_by_trim_is_persis
     EXPECT_EQ(0, memcmp(zeros, back, sizeof(back)));
 }
 
+// A backend whose fallocate answers EOPNOTSUPP, so IFile::trim() and zero_range()
+// are both unsupported and zero_fill() has to write the zeros. BackendProbe is not
+// that backend: RecordingFile forwards fallocate to the wrapped file, so a trim()
+// through it punches a real hole. Does not own the wrapped file.
+class NoTrimFile : public test::BackendProbe {
+public:
+    explicit NoTrimFile(fs::IFile* f) : test::BackendProbe(f) {}
+    int fallocate(int, off_t, off_t) override { errno = EOPNOTSUPP; return -1; }
+};
+
 // Where the backend cannot trim, the UNMAP flag is answered by clearing the
 // range in place: zero_range is not available on this backend either (the
-// probe answers ENOSYS to both), so the zeros are written, and under
+// probe answers EOPNOTSUPP to both), so the zeros are written, and under
 // write-through they are persisted like any other data.
 TEST_F(ChainFixture, a_write_zeroes_with_the_unmap_flag_clears_the_range_where_trim_is_unsupported) {
     seed_range();
@@ -1278,7 +1288,7 @@ TEST_F(ChainFixture, a_write_zeroes_with_the_unmap_flag_clears_the_range_where_t
     size_t st = put_status(c);
     c.finish();
 
-    test::BackendProbe backend(img.file);
+    NoTrimFile backend(img.file);
     uint32_t written = 0;
     EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, true, &backend));
     EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
@@ -1349,10 +1359,10 @@ TEST_F(ChainFixture, the_unmap_flag_clears_the_range_in_place_without_discard_as
 }
 
 // FEATURE_DISCARD_AS_ZEROES negotiated is the device's promise that a completed
-// discard reads back as zeros. The probe inherits fallocate's ENOSYS default, so
-// trim() cannot serve it: with the bit the range is cleared instead and, under
-// write-through, that clearing is persisted before the completion; without the bit
-// a discard is a hint and the data stays, with nothing persisted.
+// discard reads back as zeros. NoTrimFile cannot serve it, so with the bit the
+// range is cleared instead and, under write-through, that clearing is persisted
+// before the completion; without the bit a discard is a hint and the data stays,
+// with nothing written or persisted.
 TEST_F(ChainFixture, a_discard_the_backend_cannot_trim_clears_the_range_under_discard_as_zeroes) {
     for (uint64_t range_ops : {VIRTIO_BLK_RANGE_OPS, FEATURE_DISCARD | FEATURE_WRITE_ZEROES}) {
         seed_range();
@@ -1362,7 +1372,7 @@ TEST_F(ChainFixture, a_discard_the_backend_cannot_trim_clears_the_range_under_di
         size_t st = put_status(c);
         c.finish();
 
-        test::BackendProbe backend(img.file);
+        NoTrimFile backend(img.file);
         uint32_t written = 0;
         EXPECT_EQ(VIRTIO_BLK_S_OK, serve(c, false, &written, true, &backend, RING_NUM, true, range_ops));
         EXPECT_EQ(VIRTIO_BLK_S_OK, *c.at(st));
@@ -1371,6 +1381,7 @@ TEST_F(ChainFixture, a_discard_the_backend_cannot_trim_clears_the_range_under_di
         if (range_ops & FEATURE_DISCARD_AS_ZEROES) {
             const uint8_t zeros[512] = {};
             EXPECT_EQ(0, memcmp(zeros, back, 512));
+            EXPECT_EQ(1, backend.writes.load());
             EXPECT_EQ(1, backend.datasyncs.load());
         } else {
             EXPECT_EQ(0, memcmp(pattern.data(), back, 512));
