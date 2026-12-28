@@ -1428,6 +1428,7 @@ static std::string detach_into_orphan(UblkController* ctl, fs::IFile* file,
             return "";
         if (dev->start(file) < 0) {
             delete dev;
+            dev = nullptr;   // with_pool still holds it by reference
             return "";
         }
         {
@@ -1438,6 +1439,7 @@ static std::string detach_into_orphan(UblkController* ctl, fs::IFile* file,
         if (id == UINT32_MAX || dev->detach(true) < 0) {
             dev->shutdown();
             delete dev;
+            dev = nullptr;
             return "";
         }
     }
