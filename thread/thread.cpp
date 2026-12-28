@@ -632,8 +632,12 @@ namespace photon
             return {from, to};
         }
         Switch goto_next() const {
-            assert(!current->single());
-            return _do_goto(current->next());
+            auto next = current->next();
+            if (unlikely(next == current)) {
+                assert(current->prev() == current);
+                return {current, nullptr};
+            }
+            return _do_goto(next);
         }
         Switch try_goto(thread* th) const {
             assert(th->vcpu.load(std::memory_order_relaxed) == vcpu);
@@ -1440,33 +1444,23 @@ insert_list:
         RunQ rq;
         if_update_now();
         rq.current->error_number = 0;
-        Switch sw;
-        {
-            AtomicRunQ arq(rq);
-            // Under passive work-stealing, another vCPU may have stolen the
-            // last READY thread(s) from this vCPU's runq between idler's check
-            // and entering `thread_yield()`. There is nothing to switch to in
-            // that case; self-switching would publish the running thread as
-            // READY and corrupt the runq.
-            if (unlikely(arq.single())) {
-                return 0;
-            }
-            sw = arq.goto_next();
-        }
+        // Under passive work-stealing, another vCPU may have stolen the
+        // last READY thread(s) from this vCPU's runq between idler's check
+        // and entering `thread_yield()`. There is nothing to switch to in
+        // that case; self-switching would publish the running thread as
+        // READY and corrupt the runq.
+        auto sw = AtomicRunQ(rq).goto_next();
+        if (unlikely(!sw.to))
+            return 0;
         switch_context_ready(sw.from, sw.to);
         return rq.current->error_number;
     }
 
     __attribute__((noinline))
     void thread_yield_fast() {
-        Switch sw;
-        {
-            AtomicRunQ arq;
-            if (unlikely(arq.single())) {
-                return;
-            }
-            sw = arq.goto_next();
-        }
+        auto sw = AtomicRunQ().goto_next();
+        if (unlikely(!sw.to))
+            return;
         switch_context_ready(sw.from, sw.to);
     }
 
@@ -1507,7 +1501,7 @@ insert_list:
                     continue;
                 assert(st == states::READY);
                 AtomicRunQ arq(rq);
-                sw = (arq.current->next() == th) ? arq.goto_next() : arq.try_goto(th);
+                sw = (arq.current->next() == th) ? arq._do_goto(th) : arq.try_goto(th);
                 break;
             }
         } else {
@@ -1524,7 +1518,7 @@ insert_list:
                 assert(th->state.load(std::memory_order_relaxed) == states::READY);
             }
             AtomicRunQ arq(rq);
-            sw = (arq.current->next() == th) ? arq.goto_next() : arq.try_goto(th);
+            sw = (arq.current->next() == th) ? arq._do_goto(th) : arq.try_goto(th);
         }
         if_update_now();
         rq.current->error_number = 0;
@@ -1698,14 +1692,9 @@ insert_list:
             LOG_ERROR_RETURN(ENOSYS, -1, "Photon not initialized in this thread");
         auto vcpu = rq.current->get_vcpu();
         if (th == rq.current) {
-            Switch sw;
-            {
-                AtomicRunQ arq(rq);
-                // Nothing else is READY if the other threads were stolen.
-                if (unlikely(arq.single()))
-                    return 0;
-                sw = arq.goto_next();
-            }
+            auto sw = AtomicRunQ(rq).goto_next();
+            if (unlikely(!sw.to))
+                return 0;
             switch_context_defer(th, sw.to, &do_stack_pages_gc_ready, th);
             return 0;
         }
@@ -2291,16 +2280,13 @@ insert_list:
     bool ws_runq_may_have_stealable(vcpu_t* u) {
         // `u->idle_worker` stays alive and linked in `u`'s runq while `u` is
         // in `pvcpu` (guarded by `vcpu_list_lock`). Skip dirtying `u->runq_lock`
-        // when `u`'s runq has only `idle_worker` (1 node) or `{idle_worker,
-        // RUNNING}` (2 nodes with `idle_worker` in READY state).
+        // when `u`'s runq has <= 2 nodes (`{idle_worker}` or `{idle_worker, T}`):
+        // there is at most one non-idle runnable fiber on `u`, so stealing it
+        // adds no parallelism.
         auto idle = u->idle_worker;
         auto next = __atomic_load_n(&idle->__next_ptr, __ATOMIC_RELAXED);
         auto prev = __atomic_load_n(&idle->__prev_ptr, __ATOMIC_RELAXED);
-        if (next != prev)
-            return true;
-        if (next == static_cast<__intrusive_list_node*>(idle))
-            return false;
-        return idle->state.load(std::memory_order_relaxed) != states::READY;
+        return next != prev;
     }
     inline __attribute__((always_inline))
     thread* ws_scan_runq(vcpu_t* v, vcpu_t* u) {
@@ -2345,7 +2331,8 @@ insert_list:
         //      `vcpu_t::vcpu_list_lock` (preventing ABBA deadlock when multiple
         //      vCPUs enable both ACTIVE and PASSIVE work-stealing), and
         //   2) `idler` avoids a redundant `AtomicRunQ` lock/unlock right before
-        //      `thread_yield()` (which rechecks `arq.single()` under `runq_lock`).
+        //      `thread_yield()` (which rechecks for a single-node runq in
+        //      `goto_next()` under `runq_lock`).
         auto runq_non_empty = [&rq]() {
             return __atomic_load_n(&rq.current->__next_ptr, __ATOMIC_ACQUIRE) !=
                    static_cast<__intrusive_list_node*>(rq.current);
@@ -2442,6 +2429,7 @@ insert_list:
     }
     static int defer_migrate_current(vcpu_base* v) {
         auto sw = AtomicRunQ().goto_next();
+        assert(sw.to != nullptr);
         migrate_args defer_arg{sw.from, v};
         switch_context_defer(sw.from, sw.to,
             &do_defer_migrate, &defer_arg);
