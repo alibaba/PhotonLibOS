@@ -2187,6 +2187,12 @@ struct TcmuDeviceImpl : IBlkDevice {
         snprintf(lb_path, sizeof(lb_path), "%s/loopback/%s", TARGET_ROOT, wwn);
         lock_file_name(bs_name, lock_name, sizeof(lock_name));
 
+        // What a failure of THIS attempt may undo is only what the attempt
+        // acquires. A registration and LUN that an earlier run left and detach()
+        // kept for this restart were here before it, and a failed restart must
+        // leave them exactly as detach() did -- in place, and still tracked here,
+        // for a later start() or shutdown() to handle.
+        const bool registration_kept = created, lun_kept = lun_attached;
         bool ok = false;
         link.starting = true;   // an ADDED arriving from here on is ours to answer
         // One may also have arrived BEFORE this start(): detach() keeps the
@@ -2200,7 +2206,7 @@ struct TcmuDeviceImpl : IBlkDevice {
             int e = errno;
             link.starting = false;
             if (!ok)
-                rollback();
+                rollback(registration_kept, lun_kept);
             // answer the operator's blocked `echo 1 > enable` if the HBA handed
             // this device an ADDED: 0 only now that the ring is served, else the
             // failure errno so the operator's write fails with it
@@ -2742,8 +2748,12 @@ struct TcmuDeviceImpl : IBlkDevice {
 
     // ----- rollback: unwind to the virgin state so start() is retryable -----
 
-    void rollback() {
-        if (lun_attached)
+    // Undoes a failed start()'s own work. Whatever was there before the attempt
+    // -- a registration and LUN kept across detach(), per the keep_* flags start()
+    // passes -- is neither torn down nor forgotten: it stays in place with the
+    // flags that let a later start() or shutdown() find it.
+    void rollback(bool keep_registration, bool keep_lun) {
+        if (lun_attached && !keep_lun)
             detach_lun();
         // Serving stops before either of the two below can run: destroy_backstore() would
         // pull the registration out from under a live pump, and release_lock() would hand
@@ -2751,11 +2761,13 @@ struct TcmuDeviceImpl : IBlkDevice {
         // from walking serve_stop's empty paths.
         if (server.pump_th || server.uio.fd >= 0)
             server.run_serve_stop(true);
-        if (created)
+        if (created && !keep_registration)
             destroy_backstore();
         release_lock();
-        created = false;
-        bs_path[0] = '\0';
+        if (!keep_registration) {
+            created = false;
+            bs_path[0] = '\0';
+        }
         // virgin state includes backend ownership: a failed start leaves the
         // backend with the caller (else the destructor and the caller's own
         // cleanup would both delete it)

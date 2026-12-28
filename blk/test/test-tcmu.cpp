@@ -871,6 +871,42 @@ TEST_F(TcmuTest, block_size_4k) {
     EXPECT_EQ(0, device_io(sd, wbuf, /*verify_backend=*/true));
 }
 
+// A failed restart after detach() must leave what detach() kept. detach()
+// retains the registration and the LUN on purpose, for a later start(); when
+// that start() fails -- here on a size drift the operator introduced while the
+// device was detached, which validate_existing() sees before it clears `created`
+// -- the failure path used to roll back as if this attempt had made them: it
+// detached the LUN and destroyed the registration. Only what an attempt acquires
+// is undone now; what it found stays, and stays tracked, so the restart that
+// follows can take it over and shutdown() can still remove it.
+TEST_F(TcmuTest, failed_restart_after_detach_keeps_what_detach_kept) {
+    if (skip_reason) return;
+    auto dev = sys->new_device(make_cfg(/*loopback=*/true));
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(file));
+    ASSERT_EQ(0, dev->detach(/*wait_pending=*/true));
+    std::string lun = std::string(LB_PATH) + "/tpgt_1/lun/lun_0/" + TEST_IDENTITY;
+    ASSERT_EQ(0, ::access(lun.c_str(), F_OK)) << "detach did not keep the LUN";
+
+    // the kernel commits the attrib before any reply, so validate_existing()
+    // reads the operator's value
+    std::string dev_size = std::string(BS_PATH) + "/attrib/dev_size";
+    ASSERT_EQ(0, cfs_write(dev_size, std::to_string(IMG_SIZE + 512)));
+    errno = 0;
+    EXPECT_EQ(-1, dev->start(file));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(0, ::access(BS_PATH, F_OK)) << "the failed restart destroyed the retained registration";
+    EXPECT_EQ(0, ::access(lun.c_str(), F_OK)) << "the failed restart detached the retained LUN";
+    EXPECT_TRUE(lock_free(TEST_IDENTITY)) << "the failed restart kept the lock";
+
+    // with the drift gone, the same object takes over what was kept
+    ASSERT_EQ(0, cfs_write(dev_size, std::to_string(IMG_SIZE)));
+    ASSERT_EQ(0, dev->start(file));
+    DEFER(dev->shutdown());
+    EXPECT_NE(nullptr, dev->get_device_node());
+}
+
 TEST_F(TcmuTest, backstore_only) {
     if (skip_reason) return;
     auto cfg = make_cfg(/*loopback=*/false);
