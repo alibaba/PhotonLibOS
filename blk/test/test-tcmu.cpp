@@ -3261,7 +3261,9 @@ TEST_F(TcmuTest, an_ordinary_write_stays_cached_when_flush_is_configured) {
 TEST_F(TcmuTest, zeroing_completions_are_durable_when_flush_is_not_configured) {
     if (skip_reason) return;
     BlkDevInfo no_flush = make_info();
-    no_flush.features = 0;
+    // no FLUSH, but the read-zero promise: NoTrimFile cannot punch a hole, and it is
+    // FEATURE_DISCARD_AS_ZEROES that makes an UNMAP clear the range instead of keeping it
+    no_flush.features = FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES;
     TcmuHBA::Config cfg(no_flush);
     cfg.loopback_lun = true;
     cfg.loopback_wwn = TEST_WWN;
@@ -3315,7 +3317,8 @@ TEST_F(TcmuTest, zeroing_completions_are_durable_when_flush_is_not_configured) {
         c[13] = (uint8_t)nblocks;
         wrc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, ws);
         d1 = backend.datasyncs.load();
-        c[1] = 0x08;   // same CDB with the UNMAP bit instead: the other zeroing branch
+        c[1] = 0x09;   // same CDB with UNMAP as well: the other zeroing branch. NDOB stays
+                       // set, since without it the data-out buffer is one block, not none
         wurc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, wu);
         d2 = backend.datasyncs.load();
         uint8_t u[10] = {0x42, 0, 0, 0, 0, 0, 0, 0, (uint8_t)p.size(), 0};
@@ -3358,6 +3361,9 @@ TEST_F(TcmuTest, zeroing_completions_are_durable_when_flush_is_not_configured) {
 TEST_F(TcmuTest, zeroing_completions_stay_cached_when_flush_is_configured) {
     if (skip_reason) return;
     auto cfg = make_cfg(/*loopback=*/true);   // make_info() sets FEATURE_FLUSH
+    // the UNMAP below has to clear the range rather than keep it, or the "no sync" claim
+    // would be about a no-op
+    cfg.info.features |= FEATURE_DISCARD_AS_ZEROES;
     NoTrimFile backend(file);
     auto dev = sys->new_device(cfg);
     ASSERT_NE(nullptr, dev);
@@ -3389,7 +3395,7 @@ TEST_F(TcmuTest, zeroing_completions_stay_cached_when_flush_is_configured) {
         for (int i = 0; i < 8; i++) c[2 + i] = (uint8_t)(lba >> (56 - 8 * i));
         c[13] = (uint8_t)nblocks;
         wrc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, ws);
-        c[1] = 0x08;   // UNMAP bit: the second zeroing branch
+        c[1] = 0x09;   // UNMAP bit added: the second zeroing branch (NDOB stays set, as above)
         wurc = sg_io(sd, c, sizeof(c), nullptr, 0, SG_DXFER_NONE, wu);
         uint8_t u[10] = {0x42, 0, 0, 0, 0, 0, 0, 0, (uint8_t)p.size(), 0};
         urc = sg_io(sd, u, sizeof(u), p.data(), p.size(), SG_DXFER_TO_DEV, um);
@@ -3418,7 +3424,8 @@ TEST_F(TcmuTest, zeroing_completions_stay_cached_when_flush_is_configured) {
 TEST_F(TcmuTest, a_failed_sync_after_a_zeroing_completion_reaches_the_initiator) {
     if (skip_reason) return;
     BlkDevInfo no_flush = make_info();
-    no_flush.features = 0;
+    // as in the durability case above: the UNMAP below clears the range under these bits
+    no_flush.features = FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES;
     TcmuHBA::Config cfg(no_flush);
     cfg.loopback_lun = true;
     cfg.loopback_wwn = TEST_WWN;
