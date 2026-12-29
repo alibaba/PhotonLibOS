@@ -624,8 +624,8 @@ namespace photon
             auto from = current;
             prefetch_context(from, to);
             // Leave `from->state == states::RUNNING` until the outgoing RSP is
-            // saved and execution has switched onto `to`'s stack (via either
-            // `_photon_switch_context_ready` or a `switch_context_defer`
+            // saved and execution has switched onto `to`'s stack (published by
+            // `finish_switch()` after `ret` or by a `switch_context_defer`
             // callback), so no stealer can resume `from` mid-switch.
             to->state.store(states::RUNNING, std::memory_order_release);
             set_current(to);
@@ -711,25 +711,36 @@ namespace photon
         (*(uint64_t*)&cnt)++;   // increment of volatile variable is deprecated
     }
 
-    // the offsets are used in _photon_thread_stub() and _photon_switch_context_ready() assembly code
+    // the offsets are used in _photon_thread_stub() assembly code
     static_assert(offsetof(thread, arg)   == 0x40, "...");
     static_assert(offsetof(thread, start) == 0x48, "...");
-    static_assert(states::READY == 0, "...");
+    static_assert(offsetof(Stack, _ptr)   == 0,    "...");
     static_assert(sizeof(std::atomic<vcpu_base*>) == sizeof(void*), "...");
     static_assert(sizeof(std::atomic<uint16_t>) == sizeof(uint16_t), "...");
-    static_assert(offsetof(thread, state) - offsetof(thread, stack) == 0x1c, "...");
-
-#if defined(__has_feature)
-#   if __has_feature(thread_sanitizer)
-#       ifndef __SANITIZE_THREAD__
-#           define __SANITIZE_THREAD__
-#       endif
-#   endif
-#endif
 
     static void mark_thread_ready(void* th_) {
         auto th = (thread*)th_;
         th->state.store(states::READY, std::memory_order_release);
+    }
+
+    // Publish READY for a yielding outgoing fiber once we have switched onto
+    // the incoming fiber's stack. `from_stack_ptr` is carried out of
+    // `_photon_switch_context` in the `from` register (`rsi` on SysV x86-64,
+    // `rdx` on Win64, `x0` on aarch64) and cleared to nullptr by
+    // `_photon_switch_context_defer` / `_photon_switch_context_defer_die`.
+    static inline __attribute__((always_inline))
+    void finish_switch(void** from_stack_ptr) {
+        if (likely(from_stack_ptr != nullptr)) {
+            auto from = (thread*)((char*)from_stack_ptr - offsetof(thread, stack));
+            if (likely(from->state.load(std::memory_order_relaxed) == states::RUNNING))
+                from->state.store(states::READY, std::memory_order_release);
+        }
+    }
+
+    extern "C" __attribute__((used, visibility("hidden")))
+    void _photon_finish_switch(void** from_stack_ptr) asm("_photon_finish_switch");
+    void _photon_finish_switch(void** from_stack_ptr) {
+        finish_switch(from_stack_ptr);
     }
 
     // switch_context() and switch_context_defer() hide a function call inside
@@ -791,30 +802,24 @@ R"(
         ret
 )"
 
-DEF_ASM_FUNC(_photon_switch_context_ready) // (void** rdi_to, void** rsi_from)
-R"(
-        push    %rbp
-        mov     %rsp, (%rsi)
-        mov     (%rdi), %rsp
-        movw    $0, 0x1c(%rsi)
-        pop     %rbp
-        ret
-)"
-
 DEF_ASM_FUNC(_photon_switch_context_defer) // (void* rdi_arg, void (*rsi_defer)(void*), void** rdx_to, void** rcx_from)
 R"(
         push    %rbp
         mov     %rsp, (%rcx)
         mov     (%rdx), %rsp
+        call    *%rsi
+        xor     %esi, %esi
         pop     %rbp
-        jmp     *%rsi
+        ret
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* rdi_arg, void (*rsi_defer)(void*), void** rdx_to_th)
 R"(
         mov     (%rdx), %rsp
+        call    *%rsi
+        xor     %esi, %esi
         pop     %rbp
-        jmp     *%rsi
+        ret
 )"
 
 DEF_ASM_FUNC(_photon_thread_stub)
@@ -824,10 +829,17 @@ R"(
 )"
 #ifdef __SANITIZE_ADDRESS__
 R"(
-        call _asan_start
+        mov     %rsi, %r12
+        call    _asan_start
+        mov     %r12, %rsi
 )"
 #endif
 R"(
+        test    %rsi, %rsi
+        jz      1f
+        mov     %rsi, %rdi
+        call    _photon_finish_switch
+1:
         mov     0x40(%rbx), %rdi
         movq    %rbp, 0x40(%rbx)
         call    *0x48(%rbx)
@@ -848,6 +860,7 @@ R"(
                      :  // "0"(t), "1"(f)
                      : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11",
                        "r12", "r13", "r14", "r15", VECTOR_CLOBBERS, "memory");
+        finish_switch(f);
     }
 
     inline void switch_context_defer(thread* from, thread* to,
@@ -858,30 +871,14 @@ R"(
         register auto f asm("rcx") = from->stack.pointer_ref();
         register auto t asm("rdx") = _t_;
         register auto a asm("rdi") = arg;
-        register auto d asm("rsi") = defer;
+        register auto d asm("rsi") = (uintptr_t)defer;
         asm volatile(
             "call _photon_switch_context_defer"  // (arg, defer, to, from)
             : "+r"(t), "+r"(f), "+r"(a), "+r"(d)
             :  // "0"(t), "1"(f), "2"(a), "3"(d)
             : "rax", "rbx", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
               "r15", VECTOR_CLOBBERS, "memory");
-    }
-
-    inline void switch_context_ready(thread* from, thread* to) {
-#ifdef __SANITIZE_THREAD__
-        switch_context_defer(from, to, &mark_thread_ready, from);
-#else
-        ASAN_SWITCH(to);
-        prepare_switch(from, to);
-        auto _t_ = to->stack.pointer_ref();
-        register auto f asm("rsi") = from->stack.pointer_ref();
-        register auto t asm("rdi") = _t_;
-        asm volatile("call _photon_switch_context_ready"  // (to, from)
-                     : "+r"(t), "+r"(f)
-                     :  // "0"(t), "1"(f)
-                     : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11",
-                       "r12", "r13", "r14", "r15", VECTOR_CLOBBERS, "memory");
-#endif
+        finish_switch((void**)d);
     }
 #else // _WIN64
     asm(
@@ -894,37 +891,40 @@ R"(
         ret
 )"
 
-DEF_ASM_FUNC(_photon_switch_context_ready) // (void** rcx_to, void** rdx_from)
-R"(
-        push    %rbp
-        mov     %rsp, (%rdx)
-        mov     (%rcx), %rsp
-        movw    $0, 0x1c(%rdx)
-        pop     %rbp
-        ret
-)"
-
 DEF_ASM_FUNC(_photon_switch_context_defer) // (void* rcx_arg, void (*rdx_defer)(void*), void** r8_to, void** r9_from)
 R"(
         push    %rbp
         mov     %rsp, (%r9)
         mov     (%r8), %rsp
+        sub     $32, %rsp
+        call    *%rdx
+        add     $32, %rsp
+        xor     %edx, %edx
         pop     %rbp
-        jmp     *%rdx
+        ret
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* rcx_arg, void (*rdx_defer)(void*), void** r8_to)
 R"(
         mov     (%r8), %rsp
+        sub     $32, %rsp
+        call    *%rdx
+        add     $32, %rsp
+        xor     %edx, %edx
         pop     %rbp
-        jmp     *%rdx
+        ret
 )"
 
 // Reserve 32 bytes of shadow space for the calls to
-// the thread entry and _photon_thread_die.
+// _photon_finish_switch, the thread entry, and _photon_thread_die.
 DEF_ASM_FUNC(_photon_thread_stub)
 R"(
         sub     $32, %rsp
+        test    %rdx, %rdx
+        jz      1f
+        mov     %rdx, %rcx
+        call    _photon_finish_switch
+1:
         mov     0x40(%rbp), %rcx
         movq    $0, 0x40(%rbp)
         call    *0x48(%rbp)
@@ -946,6 +946,7 @@ R"(
                      : "rax", "rbx", "rsi", "rdi", "r8", "r9",
                        "r10", "r11", "r12", "r13", "r14", "r15",
                        VECTOR_CLOBBERS, "memory");
+        finish_switch(f);
     }
 
     inline void switch_context_defer(thread* from, thread* to,
@@ -956,7 +957,7 @@ R"(
         register auto f asm("r9") = from->stack.pointer_ref();
         register auto t asm("r8") = _t_;
         register auto a asm("rcx") = arg;
-        register auto d asm("rdx") = defer;
+        register auto d asm("rdx") = (uintptr_t)defer;
         asm volatile(
             "call _photon_switch_context_defer"  // (arg, defer, to, from)
             : "+r"(t), "+r"(f), "+r"(a), "+r"(d)
@@ -964,24 +965,7 @@ R"(
             : "rax", "rbx", "rsi", "rdi", "r10",
               "r11", "r12", "r13", "r14", "r15",
               VECTOR_CLOBBERS, "memory");
-    }
-
-    inline void switch_context_ready(thread* from, thread* to) {
-#ifdef __SANITIZE_THREAD__
-        switch_context_defer(from, to, &mark_thread_ready, from);
-#else
-        ASAN_SWITCH(to);
-        prepare_switch(from, to);
-        auto _t_ = to->stack.pointer_ref();
-        register auto f asm("rdx") = from->stack.pointer_ref();
-        register auto t asm("rcx") = _t_;
-        asm volatile("call _photon_switch_context_ready"  // (to, from)
-                     : "+r"(t), "+r"(f)
-                     :  // "0"(t), "1"(f)
-                     : "rax", "rbx", "rsi", "rdi", "r8", "r9",
-                       "r10", "r11", "r12", "r13", "r14", "r15",
-                       VECTOR_CLOBBERS, "memory");
-#endif
+        finish_switch((void**)d);
     }
 #endif // _WIN64
 
@@ -999,19 +983,6 @@ R"(
         ret
 )"
 
-DEF_ASM_FUNC(_photon_switch_context_ready) // (void** x0_from, void** x1_to)
-R"(
-        stp x29, x30, [sp, #-16]!
-        mov x29, sp
-        str x29, [x0]
-        ldr x29, [x1]
-        mov sp, x29
-        add x2, x0, #0x1c
-        stlrh wzr, [x2]
-        ldp x29, x30, [sp], #16
-        ret
-)"
-
 DEF_ASM_FUNC(_photon_switch_context_defer) // (void* x0_arg, void (*x1_defer)(void*), void** x2_to, void** x3_from)
 R"(
         stp x29, x30, [sp, #-16]!
@@ -1019,16 +990,20 @@ R"(
         str x29, [x3]
         ldr x29, [x2]
         mov sp, x29
+        blr x1
+        mov x0, xzr
         ldp x29, x30, [sp], #16
-        br x1
+        ret
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* x0_arg, void (*x1_defer)(void*), void** x2_to_th)
 R"(
         ldr x29, [x2]
         mov sp, x29
+        blr x1
+        mov x0, xzr
         ldp x29, x30, [sp], #16
-        br x1
+        ret
 )"
 
 DEF_ASM_FUNC(_photon_thread_stub)
@@ -1038,10 +1013,15 @@ R"(
 )"
 #ifdef __SANITIZE_ADDRESS__
 R"(
+        mov x19, x0
         bl _asan_start           //; asan_start()
+        mov x0, x19
 )"
 #endif
 R"(
+        cbz x0, 1f
+        bl _photon_finish_switch
+1:
         ldp x0, x1, [x28, #0x40] //; load arg, start into x0, x1
         str xzr, [x28, #0x40]    //; set arg as 0
         blr x1                   //; start(x0)
@@ -1073,6 +1053,7 @@ R"(
                      // Corouptable register, may change ,should save
                      "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
                      "x17", "x18", VECTOR_CLOBBERS, "cc", "memory");
+        finish_switch(f);
     }
 
     inline void switch_context_defer(thread* from, thread* to,
@@ -1091,25 +1072,7 @@ R"(
                        "x27", "x28", "x29", "x30", "x4", "x5", "x6", "x7", "x8",
                        "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
                        "x17", "x18", VECTOR_CLOBBERS, "cc", "memory");
-    }
-
-    inline void switch_context_ready(thread* from, thread* to) {
-#ifdef __SANITIZE_THREAD__
-        switch_context_defer(from, to, &mark_thread_ready, from);
-#else
-        ASAN_SWITCH(to);
-        prepare_switch(from, to);
-        auto _t_ = to->stack.pointer_ref();
-        register auto f asm("x0") = from->stack.pointer_ref();
-        register auto t asm("x1") = _t_;
-        asm volatile("bl _photon_switch_context_ready"
-                     : "+r"(t), "+r"(f)
-                     :  // "0"(t), "1"(f)
-                     : "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
-                       "x27", "x28", "x29", "x30", "x2", "x3", "x4", "x5", "x6",
-                       "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
-                       "x15", "x16", "x17", "x18", VECTOR_CLOBBERS, "cc", "memory");
-#endif
+        finish_switch((void**)a);
     }
 #ifdef __clang__
 #pragma GCC diagnostic pop
@@ -1452,7 +1415,7 @@ insert_list:
         auto sw = AtomicRunQ(rq).goto_next();
         if (unlikely(!sw.to))
             return 0;
-        switch_context_ready(sw.from, sw.to);
+        switch_context(sw.from, sw.to);
         return rq.current->error_number;
     }
 
@@ -1461,7 +1424,7 @@ insert_list:
         auto sw = AtomicRunQ().goto_next();
         if (unlikely(!sw.to))
             return;
-        switch_context_ready(sw.from, sw.to);
+        switch_context(sw.from, sw.to);
     }
 
     int thread_yield_to(thread* th) {
@@ -1522,7 +1485,7 @@ insert_list:
         }
         if_update_now();
         rq.current->error_number = 0;
-        switch_context_ready(sw.from, sw.to);
+        switch_context(sw.from, sw.to);
         return rq.current->error_number;
     }
 
