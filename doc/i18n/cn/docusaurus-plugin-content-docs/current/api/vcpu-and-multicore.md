@@ -109,7 +109,7 @@ int WorkPool::thread_migrate(photon::thread* th = CURRENT, size_t index = -1UL);
 每 vCPU 一个，驱动空闲循环：
 
 - `wait_for_fd(fd, interests, timeout)` —— 挂起当前协程直到 FD 事件
-- `wait_and_fire_events(timeout)` —— 阻塞并通过调用 `thread_interrupt(thread*, EOK)` 触发事件
+- `wait_and_fire_events(timeout)` —— 阻塞并通过调用 `thread_interrupt(thread*, EOK)` 触发事件；返回已分发的 I/O 事件数（无事件为 0，错误为 -1），不计内部唤醒和超时事件
 - `cancel_wait()` —— 唤醒引擎（通过 eventfd 或等价机制）
 
 ### CascadingEventEngine

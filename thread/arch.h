@@ -18,6 +18,13 @@ limitations under the License.
 
 #include <cstdint>
 
+#if defined(__linux__)
+#include <limits.h>
+
+// musl exposes PAGE_SIZE as a macro; photon declares it as a variable.
+#undef PAGE_SIZE
+#endif
+
 namespace photon {
 
 // Only available after photon::init() or photon::vcpu_init()

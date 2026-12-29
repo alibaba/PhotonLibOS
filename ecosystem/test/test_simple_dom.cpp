@@ -218,6 +218,66 @@ TEST(simple_dom, json) {
     expect_eq_vals(doc["a"], {"1", "2", "3", "4"});
 }
 
+TEST(simple_dom, json_string_braces) {
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {R"({"value":"{"})", "{"},
+        {R"({"value":"}"})", "}"},
+        {R"({"value":"}}{{"})", "}}{{"},
+        {R"({"value":"{}"})", "{}"},
+        {R"({"value":"\u007b\u007d"})", "{}"},
+        {R"({"value":"\"\\{\u0000}"})", std::string("\"\\{\0}", 5)},
+        {R"(/* { */ {"value":"}"} /* } */)", "}"},
+    };
+    for (const auto& x : cases) {
+        SCOPED_TRACE(x.first);
+        auto doc = parse_copy(x.first.data(), x.first.size(), DOC_JSON);
+        ASSERT_TRUE(doc);
+        EXPECT_EQ(doc["value"].to_string_view(), estring_view(x.second));
+    }
+    const std::string json = R"({"{":"}","}":"{"})";
+    auto doc = parse_copy(json.data(), json.size(), DOC_JSON);
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc["{"], "}");
+    EXPECT_EQ(doc["}"], "{");
+}
+
+TEST(simple_dom, xml_text_with_greater_than) {
+    const std::vector<std::string> texts = {
+        R"(<root>1 > 0</root>)",
+        R"(<root value="1 > 0"></root>)",
+        R"(<root><child>left > right</child></root>)",
+        R"(<root><!-- left < right -->ok</root>)",
+        R"(<root><![CDATA[left < right]]></root>)",
+    };
+    for (const auto& text : texts) {
+        SCOPED_TRACE(text);
+        auto doc = parse_copy(text.data(), text.size(), DOC_XML);
+        ASSERT_TRUE(doc);
+    }
+
+    const auto text = std::string(R"(<root value="1 > 0">1 > 0</root>)");
+    auto doc = parse_copy(text.data(), text.size(), DOC_XML);
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc["root"].value(), "1 > 0");
+    EXPECT_EQ(doc["root"].get_attributes()["value"], "1 > 0");
+}
+
+TEST(simple_dom, xml_trailer) {
+    static char x0[] = " \n<a><b>1</b></a> \t\r\n";
+    // RapidXML stops at the first NUL, so this NUL check is needed to reject
+    // a truncated document whose prefix happens to be complete XML.
+    static char x1[] = "<a></a>\0</a>";
+    static std::pair<estring_view, bool> cases[] = {
+        {x0, true},
+        {{x1, sizeof(x1) - 1}, false},
+    };
+    for (auto x : cases) {
+        SCOPED_TRACE(std::string(x.first));
+        auto doc = parse((char*)x.first.data(), x.first.size(), DOC_XML);
+        EXPECT_EQ(!!doc, x.second);
+    }
+}
+
 TEST(simple_dom, illegal_formats) {
     auto ck_parse_copy = [](const std::vector<string>& formats, int type) {
         for (const auto& s : formats) {
@@ -251,13 +311,112 @@ TEST(simple_dom, fix_trail) {
     static char s1[] = R"({"a":"b")";
     static char s2[] = R"({"a":"b"} 	  )";
     static char s3[] = "{\"a\":\0\"b\"}";
+    static char s4[] = R"({"a":"b"}garbage)";
+    static char s5[] = R"({"a":"b"}{"c":"d"})";
+    static char s6[] = "{\"a\":\"b\"}\0garbage";
     static std::pair<estring_view, bool> json[] = {
         {s0, false}, {s1, false}, {s2, true},
-        {{s3, sizeof(s3) - 1}, false},
+        {{s3, sizeof(s3) - 1}, false}, {s4, false}, {s5, false},
+        {{s6, sizeof(s6) - 1}, true},
     };
     for (auto x: json) {
         auto doc = parse((char*)x.first.data(), x.first.size(), DOC_JSON);
         EXPECT_EQ(!!doc, x.second);
+    }
+}
+
+TEST(simple_dom, not_null_terminated) {
+    // texts are bounded by size, while the following chars must not be touched
+    char j0[] = R"({"t": true, "f" : false, "s": "x"}{"t":)";
+    auto n = estring_view(j0).find('}') + 1;
+    auto doc = parse(j0, n, DOC_JSON);
+    EXPECT_TRUE(doc);
+    expect_eq_kvs(doc, {{"t", "true"}, {"f", "false"}, {"s", "x"}});
+    using TYPE = Node::TYPE;
+    expect_types(doc, {{"t", TYPE::BOOLEAN}, {"f", TYPE::BOOLEAN}, {"s", TYPE::STRING}});
+    EXPECT_TRUE(doc["t"].to_bool());
+    EXPECT_FALSE(doc["f"].to_bool());
+    EXPECT_EQ(estring_view(j0 + n), R"({"t":)");
+
+    char j1[] = R"({"a":"}xxxxxxxx)";
+    n = estring_view(j1).find('}') + 1;
+    EXPECT_FALSE(parse(j1, n, DOC_JSON));
+    EXPECT_EQ(estring_view(j1 + n), "xxxxxxxx");
+
+    char j2[] = {'{', '"', 'a', '"', ':', '"', '}', '"', '}'};
+    doc = parse(j2, sizeof(j2), DOC_JSON);
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc["a"], "}");
+
+    char x0[] = "<a><b k='v'>1</b><c>2</c></a><a>";
+    n = estring_view(x0).find("</a>") + 4;
+    doc = parse(x0, n, DOC_XML);
+    EXPECT_TRUE(doc);
+    expect_eq_kvs(doc["a"], {{"b", "1"}, {"c", "2"}});
+    EXPECT_EQ(doc["a"]["b"].get_attributes()["k"], "v");
+    EXPECT_EQ(estring_view(x0 + n), "<a>");
+
+    char x1[] = "<a><b>1</b></a  >";
+    doc = parse(x1, sizeof(x1) - 1, DOC_XML);
+    EXPECT_TRUE(doc);
+    expect_eq_kvs(doc["a"], {{"b", "1"}});
+
+    std::vector<std::string> xmls = {"<a/>", "<a></>", "<a></a><!-- -->", "<a></a><b>"};
+    for (auto& s : xmls)
+        EXPECT_FALSE(parse((char*)s.data(), s.size(), DOC_XML));
+}
+
+// all keys and values must refer to the input text in-situ, without copying
+static void expect_in_situ(Node node, const char* begin, const char* end) {
+    for (auto x = node.get(0); x; x = x.next()) {
+        for (auto s: {x.key(), x.value()}) {
+            if (s.empty()) continue;
+            EXPECT_GE(s.data(), begin);
+            EXPECT_LE(s.data() + s.size(), end);
+        }
+        expect_in_situ(x, begin, end);
+    }
+}
+
+TEST(simple_dom, in_situ) {
+    char j0[] = R"({"t": true, "f": false, "n": null, "i": -12, "pi": 3.14,
+        "e": "a\"b\\c", "a": [true, 1, "x", {"k": false}]})";
+    auto doc = parse(j0, sizeof(j0) - 1, DOC_JSON);
+    EXPECT_TRUE(doc);
+    expect_eq_kvs(doc, {{"t", "true"}, {"f", "false"}, {"i", "-12"},
+                        {"pi", "3.14"}, {"e", "a\"b\\c"}});
+    expect_eq_vals(doc["a"], {"true", "1", "x", ""});
+    EXPECT_EQ(doc["a"][3]["k"], "false");
+    expect_in_situ(doc, j0, j0 + sizeof(j0) - 1);
+
+    char x0[] = "<a k='v'><b>1</b><c d=\"e\">2</c></a>";
+    doc = parse(x0, sizeof(x0) - 1, DOC_XML);
+    EXPECT_TRUE(doc);
+    expect_in_situ(doc, x0, x0 + sizeof(x0) - 1);
+    expect_in_situ(doc["a"].get_attributes(), x0, x0 + sizeof(x0) - 1);
+    expect_in_situ(doc["a"]["c"].get_attributes(), x0, x0 + sizeof(x0) - 1);
+}
+
+TEST(simple_dom, leaf_children) {
+    // leaves and empty containers must have no children
+    char j0[] = R"({"s": "x", "i": 1, "t": true, "n": null, "o": {}, "a": []})";
+    auto doc = parse(j0, sizeof(j0) - 1, DOC_JSON);
+    EXPECT_TRUE(doc);
+    for (auto k: {"s", "i", "t", "n", "o", "a"}) {
+        auto x = doc[k];
+        EXPECT_TRUE(x);
+        EXPECT_EQ(x.num_children(), 0);
+        EXPECT_FALSE(x.get(0));
+        EXPECT_FALSE(x["k"]);
+    }
+
+    char x0[] = "<a k='v'><b>1</b><c/></a>";
+    doc = parse(x0, sizeof(x0) - 1, DOC_XML);
+    EXPECT_TRUE(doc);
+    for (auto x: {doc["a"]["b"], doc["a"]["c"], doc["a"].get_attributes()["k"]}) {
+        EXPECT_TRUE(x);
+        EXPECT_EQ(x.num_children(), 0);
+        EXPECT_FALSE(x.get(0));
     }
 }
 

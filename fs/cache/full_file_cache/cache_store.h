@@ -50,8 +50,6 @@ public:
 
     int fstat(struct stat *buf) override;
 
-    photon::rwlock &rw_lock() { return rw_lock_; }
-
     bool isFiemapUnavailable() const { return !fiemapSupported_; }
 
 protected:
@@ -77,12 +75,30 @@ protected:
     FileIterator iterator_;
     RangeLock rangeLock_;
 
+    // Bumped around every truncation of the media file. A reader treats its data
+    // as a miss if this changed across preadv, as the pages may have been zeroed.
+    std::atomic<uint64_t> evict_seq_{0};
+    // Marks a truncation in evict_seq_ for its lifetime.
+    struct EvictSeqGuard {
+        explicit EvictSeqGuard(std::atomic<uint64_t>& seq) : seq_(seq) {
+            seq_.fetch_add(1, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+        }
+        ~EvictSeqGuard() {
+            seq_.fetch_add(1, std::memory_order_release);
+        }
+        std::atomic<uint64_t>& seq_;
+    };
+
+    // The read path moves the file to the LRU front at most once per
+    // kReadTouchLruIntervalUs, to avoid taking the pool lock on every read.
+    std::atomic<uint64_t> last_lru_touch_{0};
+    static constexpr uint64_t kReadTouchLruIntervalUs = 100'000;
+
     const bool fiemapSupported_ = true;
     RangeModule filledRanges_;
     // Guards filledRanges_. Held only across in-memory std::map ops.
     photon::spinlock filledRangesLock_;
-
-    photon::rwlock rw_lock_;
 
     ssize_t do_pwritev(const struct iovec *iov, int iovcnt, off_t offset);
 

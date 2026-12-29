@@ -17,7 +17,15 @@ limitations under the License.
 #define protected public
 #define private public
 
+// GCC misreports SparseArray's intentional negative-offset bitmap writes.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
 #include "../unordered_inline_set.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "../generator.h"
 #include "../estring.h"
 #include "../alog.cpp"
@@ -50,7 +58,7 @@ limitations under the License.
 #include <string.h>
 //#include <gmock/gmock.h>
 //#include <malloc.h>
-#if !defined(__clang__) && !defined(_WIN32)
+#if !defined(__clang__) && !defined(_WIN32) && defined(__GLIBC__)
 #include <gnu/libc-version.h>
 #endif
 #include "../../test/gtest.h"
@@ -838,6 +846,34 @@ TEST(iovector, pipe) {
             {172, 83, 123, 128, 32, 64}, 321);
 }
 
+TEST(iovector, is_zero)
+{
+    // is_zero() reads eight bytes at a time, but slice() can start a view at
+    // any byte offset, so those reads must not assume alignment. Misaligned
+    // loads are UB that only UBSan reports, and no target here builds with
+    // -fsanitize=, so in CI this case passes whether or not the loads are
+    // aligned: it pins the returned values, not the alignment fix.
+    {
+    // 16 bytes from one past an 8-byte boundary, so the set byte falls inside
+    // the second word rather than in the tail
+    alignas(8) unsigned char bytes[17]{};
+    bytes[9] = 1;
+    iovec iov{bytes + 1, 16};
+    EXPECT_FALSE(iovector_view(&iov, 1).is_zero());
+    bytes[9] = 0;
+    EXPECT_TRUE(iovector_view(&iov, 1).is_zero());
+    }
+    {
+    // 10 bytes from three past an 8-byte boundary: one word, then a 2-byte
+    // tail that holds the set byte
+    alignas(8) unsigned char bytes[13]{};
+    iovec iov{bytes + 3, 10};
+    EXPECT_TRUE(iovector_view(&iov, 1).is_zero());
+    bytes[12] = 1;
+    EXPECT_FALSE(iovector_view(&iov, 1).is_zero());
+    }
+}
+
 // #ifdef GIT_VERSION
 #define _STR(x) #x
 #define STR(x) _STR(x)
@@ -1513,6 +1549,16 @@ TEST(tolowerupper, basic) {
     EXPECT_GT(stricmp_fast("xxxxxxxxxxxjkl;", "xxxxxxxxxxxJKL:"), 0);
     EXPECT_LT(stricmp_fast("xxxxxxxxxxxaccc", "xxxxxxxxxxxBBBB"), 0);
 
+    // regression for SIMD path (len >= 8) mishandling 'Y'/'Z', see issue #1615
+    EXPECT_EQ(stricmp_fast("ABCDEFGY", "abcdefgy"), 0);
+    EXPECT_EQ(stricmp_fast("ABCDEFGZ", "abcdefgz"), 0);
+    EXPECT_EQ(stricmp_fast("RESPONSE-CONTENT-TYPE", "response-content-type"), 0);
+    char buf[9];
+    tolower_fast(buf, "ABCDEFGZ", 8);
+    EXPECT_EQ(std::string_view(buf), "abcdefgz");
+    toupper_fast(buf, "abcdefgz", 8);
+    EXPECT_EQ(std::string_view(buf), "ABCDEFGZ");
+
     auto sign = [](int x) { return (x > 0) ? 1 :
                                    (x < 0 ? -1 : 0);
     };
@@ -1652,7 +1698,7 @@ int main(int argc, char **argv)
     // #ifdef GIT_VERSION
     auto version = get_version();
     cout<<"git HEAD: "<<version.c_str() << endl;
-#if !defined(__clang__) && !defined(_WIN32)
+#if !defined(__clang__) && !defined(_WIN32) && defined(__GLIBC__)
     cout<<"gnu_get_libc_version() = "<< gnu_get_libc_version() <<endl;
 #endif
     // #endif

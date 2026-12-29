@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "socket.h"
 #include <netinet/tcp.h>
+#include <algorithm>
 #include <vector>
 #include <unordered_set>
 #include <photon/common/alog.h>
@@ -87,8 +88,10 @@ public:
         FORWARD_SOCK_ACT(less_equal, recv(buf, count, flags), count);
     }
     ssize_t recv(const struct iovec* iov, int iovcnt, int flags = 0) override {
-        FORWARD_SOCK_ACT(less_equal, recv(iov, iovcnt, flags),
-                         iovector_view((struct iovec*)iov, iovcnt).sum());
+        // TLS reads only the first iovec, so summing the remaining lengths on each recv is quadratic.
+        auto has_data = std::any_of(iov, iov + iovcnt,
+            [](const iovec& v) { return v.iov_len != 0; });
+        FORWARD_SOCK_ACT(less_equal, recv(iov, iovcnt, flags), has_data);
     }
     ssize_t send(const void* buf, size_t count, int flags = 0) override {
         FORWARD_SOCK_ACT(less, send(buf, count, flags), count);
@@ -114,7 +117,7 @@ struct StreamListNode : public intrusive_list_node<StreamListNode> {
 
 struct StreamListHead : public StreamListNode {
     StreamListHead* _key_next = this;
-    // total # of sockets, including those in use, not including the head
+    // References from idle/checked-out streams, connectors and collector pins.
     uint32_t _refcnt = 0;
     uint16_t _key_len;
     char _key[0];
@@ -194,7 +197,11 @@ public:
     join_handle* collector = thread_enable_join(
         thread_create11(&TCPSocketPool::collect, this));
 
-    TCPSocketPool(const SocketPoolArgs& args) : args(args) { }
+    TCPSocketPool(const SocketPoolArgs& args) : args(args) {
+        // 0 is treated as no expiration
+        if (this->args.expiration == 0)
+            this->args.expiration = -1ULL;
+    }
 
     ~TCPSocketPool() override {
         auto th = collector;
@@ -231,16 +238,9 @@ public:
                                   args.sockclient->get_underlay_object(recursion - 1);
     }
 
-    // all fd < 0 treated as socket not based on fd
-    // and always reuseable. Using such socket needs user
-    // to check if connected socket is still usable.
-    // if there still have unread bytes in stream, it should be closed.
-    bool stream_reusable(int fd) {
-        return (fd < 0) || (wait_for_fd_readable(fd, 0) != 0);
-    }
-
-    void add_watch(int fd, StreamListNode* node) {
-        if (fd >= 0) ev->add_interest({fd, EVENT_READ, node});
+    int add_watch(StreamListNode* node) {
+        auto fd = node->stream->get_underlay_fd();
+        return fd < 0 ? 0 : ev->add_interest({fd, EVENT_READ, node});
     }
 
     int rm_watch(StreamListNode* node) {
@@ -279,6 +279,11 @@ public:
         });
     }
     ISocketStream* connect(std::string_view key, TempDelegate<ISocketStream*> connector) override {
+        if (!collector || !ev)
+            LOG_ERROR_RETURN(EBADF, nullptr, "socket pool is unavailable");
+        // The collector may not have run yet. Stream destructors can reenter
+        // connect(), so drain pending events before looking up the key.
+        if (check_fd_state(0) < 0) return nullptr;
         auto ret = sockmap.emplace(key);
         auto head = ret.first->head();
         if (ret.second) { // new entry, prepend to key list
@@ -286,17 +291,30 @@ public:
             _key_head = head;
         }
         ISocketStream* stream;
-        if (head->single()) {
+        auto node = head->next();
+        // Streams past the heartbeat marker are still available for checkout.
+        if (node != head && !node->stream) node = node->next();
+        if (node == head) {
             head->_refcnt++;
             stream = connector();
             if (!stream) {
-                head->_refcnt--;
+                if (--head->_refcnt == 0) {
+                    // Connectors may yield and other calls can prepend keys or
+                    // pin this head. Unlink only after its final reference drops.
+                    ERRNO err;
+                    auto link = &_key_head;
+                    while (*link != head) link = &(*link)->_key_next;
+                    *link = head->_key_next;
+                    // Erase by key: a rehash during connector() invalidates
+                    // iterators. This builds a temporary key, as emplace() did.
+                    sockmap.erase(head->key());
+                    errno = err.no;
+                }
                 return nullptr;
             }
             if (args.enable_tcp_keepalive)
                 set_keepalive(stream);
         } else {
-            auto node = head->next();
             node->remove_from_list();
             rm_watch(node);
             stream = node->stream.release();
@@ -333,58 +351,66 @@ public:
     }
 
     void release(StreamListHead* head, ISocketStream* stream) {
-        auto fd = stream->get_underlay_fd();
         ERRNO err;
-        if (!stream_reusable(fd)) {
+        DEFER(errno = err.no);
+        auto node = new StreamListNode(stream, head, args.expiration);
+        if (add_watch(node) < 0) {
             assert(head->_refcnt > 0);
             head->_refcnt--;
-            delete stream;
+            delete node;
             return;
         }
-        auto node = new StreamListNode(stream, head, args.expiration);
         head->insert_before(node);
         assert(head->prev() == node);
-        add_watch(fd, node);
-        errno = err.no;
     }
 
     Timeout check_expire_heartbeat() {
         Timeout near_expire(args.expiration);
         for (auto h = _key_head; h; h = h->_key_next) {
-            // Expire timed-out nodes
-            auto ptr = h->next();
-            while (ptr != h) {
+            // Stream destructors and heartbeats can yield or reenter connect().
+            // Pin the head and always restart expiration from its first node,
+            // so a destructor may remove another node without invalidating a
+            // retained traversal pointer.
+            ++h->_refcnt;
+            while (!h->single()) {
+                auto ptr = h->next();
                 if (now < ptr->timeout.expiration()) {
                     near_expire = std::min(near_expire, ptr->timeout);
                     break;
                 }
-                auto next = ptr->remove_from_list();
+                ptr->remove_from_list();
                 rm_watch(ptr);
-                assert(h->_refcnt > 0);
+                assert(h->_refcnt > 1); // the node and the pin
                 h->_refcnt--;
                 delete ptr;
-                ptr = next;
             }
-            // Heartbeat remaining nodes
             if (args.heartbeater) {
-                while (ptr != h) {
-                    // Take node out of the list so connect() cannot grab it
-                    // while the heartbeater yields (I/O).
-                    auto next = ptr->remove_from_list();
+                // Mark the first successful return so we never revisit it,
+                // even if a callback borrows or drops the remaining streams.
+                StreamListNode marker(nullptr, h, 0);
+                DEFER(marker.remove_from_list());
+                // Bound the round even if callbacks keep failing and adding streams.
+                uint32_t budget = 0;
+                for (auto p = h->next(); p != h; p = p->next()) ++budget;
+                while (budget-- && !h->single()) {
+                    // A callback can return a readable stream to this list.
+                    if (check_fd_state(0) < 0) break;
+                    auto ptr = h->next();
+                    if (ptr == h || ptr == &marker) break;
+                    ptr->remove_from_list();
                     rm_watch(ptr);
-                    int ret = args.heartbeater(ptr->stream.get());
-                    if (ret == 0) {
+                    near_expire = std::min(near_expire, ptr->timeout);
+                    if (args.heartbeater(ptr->stream.get()) == 0 && add_watch(ptr) == 0) {
+                        if (marker.single()) h->insert_before(&marker);
                         h->insert_before(ptr);
-                        add_watch(ptr->stream->get_underlay_fd(), ptr);
-                        ptr = next;
-                    } else {
-                        assert(h->_refcnt > 0);
-                        h->_refcnt--;
-                        delete ptr;
-                        ptr = next;
+                        continue;
                     }
+                    assert(h->_refcnt > 1); // the node and the pin
+                    h->_refcnt--;
+                    delete ptr;
                 }
             }
+            --h->_refcnt;
         }
         // Erase empty entries, unlinking from key list as we go
         auto *prev_next = &_key_head;
@@ -403,15 +429,13 @@ public:
         return near_expire;
     }
 
-    void check_fd_state(Timeout timeout) {
+    int check_fd_state(Timeout timeout) {
     again:
         StreamListNode* nodes[16];
-        auto ret = ev->wait_for_events((void**)nodes, 16, timeout);
+        auto ret = ev->wait_for_events((void**)nodes, LEN(nodes), timeout);
+        if (ret <= 0) return ret;
+        // Unlink the entire batch before any stream destructor can reenter.
         for (int i = 0; i < ret; i++) {
-            // since destructed socket should never become readable before
-            // it have been acquired again
-            // if it is readable or RDHUP, both condition should treat as
-            // socket shutdown
             assert(!nodes[i]->single());
             assert(nodes[i] != nodes[i]->head);
             assert(nodes[i]->head->_refcnt > 0);
@@ -420,14 +444,16 @@ public:
             rm_watch(nodes[i]);
         }
         for (int i = 0; i < ret; i++) delete nodes[i];
-        if (ret == (int)LEN(nodes)) goto again; // may have more
+        // A short batch can still leave events pending.
+        timeout = Timeout(0);
+        goto again;
     }
 
     void collect() {
         auto interval = std::min(args.heartbeat_interval,
                                  args.expiration);
         Timeout timeout(interval);
-        while (collector) {
+        while (collector && ev) {
             check_fd_state(timeout);
             auto next = check_expire_heartbeat();
             timeout.timeout(interval);

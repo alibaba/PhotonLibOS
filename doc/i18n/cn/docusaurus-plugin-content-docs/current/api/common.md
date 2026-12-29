@@ -217,7 +217,7 @@ estring().appends(
 
 | 头文件 | 描述 |
 |--------|------|
-| `crc32c.h` | CRC32C，自动检测硬件加速（SSE4.2 / ARM CRC）。支持 series、combine、trim。 |
+| `crc32c.h` | CRC32C，自动检测硬件加速（x86-64 上的 SSE4.2 和 PCLMULQDQ，ARM 上的 CRC）。支持 series、combine、trim。 |
 | `crc64ecma.h` | CRC64-ECMA，自动选择硬件/软件实现。 |
 | `xxhash.h` | xxHash 32-bit（纯软件）。 |
 | `digest.h` | 基于 OpenSSL EVP 的摘要：`sha1`、`sha256`、`sha512`、`md5`、`HMAC_*`。 |

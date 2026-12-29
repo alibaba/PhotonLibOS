@@ -45,6 +45,7 @@ limitations under the License.
 #include <photon/common/alog-functionptr.h>
 #include <photon/thread/thread-key.h>
 #include <photon/thread/arch.h>
+#include "asan.h"
 
 /* notes on the scheduler:
 
@@ -69,13 +70,18 @@ limitations under the License.
 // Define assembly section header for clang and gcc
 #if defined(__APPLE__)
 #define DEF_ASM_FUNC(name) ".text\n" \
+                           ".globl "#name"\n" \
+                           ".private_extern "#name"\n" \
                            #name": "
 #elif defined(_WIN64)
 #define DEF_ASM_FUNC(name) ".text\n .p2align 4\n" \
-                           ".def "#name"; .scl 3; .type 32; .endef\n" \
+                           ".globl "#name"\n" \
+                           ".def "#name"; .scl 2; .type 32; .endef\n" \
                            #name": "
 #else
 #define DEF_ASM_FUNC(name) ".section .text."#name",\"axG\",@progbits,"#name",comdat\n" \
+                           ".globl "#name"\n" \
+                           ".hidden "#name"\n" \
                            ".type "#name", @function\n" \
                            #name": "
 #endif
@@ -104,6 +110,11 @@ namespace photon
             return 0;
         }
 
+        // The empty name, meaning no engine at all. init() installs a master
+        // engine only when the request names one, and fd_events_fini() puts this
+        // back, so this covers both the window before that install and after it.
+        std::string_view get_engine_name() const override { return {}; }
+
         __attribute__((noinline))
         ssize_t wait_and_fire_events(uint64_t timeout) override {
             DEFER(notify.store(false, std::memory_order_release));
@@ -118,10 +129,21 @@ namespace photon
         }
     };
 
+    // The default allocator must work before any dynamic initialization runs:
+    // with static linking the initialization order across translation units is
+    // unspecified, so a photon thread may be created before this TU's
+    // constructors. These two are therefore constant-initialized into .data
+    // (guarded by test-lib-data) and stay the hot path.
     static Delegate<void*, size_t> photon_thread_alloc(
         &default_photon_thread_stack_alloc, nullptr);
     static Delegate<void, void*, size_t> photon_thread_dealloc(
         &default_photon_thread_stack_dealloc, nullptr);
+
+    // The installed allocator as a whole. The two delegates above are only ever
+    // assigned together, extracted from this facade, so a stack can never be
+    // freed by an allocator other than the one that created it. This also
+    // carries the optional trim()/stats() of whichever allocator is installed.
+    static StackAllocator photon_thread_stack_allocator;
 
     struct vcpu_t;
     struct thread;
@@ -215,6 +237,9 @@ namespace photon
         void set_shutting_down(bool flag = true) { set_bit(shift::shutting_down, flag); }
         bool allow_work_stealing() { return is_bit(shift::enable_work_stealing) &&
                                           !(flags & THREAD_PAUSE_WORK_STEALING); }
+        // threads still present in a sleepq (idx != -1) must only be resumed
+        // by their own vCPU, so they can not be stolen
+        bool stealable() { return allow_work_stealing() && idx == -1; }
         int set_error_number() {
             if (likely(error_number)) {
                 errno = error_number;
@@ -270,8 +295,11 @@ namespace photon
 #endif
         }
 
-        void die() __attribute__((always_inline));
-        void dequeue_ready_atomic(states newstat = states::READY);
+        void die() __attribute__((always_inline, noreturn));
+        // `waitq_locked` tells that the caller is already holding this->waitq->lock,
+        // as photon::spinlock is NOT recursive
+        void dequeue_ready_atomic(states newstat = states::READY,
+                                  bool waitq_locked = false);
         vcpu_t* get_vcpu() {
             return (vcpu_t*)vcpu;
         }
@@ -282,27 +310,12 @@ namespace photon
             assert(state == states::DONE);
             // `buf` and `stack_size` will always store on register
             // when calling deallocating.
+            ASAN_UNPOISON_STACK(buf, stack_size);
             photon_thread_dealloc(buf, stack_size);
         }
     };
 
-#if defined(__has_feature)
-#   if __has_feature(address_sanitizer) // for clang
-#       ifndef __SANITIZE_ADDRESS__
-#           define __SANITIZE_ADDRESS__ // GCC already sets this
-#       endif
-#   endif
-#endif
-
 #ifdef __SANITIZE_ADDRESS__
-    extern "C" {
-    // Check out sanitizer/asan-interface.h in compiler-rt for documentation.
-    void __sanitizer_start_switch_fiber(void** fake_stack_save, const void* bottom,
-                                        size_t size);
-    void __sanitizer_finish_switch_fiber(void* fake_stack_save,
-                                         const void** bottom_old, size_t* size_old);
-    }
-
     static void asan_start(void** save, thread* to) {
         void* bottom = to->buf ? to->buf : to->stackful_alloc_top;
         __sanitizer_start_switch_fiber(save, bottom,
@@ -329,9 +342,10 @@ namespace photon
 #define ASAN_DIE_SWITCH(to)
 #endif
 
-    static void _asan_start() asm("_asan_start");
+    __attribute__((used, visibility("hidden")))
+    void _asan_start() asm("_asan_start");
 
-    __attribute__((used)) static void _asan_start() { ASAN_START(); }
+    void _asan_start() { ASAN_START(); }
 
     #pragma GCC diagnostic ignored "-Winvalid-offsetof"
     static_assert(offsetof(thread, vcpu) == offsetof(partial_thread, vcpu), "...");
@@ -528,7 +542,7 @@ namespace photon
         uint8_t state = states::RUNNING;
         std::atomic<uint32_t> nthreads{1};
 // offset 48B
-        thread* idle_worker;
+        thread* idle_worker = nullptr;
         // threads scheduled by other vCPUs are added to standbyq by those vCPUs,
         // then moved to runq later by this vCPU at some proper occasion.
         thread_list standbyq;
@@ -577,23 +591,24 @@ namespace photon
             mee = &_default_event_engine;
         }
 
-        static spinlock vcpu_list_lock;    // lock when add, remove, iterate next
-        static rwlock vcpu_list_rwlock;    // rlock when iterate, wlock when remove
+        // a spinlock, because try_work_stealing() iterates the list in the idler
+        // context, where yielding is not allowed (the runq may contain nothing else)
+        static spinlock vcpu_list_lock;    // lock when add, remove, or iterate
         static intrusive_list<vcpu_t, false> pvcpu;
         vcpu_t(uint8_t flags_) {
             flags = flags_;
             master_event_engine = &_default_event_engine;
+        }
+        void go_online() {  // publish after fully initialized
             SCOPED_LOCK(vcpu_list_lock);
             pvcpu.push_back(this);
         }
         void go_offline() { // by removing this from list
-            scoped_rwlock _(vcpu_list_rwlock, WLOCK);
             SCOPED_LOCK(vcpu_list_lock);
             pvcpu.erase(this);
         }
     };
     spinlock vcpu_t::vcpu_list_lock;
-    rwlock vcpu_t::vcpu_list_rwlock;
     intrusive_list<vcpu_t, false> vcpu_t::pvcpu;
 
     class RunQ {
@@ -706,12 +721,12 @@ namespace photon
         }
     };
 
-    inline void thread::dequeue_ready_atomic(states newstat)
+    inline void thread::dequeue_ready_atomic(states newstat, bool waitq_locked)
     {
         assert("this is not in runq, and this->lock is locked");
         if (waitq) {
             assert(waitq->front());
-            SCOPED_LOCK(waitq->lock);
+            SCOPED_LOCK(waitq->lock, (!waitq_locked) * 2);
             waitq->erase(this);
             waitq = nullptr;
         } else {
@@ -735,6 +750,53 @@ namespace photon
     static_assert(offsetof(thread, arg)   == 0x40, "...");
     static_assert(offsetof(thread, start) == 0x48, "...");
 
+    // switch_context() and switch_context_defer() hide a function call inside
+    // an asm statement, so the compiler can not see what happens across it:
+    // other photon threads run in between, and they may change any register
+    // and any memory. So, besides the GPRs, the asm statements must declare
+    // as clobbered all the vector / mask / flag registers that are not
+    // preserved by the switch, as well as "memory". Otherwise the compiler
+    // may keep a value in e.g. %xmm0 across the switch, and get garbage back.
+    //
+    // Note that the ABI's caller-saved (volatile) registers, e.g. all xmm on
+    // x86-64 SysV, are NOT implied clobbered here, as the compiler does not
+    // treat an asm statement as a call. Nor does the C++ call of these inline
+    // functions help: once inlined, there is no call boundary at all; and
+    // even if not, -fipa-ra (enabled at -O2) lets the caller keep values in
+    // the volatile registers that the callee, as told by these very clobber
+    // lists, does not use. On the other hand, the callee-saved ones (xmm6-15
+    // on Win64, v8-v15 on aarch64) must be listed too, as the switch does not
+    // save them like a real callee would do.
+    //
+    // See the GCC manual, Extended Asm, "Clobbers and Scratch Registers", and
+    // Optimize Options, "-fipa-ra".
+#if defined(__x86_64__)
+#ifdef __AVX512F__
+#define VECTOR_CLOBBERS_AVX512                                              \
+    "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23", \
+    "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31", \
+    "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7",
+#else
+#define VECTOR_CLOBBERS_AVX512
+#endif
+#define VECTOR_CLOBBERS VECTOR_CLOBBERS_AVX512                              \
+    "xmm0", "xmm1", "xmm2",  "xmm3",  "xmm4",  "xmm5",  "xmm6",  "xmm7",    \
+    "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+#elif defined(__aarch64__) || defined(__arm64__)
+#ifdef __ARM_FEATURE_SVE
+#define VECTOR_CLOBBERS_SVE                                                 \
+    "p0", "p1", "p2",  "p3",  "p4",  "p5",  "p6",  "p7",                    \
+    "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15",
+#else
+#define VECTOR_CLOBBERS_SVE
+#endif
+#define VECTOR_CLOBBERS VECTOR_CLOBBERS_SVE                                 \
+    "v0",  "v1",  "v2",  "v3",  "v4",  "v5",  "v6",  "v7",                  \
+    "v8",  "v9",  "v10", "v11", "v12", "v13", "v14", "v15",                 \
+    "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",                 \
+    "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+#endif
+
 #if defined(__x86_64__)
 #if !defined(_WIN64)
     asm(
@@ -751,6 +813,9 @@ DEF_ASM_FUNC(_photon_switch_context_defer) // (void* rdi_arg, void (*rsi_defer)(
 R"(
         push    %rbp
         mov     %rsp, (%rcx)
+        mov     (%rdx), %rsp
+        pop     %rbp
+        jmp     *%rsi
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* rdi_arg, void (*rsi_defer)(void*), void** rdx_to_th)
@@ -790,7 +855,7 @@ R"(
                      : "+r"(t), "+r"(f)
                      :  // "0"(t), "1"(f)
                      : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11",
-                       "r12", "r13", "r14", "r15");
+                       "r12", "r13", "r14", "r15", VECTOR_CLOBBERS, "memory");
     }
 
     inline void switch_context_defer(thread* from, thread* to,
@@ -807,7 +872,7 @@ R"(
             : "+r"(t), "+r"(f), "+r"(a), "+r"(d)
             :  // "0"(t), "1"(f), "2"(a), "3"(d)
             : "rax", "rbx", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
-              "r15");
+              "r15", VECTOR_CLOBBERS, "memory");
     }
 #else // _WIN64
     asm(
@@ -824,6 +889,9 @@ DEF_ASM_FUNC(_photon_switch_context_defer) // (void* rcx_arg, void (*rdx_defer)(
 R"(
         push    %rbp
         mov     %rsp, (%r9)
+        mov     (%r8), %rsp
+        pop     %rbp
+        jmp     *%rdx
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* rcx_arg, void (*rdx_defer)(void*), void** r8_to)
@@ -833,8 +901,11 @@ R"(
         jmp     *%rdx
 )"
 
+// Reserve 32 bytes of shadow space for the calls to
+// the thread entry and _photon_thread_die.
 DEF_ASM_FUNC(_photon_thread_stub)
 R"(
+        sub     $32, %rsp
         mov     0x40(%rbp), %rcx
         movq    $0, 0x40(%rbp)
         call    *0x48(%rbp)
@@ -855,8 +926,7 @@ R"(
                      :  // "0"(t), "1"(f)
                      : "rax", "rbx", "rsi", "rdi", "r8", "r9",
                        "r10", "r11", "r12", "r13", "r14", "r15",
-                       "xmm6",  "xmm7",  "xmm8",  "xmm9",  "xmm10",
-                       "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+                       VECTOR_CLOBBERS, "memory");
     }
 
     inline void switch_context_defer(thread* from, thread* to,
@@ -874,8 +944,7 @@ R"(
             :  // "0"(t), "1"(f), "2"(a), "3"(d)
             : "rax", "rbx", "rsi", "rdi", "r10",
               "r11", "r12", "r13", "r14", "r15",
-              "xmm6",  "xmm7",  "xmm8",  "xmm9",  "xmm10",
-              "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+              VECTOR_CLOBBERS, "memory");
     }
 #endif // _WIN64
 
@@ -898,6 +967,10 @@ R"(
         stp x29, x30, [sp, #-16]!
         mov x29, sp
         str x29, [x3]
+        ldr x29, [x2]
+        mov sp, x29
+        ldp x29, x30, [sp], #16
+        br x1
 )"
 
 DEF_ASM_FUNC(_photon_switch_context_defer_die) // (void* x0_arg, void (*x1_defer)(void*), void** x2_to_th)
@@ -949,7 +1022,7 @@ R"(
                      "x2", "x3", "x4", "x5", "x6", "x7", "x8",
                      // Corouptable register, may change ,should save
                      "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
-                     "x17", "x18");
+                     "x17", "x18", VECTOR_CLOBBERS, "cc", "memory");
     }
 
     inline void switch_context_defer(thread* from, thread* to,
@@ -967,7 +1040,7 @@ R"(
                      : "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
                        "x27", "x28", "x29", "x30", "x4", "x5", "x6", "x7", "x8",
                        "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
-                       "x17", "x18");
+                       "x17", "x18", VECTOR_CLOBBERS, "cc", "memory");
     }
 #ifdef __clang__
 #pragma GCC diagnostic pop
@@ -1008,7 +1081,7 @@ R"(
         __builtin_unreachable();
     }
 
-    extern "C" __attribute__((noreturn))
+    extern "C" __attribute__((noreturn, used, visibility("hidden")))
     void _photon_thread_die(thread* th) asm("_photon_thread_die");
     void _photon_thread_die(thread* th) {
         assert(th == CURRENT);
@@ -1441,7 +1514,8 @@ insert_list:
         return do_thread_usleep(timeout, rq);
     }
 
-    static void prelocked_thread_interrupt(thread* th, int error_number)
+    static void prelocked_thread_interrupt(thread* th, int error_number,
+                                           bool waitq_locked = false)
     {
         vcpu_t* vcpu = th->get_vcpu();
         assert(th && th->state == states::SLEEPING);
@@ -1450,10 +1524,10 @@ insert_list:
         th->error_number = error_number;
         RunQ rq;
         if (unlikely(!rq.current || vcpu != rq.current->get_vcpu())) {
-            th->dequeue_ready_atomic(states::STANDBY);
+            th->dequeue_ready_atomic(states::STANDBY, waitq_locked);
             vcpu->move_to_standbyq_atomic(th);
         } else {
-            th->dequeue_ready_atomic();
+            th->dequeue_ready_atomic(states::READY, waitq_locked);
             vcpu->sleepq.pop(th);
             AtomicRunQ(rq).insert_tail(th);
         }
@@ -1906,15 +1980,20 @@ insert_list:
         if (!q.th || !cnt || !m_ooo_resume)
             return;
         SCOPED_LOCK(q.lock);
-        for (auto th = q.th->next();
-                  th!= q.th && cnt;
-                  th = th->next()) {
-            SCOPED_LOCK(th->lock);
-            auto& c = th->semaphore_count;
-            if (c <= cnt) {
-                cnt -= c;
-                prelocked_thread_interrupt(th, -1);
+        for (auto th = q.th->next(); th != q.th && cnt; ) {
+            // resuming th erases it from the queue, making its own next
+            // point to itself, so remember the successor beforehand
+            auto next = th->next();
+            {
+                SCOPED_LOCK(th->lock);
+                auto& c = th->semaphore_count;
+                if (c <= cnt) {
+                    cnt -= c;
+                    // q.lock is held by us, and it is not recursive
+                    prelocked_thread_interrupt(th, -1, true);
+                }
             }
+            th = next;
         }
     }
     inline bool semaphore::try_subtract(uint64_t count) {
@@ -1987,17 +2066,25 @@ insert_list:
     inline __attribute__((always_inline))
     thread* ws_scan_q(vcpu_t* v, thread* first, bool possibly_running) {
         // the first must be unstealable
-        assert(!first->allow_work_stealing());
+        assert(!first->stealable());
         thread_list stolen;
         uint64_t count = 0;
         auto th = first->next();
         while(th != first) {
-            SCOPED_LOCK(th->lock);
-            if ((possibly_running && th->state == states::RUNNING) ||
-                                    !th->allow_work_stealing()) {
+            // th->lock must only be try_lock()-ed here: this scan runs with the
+            // victim's runq/standbyq lock held, while everyone else (die(),
+            // thread_interrupt(), ...) takes th->lock BEFORE those locks, so
+            // blocking on th->lock would deadlock (ABBA). busy threads are
+            // simply skipped; the idler will rescan shortly.
+            auto lk = &th->lock;
+            if (lk->try_lock() < 0) {
                 th = th->next();
-            } else if (th->idx != -1) {
-                // sleeping threads interrupted by another vCPU are inserted to  
+                continue;
+            }
+            DEFER(lk->unlock());
+            if ((possibly_running && th->state == states::RUNNING) ||
+                                    !th->stealable()) {
+                // sleeping threads interrupted by another vCPU are inserted to
                 // standby q without poping from sleeping q, they can not be stolen.
                 th = th->next();
                 // note that migrated threads are also inserted to standby q, but
@@ -2020,22 +2107,27 @@ insert_list:
         if (q.empty()) return nullptr;
         SCOPED_LOCK(q.lock);
         if (q.empty()) return nullptr;
-        if (!q.front()->allow_work_stealing())
+        if (!q.front()->stealable())
             return ws_scan_q(v, q.front(), false);
 
         thread_list stolen;
         do {
-            SCOPED_LOCK(q.front()->lock);
-            auto th = q.pop_front();
+            auto th = q.front();
+            auto lk = &th->lock;
+            if (lk->try_lock() < 0)
+                break;  // busy -- leave it for the next scan (see ws_scan_q)
+            DEFER(lk->unlock());
+            q.pop_front();
             stolen.push_back(th);
             th->vcpu->nthreads--;
             th->vcpu = v;
             v->nthreads++;
-        } while (!q.empty() && q.front()->allow_work_stealing());
+        } while (!q.empty() && q.front()->stealable());
         return stolen.eject_whole();
     }
     inline __attribute__((always_inline))
     thread* ws_scan_runq(vcpu_t* v, vcpu_t* u) {
+        // published vcpus always have an idle worker
         if (!u->runq_lock.background_try_lock()) return 0;
         DEFER(u->runq_lock.background_unlock());
         return ws_scan_q(v, u->idle_worker, true);
@@ -2045,20 +2137,18 @@ insert_list:
         assert(CURRENT == vcpu->idle_worker);
         if (0 == (vcpu->flags & VCPU_ENABLE_ACTIVE_WORK_STEALING))
             return false;
-        scoped_rwlock _(vcpu_t::vcpu_list_rwlock, RLOCK);
+        // called by the idler exactly when the runq may contain nothing else
+        // to run, so the whole scan must never yield: use spinlocks only
+        SCOPED_LOCK(vcpu_t::vcpu_list_lock);
         auto u = vcpu->next();
         while (u != vcpu) {
-            if (0 == (u->flags & VCPU_ENABLE_PASSIVE_WORK_STEALING)) {
-                SCOPED_LOCK(vcpu_t::vcpu_list_lock);
-                u = u->next();
-                continue;
+            if (u->flags & VCPU_ENABLE_PASSIVE_WORK_STEALING) {
+                thread* th;
+                if ((th = ws_scan_standbyq(vcpu, u)) || (th = ws_scan_runq(vcpu, u))) {
+                    vcpu->idle_worker->insert_list_tail(th);
+                    return true;
+                }
             }
-            thread* th;
-            if ((th = ws_scan_standbyq(vcpu, u)) || (th = ws_scan_runq(vcpu, u))) {
-                vcpu->idle_worker->insert_list_tail(th);
-                return true;
-            }
-            SCOPED_LOCK(vcpu_t::vcpu_list_lock);
             u = u->next();
         }
         return false;
@@ -2066,7 +2156,12 @@ insert_list:
     static void* idler(void*) {
         RunQ rq;
         auto last_idle = now;
+        // Count switch pairs (out and back for a single runnable peer).
+        // Probe after 32 switches initially and at most 2048 when quiet.
+        constexpr uint32_t initial_interval = 16, max_interval = 1024;
+        uint32_t interval = initial_interval;
         auto vcpu = rq.current->get_vcpu();
+        uint64_t last_poll_switch = vcpu->switch_count;
         while (vcpu->state != states::DONE) {
             while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
@@ -2074,10 +2169,17 @@ insert_list:
                 thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
-                if (unlikely(sat_sub(now, last_idle) >= 1000ULL)) {
-                    vcpu->master_event_engine->wait_and_fire_events(0);
-                    last_idle = now;
-                }
+                if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
+                    sat_sub(now, last_idle) < 1000ULL) continue;
+                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                if (n > 0)
+                    interval = initial_interval;
+                else if (n == 0)
+                    interval = min(interval + (interval + 1) / 2, max_interval);
+                else
+                    interval = max_interval;
+                last_poll_switch = vcpu->switch_count;
+                last_idle = now;
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -2090,6 +2192,8 @@ insert_list:
                 sat_sub(sleepq.front()->ts_wakeup, now));
             vcpu->master_event_engine->wait_and_fire_events(usec);
             last_idle = now;
+            interval = initial_interval;
+            last_poll_switch = vcpu->switch_count;
         }
         return nullptr;
     }
@@ -2194,6 +2298,13 @@ insert_list:
         }
     }
 
+    inline void vcpu_destroy(thread* th, thread** pc, vcpu_t* vcpu) {
+        delete th;
+        *pc = nullptr;
+        vcpu->~vcpu_t();
+        free(vcpu);
+    }
+
     int vcpu_init(uint64_t flags) {
         uint64_t FLAGS = VCPU_ENABLE_ACTIVE_WORK_STEALING |
                          VCPU_ENABLE_PASSIVE_WORK_STEALING;
@@ -2214,7 +2325,12 @@ insert_list:
         th->init_main_thread_stack();
         auto vcpu = new (ptr) vcpu_t(uint8_t(flags & FLAGS));
         vcpu->idle_worker = thread_create(&idler, nullptr);
+        if (unlikely(!vcpu->idle_worker)) {
+            vcpu_destroy(th, rq.pc, vcpu);
+            return -1;  // thread_create() has logged and set errno
+        }
         thread_enable_join(vcpu->idle_worker);
+        vcpu->go_online();      // publish only when fully initialized
         if_update_now(true);
         return ++_n_vcpu;
     }
@@ -2233,10 +2349,7 @@ insert_list:
         vcpu->state = states::DONE;  // instruct idle_worker to exit
         thread_join(vcpu->idle_worker);
         rq.current->state = states::DONE;
-        delete rq.current;
-        *rq.pc = nullptr;
-        vcpu->~vcpu_t();
-        free(vcpu);
+        vcpu_destroy(rq.current, rq.pc, vcpu);
         return --_n_vcpu;
     }
 
@@ -2248,11 +2361,40 @@ insert_list:
         CURRENT->stackful_free(ptr);
     }
 
+    int set_photon_thread_stack_allocator(StackAllocator allocator) {
+        // Single install path: the two hot-path delegates are extracted from
+        // the facade and assigned together, so they always come from the same
+        // allocator.
+        auto a = DUtils::get_func<DStackAlloc, void*(size_t)>(allocator);
+        auto d = DUtils::get_func<DStackDealloc, void(void*, size_t)>(allocator);
+        if (!a._func || !d._func)
+            LOG_ERROR_RETURN(EINVAL, -1, "stack allocator must provide both "
+                             "alloc() and dealloc()");
+        photon_thread_stack_allocator = allocator;
+        photon_thread_alloc = a;
+        photon_thread_dealloc = d;
+        return 0;
+    }
+
     void set_photon_thread_stack_allocator(
         Delegate<void *, size_t> _photon_thread_alloc,
         Delegate<void, void *, size_t> _photon_thread_dealloc) {
-        photon_thread_alloc = _photon_thread_alloc;
-        photon_thread_dealloc = _photon_thread_dealloc;
+        // Kept for compatibility: fold the two delegates into a facade and go
+        // through the same install path. Delegates binds a single object, so
+        // both must belong to the same one (they always do in practice: every
+        // allocator shipped with photon uses free functions).
+        StackAllocator sa;
+        if (!DUtils::bind_func_delegate<DStackAlloc, void*(size_t)>(
+                sa, _photon_thread_alloc) ||
+            !DUtils::bind_func_delegate<DStackDealloc, void(void*, size_t)>(
+                sa, _photon_thread_dealloc))
+            LOG_ERROR_RETURN(EINVAL, , "allocator and deallocator must belong "
+                             "to the same object");
+        set_photon_thread_stack_allocator(sa);
+    }
+
+    StackAllocator& get_photon_thread_stack_allocator() {
+        return photon_thread_stack_allocator;
     }
 
 }  // namespace photon

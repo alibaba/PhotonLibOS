@@ -208,7 +208,6 @@ int QuotaFilePool::evict(std::string_view filename) {
     auto cacheStore = static_cast<FileCacheStore*>(open(filePath, O_RDWR, 0644));
     if (cacheStore) {
       DEFER(cacheStore->release());
-      photon::scoped_rwlock rl(cacheStore->rw_lock(), photon::WLOCK);
       lru.mark_key_cleared(lruEntry->QuotaLruIter);
       err = cacheStore->evict(0);
     }
@@ -252,7 +251,6 @@ void QuotaFilePool::dirEviction() {
       auto cacheStore = static_cast<FileCacheStore*>(open(fileName, O_RDWR, 0644));
       if (cacheStore) {
         DEFER(cacheStore->release());
-        photon::scoped_rwlock rl(cacheStore->rw_lock(), photon::WLOCK);
         if (lruEntry->openCount==0){
           dir->lru.mark_key_cleared(lruEntry->QuotaLruIter);
         } else {
@@ -324,14 +322,7 @@ void QuotaFilePool::eviction() {
   FileCachePool::eviction();
 }
 
-int QuotaFilePool::insertFile(std::string_view file) {
-  struct stat st = {};
-  auto ret = mediaFs_->stat(file.data(), &st);
-  if (ret) {
-    LOG_ERRNO_RETURN(0, -1, "stat failed, name : `", file.data());
-  }
-  auto fileSize = st.st_blocks * kDiskBlockSize;
-
+int QuotaFilePool::insertFile(std::string_view file, uint64_t fileSize) {
   auto pos = getQuotaCtrlPos(file.data());
   if (!pos) {
     LOG_ERRNO_RETURN(0, -1, "path don't contain dir name : `", file.data());

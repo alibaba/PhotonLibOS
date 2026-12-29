@@ -500,6 +500,10 @@ protected:
     }
 
     ssize_t do_sendmsg(int sockfd, const struct msghdr* message, int flags, Timeout timeout) override {
+        // a 0-byte zerocopy send is not acknowledged by the kernel, and
+        // zerocopy_confirm() below would wait for its notification in vain
+        if (iovector_view(message->msg_iov, (int)message->msg_iovlen).sum() == 0)
+            return 0;
         ssize_t n = photon::net::sendmsg(sockfd, message, flags | ZEROCOPY_FLAG, timeout);
         if (n < 0)
             return n;
@@ -1018,6 +1022,13 @@ extern "C" ISocketClient* new_uds_client() {
 }
 extern "C" ISocketServer* new_uds_server(bool autoremove) {
     return NewObj<KernelSocketServer>(autoremove)->init();
+}
+extern "C" ISocketStream* new_kernel_socket_stream(int fd) {
+    // streams require non-blocking fds; fds handed in (e.g. from socketpair)
+    // are blocking by default
+    if (set_fd_nonblocking(fd) < 0)
+        LOG_ERRNO_RETURN(0, nullptr, "failed to set fd non-blocking");
+    return new KernelSocketStream(fd);
 }
 #ifdef __linux__
 extern "C" ISocketServer* new_zerocopy_tcp_server() {

@@ -16,7 +16,7 @@ limitations under the License.
 
 #include "datagram_socket.h"
 
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <photon/common/alog.h>

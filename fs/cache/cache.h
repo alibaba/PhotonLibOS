@@ -18,7 +18,7 @@ limitations under the License.
 #include <cinttypes>
 #include <sys/uio.h>
 #include <stdlib.h>
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <photon/fs/filesystem.h>
 #include <photon/fs/cache/pool_store.h>
 
@@ -117,7 +117,9 @@ ICachedFileSystem *new_full_file_cached_fs(IFileSystem *srcFs,
                                            uint64_t diskAvailInBytes, IOAlloc *allocator,
                                            int quotaDirLevel,
                                            CacheFnTransFunc fn_trans_func = nullptr,
-                                           uint64_t storeCacheTTLUsecs = 10'000'000);
+                                           uint64_t storeCacheTTLUsecs = 10'000'000,
+                                           bool asyncInit = false,
+                                           uint32_t initScanWorkers = 0);
 
 /**
  * @param blk_size The proper size for cache metadata and IO efficiency. Large writes to cache media

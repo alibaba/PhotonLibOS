@@ -19,12 +19,26 @@ limitations under the License.
 // all the defined header keys should be in lower case
 static const char OSS_HEADER_KEY_CONTENT_TYPE[]   = "content-type";
 static const char OSS_HEADER_KEY_CONTENT_MD5[]    = "content-md5";
+static const char OSS_HEADER_KEY_IF_MATCH[]       = "if-match";
 static const char OSS_HEADER_KEY_X_OSS_COPY_SOURCE[]        = "x-oss-copy-source";
 static const char OSS_HEADER_KEY_X_OSS_COPY_SOURCE_RANGE[]  = "x-oss-copy-source-range";
 static const char OSS_HEADER_KEY_X_OSS_METADATA_DIRECTIVE[] = "x-oss-metadata-directive";
 static const char OSS_HEADER_KEY_X_OSS_RANGE_BEHAVIOR[]     = "x-oss-range-behavior";
+static const char OSS_HEADER_KEY_X_OSS_MULTI_RANGE_BEHAVIOR[] = "x-oss-multi-range-behavior";
 static const char OSS_HEADER_KEY_X_OSS_FORBID_OVERWRITE[]   = "x-oss-forbid-overwrite";
 static const char OSS_HEADER_KEY_X_OSS_SYMLINK_TARGET[]   = "x-oss-symlink-target";
+static const char OSS_HEADER_KEY_X_OSS_AGENTIC_BUCKET[]   = "x-oss-agentic-bucket";
+static const char OSS_HEADER_KEY_X_OSS_REQUEST_ID[]       = "x-oss-request-id";
+static const char OSS_HEADER_KEY_X_OSS_SERVER_SIDE_ENCRYPTION[] = "x-oss-server-side-encryption";
+static const char OSS_HEADER_KEY_X_OSS_SERVER_SIDE_ENCRYPTION_KEY_ID[] = "x-oss-server-side-encryption-key-id";
+static const char OSS_HEADER_KEY_X_OSS_SERVER_SIDE_DATA_ENCRYPTION[] = "x-oss-server-side-data-encryption";
+static const char OSS_HEADER_KEY_X_OSS_COPY_SOURCE_IF_MATCH[] = "x-oss-copy-source-if-match";
+static const char OSS_SSE_ALGORITHM_AES256[] = "AES256";
+static const char OSS_SSE_ALGORITHM_KMS[] = "KMS";
+static const char OSS_HEADER_FORBIDDEN_CHARS[] = "\r\n\0";
+static const char OSS_HEADER_KEY_X_OSS_SERVER_TIME[]      = "x-oss-server-time";
+static const char OSS_HEADER_KEY_X_OSS_QOS_DELAY_TIME[]   = "x-oss-qos-delay-time";
+static const char OSS_HEADER_KEY_RETRY_AFTER[]            = "retry-after";
 
 static const char OSS_PARAM_KEY_CONTINUATION_TOKEN[]        = "continuation-token";
 static const char OSS_PARAM_KEY_OBJECT_META[]     = "objectMeta";
@@ -44,9 +58,11 @@ static const char OSS_PARAM_KEY_SYMLINK[]         = "symlink";
 static const char OSS_PARAM_KEY_BATCH_GET[]       = "x-oss-batchGet";
 
 static constexpr int GMT_DATE_LIMIT = 64;
-static constexpr int GMT_UPDATE_INTERVAL = 60; // update GMT time every 60 seconds
 
 static constexpr int XML_LIMIT = 16 * 1024 * 1024;
+
+// OSS rejects a Range list with more intervals than this
+static constexpr size_t OSS_MULTI_RANGE_MAX_COUNT = 50;
 
 DEFINE_CONST_STATIC_ORDERED_STRING_KV ( MIME_TYPE_MAP, {
   // must appear in dictionary order!

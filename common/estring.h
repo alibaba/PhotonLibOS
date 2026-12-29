@@ -462,7 +462,24 @@ public:
 
     estring() = default;
     estring(const std::string& v) : std::string(v) {}
-    estring(std::string_view sv) : std::string(sv) { }
+    estring(std::string_view sv, size_type pos = 0, size_type count = npos)
+    {
+        auto sub = sv.substr(pos, count);
+        std::string::assign(sub.data(), sub.size());
+    }
+    using std::string::operator=;
+    using std::string::assign;
+    estring& operator=(std::string_view sv)
+    {
+        std::string::assign(sv.data(), sv.size());
+        return *this;
+    }
+    estring& assign(std::string_view sv, size_type pos = 0, size_type count = npos)
+    {
+        auto sub = sv.substr(pos, count);
+        std::string::assign(sub.data(), sub.size());
+        return *this;
+    }
 
     estring_view view() const
     {
@@ -511,7 +528,8 @@ public:
     }
 
     // using std::string::operator+=;
-    template<typename T>
+    template<typename T, typename = typename std::enable_if<!std::is_base_of<
+        std::string_view, typename std::decay<T>::type>::value>::type>
     estring& operator+=(T&& t) {
         return (estring&)std::string::operator+=(std::forward<T>(t));
     }
@@ -520,14 +538,60 @@ public:
         return append(rhs);
     }
     // using std::string::append;
-    template <typename... Args>
-    estring& append(Args&&... t) {
-        return (estring&)std::string::append(std::forward<Args>(t)...);
+    template <typename T, typename... Args,
+              typename = typename std::enable_if<!std::is_base_of<
+                  std::string_view, typename std::decay<T>::type>::value>::type>
+    estring& append(T&& t, Args&&... args) {
+        return (estring&)std::string::append(std::forward<T>(t),
+                                             std::forward<Args>(args)...);
     }
     estring& append(uint64_t x);
-    estring& append(const std::string_view& sv)
+    estring& append(std::string_view sv, size_type pos = 0, size_type count = npos)
     {
-        return append(sv.data(), sv.size());
+        auto sub = sv.substr(pos, count);
+        std::string::append(sub.data(), sub.size());
+        return *this;
+    }
+
+    using std::string::insert;
+    estring& insert(size_type pos, std::string_view sv)
+    {
+        std::string::insert(pos, sv.data(), sv.size());
+        return *this;
+    }
+    estring& insert(size_type pos, std::string_view sv, size_type pos2,
+                    size_type count = npos)
+    {
+        auto sub = sv.substr(pos2, count);
+        return insert(pos, sub);
+    }
+
+    using std::string::replace;
+    estring& replace(size_type pos, size_type count, std::string_view sv)
+    {
+        std::string::replace(pos, count, sv.data(), sv.size());
+        return *this;
+    }
+    estring& replace(size_type pos, size_type count, std::string_view sv,
+                     size_type pos2, size_type count2 = npos)
+    {
+        auto sub = sv.substr(pos2, count2);
+        return replace(pos, count, sub);
+    }
+
+    using std::string::compare;
+    int compare(std::string_view sv) const
+    {
+        return view().compare(sv);
+    }
+    int compare(size_type pos, size_type count, std::string_view sv) const
+    {
+        return view().substr(pos, count).compare(sv);
+    }
+    int compare(size_type pos, size_type count, std::string_view sv,
+                size_type pos2, size_type count2 = npos) const
+    {
+        return view().substr(pos, count).compare(sv.substr(pos2, count2));
     }
 
     template<typename...Ts>
@@ -535,6 +599,12 @@ public:
     {
         return cat(make_cat_list(xs...));
     }
+
+    template<typename Escaper>
+    struct escape
+    {
+        std::string_view text;
+    };
 
 protected:
     template<typename...Ts>
@@ -597,6 +667,8 @@ protected:
                                                                           { return x; }
     template<typename...Ts>
     static const CatList<Ts...>& cat_item_filter(const CatList<Ts...>& x) { return x; }
+    template<typename Escaper>
+    static escape<Escaper>       cat_item_filter(escape<Escaper> x)       { return x; }
     static std::string_view      cat_item_filter(std::string_view x)      { return x; }
     static uint64_t              cat_item_filter(uint64_t x)              { return x; }
 
@@ -650,6 +722,8 @@ protected:
         using Visitor::operator();
         void operator()(const std::string_view& x) { upper_bound += x.size(); }
         void operator()(uint64_t x)                { upper_bound += 24; }
+        template<typename Escaper>
+        void operator()(const escape<Escaper>& x)  { upper_bound += Escaper::escaped_size(x.text); }
     };
     struct Appender : public Visitor<Appender>
     {
@@ -658,6 +732,8 @@ protected:
         using Visitor::operator();
         void operator()(const std::string_view& x) { _this->append(x); }
         void operator()(uint64_t x)                { _this->append(x); }
+        template<typename Escaper>
+        void operator()(const escape<Escaper>& x)  { Escaper::append(*_this, x.text); }
     };
 };
 
@@ -698,12 +774,26 @@ struct hash<estring> {
 
 namespace photon {
 
-inline char tolower_fast(char c) {
+constexpr inline char tolower_fast(char c) {
     return c + ('a' - 'A') * ('A' <= c && c <= 'Z');
 }
 
-inline char toupper_fast(char c) {
+constexpr inline char toupper_fast(char c) {
     return c - ('a' - 'A') * ('a' <= c && c <= 'z');
+}
+
+constexpr inline uint64_t check_cases(uint64_t x, char a, char z) {
+    uint64_t all_bytes = 0x0101010101010101;
+    uint64_t heptets = x & (0x7f * all_bytes);
+    uint64_t is_ascii = ~x & (0x80 * all_bytes);
+    uint64_t is_gt_Z = heptets + (0x7f - z) * all_bytes;
+    uint64_t is_ge_A = heptets + (0x80 - a) * all_bytes;
+    return (is_ge_A ^ is_gt_Z) & is_ascii;
+}
+
+constexpr inline uint64_t tolower_fast8(uint64_t x) {
+    uint64_t is_upper = check_cases(x, 'A', 'Z');
+    return x | (is_upper >> 2);
 }
 
 // convert string to lower or upper, if len == 0 then len = strlen(in)
@@ -730,6 +820,15 @@ inline estring toupper_fast(std::string_view in) {
 
 // compare 2 strings ignoring cases
 int stricmp_fast(std::string_view a, std::string_view b);
+
+// XML escaping rules for estring::escape. Carriage returns and tabs stay as
+// character references, since XML parsers would otherwise normalize them away.
+struct xml_escaper {
+    static size_t escaped_size(std::string_view text);
+    static void append(estring& out, std::string_view text);
+};
+
+using xml_escaped = estring::escape<xml_escaper>;
 
 } // namespace photon
 

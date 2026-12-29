@@ -87,6 +87,7 @@ public:
 
     ssize_t read(void *buf, size_t count) override;
     ssize_t readv(const struct iovec *iov, int iovcnt) override;
+    ssize_t readv_mutable(struct iovec *iov, int iovcnt) override;
     ssize_t write(const void *buf, size_t count) override;
     ssize_t writev(const struct iovec *iov, int iovcnt) override;
     ssize_t write_stream(IStream *stream, size_t size_limit = -1);
@@ -153,6 +154,7 @@ protected:
 
     friend class HTTPServerImpl;
     friend class ClientImpl;
+    friend class ConnectTunnelDialer;   // sends the CONNECT of a tunnel
 };
 
 class URL;
@@ -209,6 +211,9 @@ public:
         return m_stream;
     }
 protected:
+    // Initialize a per-hop outgoing message from caller configuration. Headers
+    // are composed separately, after route and proxy authentication decisions.
+    int copy_request_line(const Request& source);
     int parse_request_line(Parser &p);
     int parse_start_line(Parser &p) override {
         return parse_request_line(p);
@@ -218,6 +223,7 @@ protected:
     rstring_view16 m_target, m_path, m_query;
     uint16_t m_port = 80;
     bool m_secure = false;
+    friend class ClientImpl;
 };
 
 class Response : public Message {

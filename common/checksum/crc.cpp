@@ -141,7 +141,9 @@ static void crc_init() {
     auto sw32 = std::make_tuple(crc32c_sw, crc32c_series_sw, crc32c_combine_sw, crc32c_combine_series_sw, crc32c_trim_sw); (void)sw32;
 #if defined(__x86_64__)
     __builtin_cpu_init();
-    tie32       = __builtin_cpu_supports("sse4.2") ? hw32 : sw32;
+    // The three-way CRC32C loop uses PCLMULQDQ to combine partial CRCs.
+    tie32 = (__builtin_cpu_supports("sse4.2") &&
+             __builtin_cpu_supports("pclmul")) ? hw32 : sw32;
     auto avx512 = __builtin_cpu_supports("avx512f")  &&
                   __builtin_cpu_supports("avx512dq") &&
                   __builtin_cpu_supports("avx512vl") &&
@@ -216,17 +218,32 @@ inline __attribute__((always_inline)) uint32_t crc32c(uint32_t crc, uint64_t dat
 #endif
 
 // CRC32C hardware instructions for ARM
+//
+// Call the compiler builtins directly instead of going through arm_acle.h:
+// the arm_acle.h shipped with gcc-9 on Ubuntu 18.04 leaks an unclosed
+// extern "C" scope into every C++ file that includes it.
+#ifdef __clang__
+#define PHOTON_CRC32CB __builtin_arm_crc32cb
+#define PHOTON_CRC32CH __builtin_arm_crc32ch
+#define PHOTON_CRC32CW __builtin_arm_crc32cw
+#define PHOTON_CRC32CD __builtin_arm_crc32cd
+#else
+#define PHOTON_CRC32CB __builtin_aarch64_crc32cb
+#define PHOTON_CRC32CH __builtin_aarch64_crc32ch
+#define PHOTON_CRC32CW __builtin_aarch64_crc32cw
+#define PHOTON_CRC32CD __builtin_aarch64_crc32cx
+#endif
 inline __attribute__((always_inline)) uint32_t crc32c(uint32_t crc, uint8_t data) {
-    return __crc32cb(crc, data);
+    return PHOTON_CRC32CB(crc, data);
 }
 inline __attribute__((always_inline)) uint32_t crc32c(uint32_t crc, uint16_t data) {
-    return __crc32ch(crc, data);
+    return PHOTON_CRC32CH(crc, data);
 }
 inline __attribute__((always_inline)) uint32_t crc32c(uint32_t crc, uint32_t data) {
-    return __crc32cw(crc, data);
+    return PHOTON_CRC32CW(crc, data);
 }
 inline __attribute__((always_inline)) uint32_t crc32c(uint32_t crc, uint64_t data) {
-    return __crc32cd(crc, data);
+    return PHOTON_CRC32CD(crc, data);
 }
 
 #else
@@ -713,7 +730,7 @@ v512 fold512(v512 a, v512 b, const v512* c) {
 PHOTON_CRC512_INLINE
 __m128i crc64ecma_hw_big_avx512(const uint8_t*& data, size_t& nbytes, uint64_t crc) {
     assert(nbytes >= 256);
-    v512 crc0 = _mm512_set1_epi64((long long)crc);
+    v512 crc0 = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, (long long)crc);
     auto& ptr = (const v512*&)data;
     auto zmm0 = _mm512_loadu_si512(ptr++); zmm0 ^= crc0;
     auto zmm4 = _mm512_loadu_si512(ptr++);
@@ -767,7 +784,9 @@ uint64_t crc64ecma_hw(const uint8_t *buffer, size_t nbytes, uint64_t crc) {
 // Pop the basic SSE/PCLMUL pragma that was pushed at the beginning of this file
 #if defined(__x86_64__)
 #ifdef __clang__
-// clang attributes can't nest and thus were already popped once more than GCC.
+#ifdef __APPLE__ // otherwise it has been popped before the avx-512 code
+#pragma clang attribute pop
+#endif
 #else // __GNUC__
 #pragma GCC pop_options
 #endif

@@ -17,7 +17,9 @@ limitations under the License.
 #include <photon/thread/thread.h>
 #include <photon/common/alog.h>
 
+#ifdef PHOTON_HAVE_BACKTRACE
 #include <execinfo.h>
+#endif
 #include <sched.h>
 
 extern "C" {
@@ -123,6 +125,7 @@ void env_allocator_destroy(env_allocator *allocator)
 
 void env_stack_trace(void)
 {
+#ifdef PHOTON_HAVE_BACKTRACE
 	void *trace[ENV_TRACE_DEPTH];
 	char **messages = NULL;
 	int i, size;
@@ -134,6 +137,9 @@ void env_stack_trace(void)
 		printf("%s\n", messages[i]);
 	printf("<<<[stack trace]\n");
 	free(messages);
+#else
+	printf("[stack trace] not supported on this platform\n");
+#endif
 }
 
 /* CRC */

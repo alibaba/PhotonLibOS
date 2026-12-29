@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <chrono>
 #include <gflags/gflags.h>
@@ -24,6 +24,10 @@ limitations under the License.
 #include <photon/photon.h>
 #include <photon/common/alog-stdstring.h>
 #include <photon/net/http/server.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <malloc.h>
+#endif
 
 using namespace photon;
 using namespace photon::net;
@@ -36,10 +40,17 @@ static bool stop_flag = false;
 static void stop_handler(int signal) { stop_flag = true; }
 
 int main(int argc, char** argv) {
+#ifdef __linux__
+#ifdef __GLIBC__
+    mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
+    prctl(PR_SET_THP_DISABLE, 1);
+#endif
+
     gflags::ParseCommandLineFlags(&argc, &argv, true);
     photon::init(INIT_EVENT_DEFAULT, INIT_IO_DEFAULT);
     DEFER(photon::fini());
-    set_log_output_level(ALOG_INFO);
+    set_log_output_level(ALOG_DEBUG);
 
     photon::block_all_signal();
     photon::sync_signal(SIGINT, &stop_handler);
@@ -52,16 +63,9 @@ int main(int argc, char** argv) {
     tcpserv->listen();
     DEFER(delete tcpserv);
 
-
     auto http_srv = new_http_server();
     DEFER(delete http_srv);
-    auto fs = fs::new_localfs_adaptor();
-    if (!fs) {
-        LOG_ERRNO_RETURN(0, -1, "error fs");
-    }
-    auto fs_handler = new_fs_handler(fs);
-    DEFER(delete fs_handler);
-    http_srv->add_handler(fs_handler);
+    http_srv->add_handler(new_default_forward_proxy_handler(30 * 1000 * 1000), true);
     tcpserv->set_handler(http_srv->get_connection_handler());
     tcpserv->start_loop();
     while (!stop_flag) {

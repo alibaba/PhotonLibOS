@@ -19,6 +19,9 @@ file(GLOB_RECURSE src_ocf_cache ocf_cache.cpp ocf_namespace.cpp
 add_library(ocf_cache_lib STATIC ${src_ocf_cache})
 target_include_directories(ocf_cache_lib PUBLIC include/ photon_bindings/env/ ../../../include/)
 target_link_libraries(ocf_cache_lib PRIVATE ocf_lib)
+if (PHOTON_HAVE_BACKTRACE)
+    target_compile_definitions(ocf_cache_lib PRIVATE PHOTON_HAVE_BACKTRACE=1)
+endif ()
 
 # if(PHOTON_BUILD_TESTING)
 #   add_subdirectory(test)

@@ -170,20 +170,6 @@ static_assert(
 
 namespace photon {
 
-inline uint64_t check_cases(uint64_t x, char a, char z) {
-    uint64_t all_bytes = 0x0101010101010101;
-    uint64_t heptets = x & (0x7f * all_bytes);
-    uint64_t is_ascii = ~x & (0x80 * all_bytes);
-    uint64_t is_gt_Z = heptets + (0x7f - z) * all_bytes;
-    uint64_t is_ge_A = heptets + (0x80 - a) * all_bytes;
-    return (is_ge_A ^ is_gt_Z) & is_ascii;
-}
-
-inline uint64_t tolower_fast8(uint64_t x) {
-    uint64_t is_upper = check_cases(x, 'A', 'X');
-    return x | (is_upper >> 2);
-}
-
 inline uint64_t toupper_fast8(uint64_t x) {
     uint64_t is_lower = check_cases(x, 'a', 'z');
     return x ^ (is_lower >> 2);
@@ -243,6 +229,42 @@ int stricmp_fast(std::string_view a, std::string_view b) {
         if (auto x = icmp8(&a[len-8], &b[len-8]))
             return spaceship(x);
     return spaceship(a.size() - b.size());
+}
+
+static std::string_view entity(char c) {
+    switch (c) {
+        case '&':  return "&amp;";
+        case '<':  return "&lt;";
+        case '>':  return "&gt;";
+        case '\'': return "&apos;";
+        case '"':  return "&quot;";
+        case '\t': return "&#x9;";
+        case '\n': return "&#xA;";
+        case '\r': return "&#xD;";
+        default:   return {};
+    }
+}
+
+size_t xml_escaper::escaped_size(std::string_view text) {
+    size_t size = text.size();
+    for (char c : text) {
+        auto e = entity(c);
+        if (!e.empty()) size += e.size() - 1;
+    }
+    return size;
+}
+
+void xml_escaper::append(estring& out, std::string_view text) {
+    size_t start = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        auto e = entity(text[i]);
+        if (likely(e.empty())) continue;
+        if (i > start) out.append(text.data() + start, i - start);
+        out.append(e);
+        start = i + 1;
+    }
+    if (likely(start < text.size()))
+        out.append(text.data() + start, text.size() - start);
 }
 
 }
