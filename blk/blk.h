@@ -169,7 +169,13 @@ struct BlkDevInfo {
     uint64_t offered = 0;           // FEATURE_*, effective
     uint64_t negotiated = 0;        // FEATURE_*, effective
 
-    uint8_t sector_size_shift = 9;  // 2^9 = 512 bytes, REQUESTED
+    // 2^9 = 512 bytes ... 2^12 = 4096 bytes, REQUESTED. tcmu sets it through the
+    // backstore's control options, which only newer kernels know: on a kernel that
+    // keeps 512, start() fails with ENOTSUP once it has read the block size back,
+    // so the caller can serve its backend through an aligned adapter and start
+    // again with 512-byte blocks. Any other start() failure keeps its own errno
+    // and is not that signal.
+    uint8_t sector_size_shift = 9;
 
     // REQUESTED, and the one field here a recovery loop cannot do without: a
     // transport that grades its adoption Full validates the registration's
@@ -678,6 +684,13 @@ public:
         char attr[16];              // RECONFIG only: the attribute changed, "dev_size" or
                                     // "dev_config" (the latter carries its new value in
                                     // dev_config and cannot be answered by resize())
+
+        uint8_t sector_size_shift = 9;   // ADDED: the block the backstore presents
+                                    // (2^shift bytes, read from its hw_block_size), for
+                                    // the same BlkDevInfo; start() compares the config
+                                    // against the registration, so a 4 KiB backstore served
+                                    // with the default here would fail with drift. 9 for
+                                    // the other two kinds
     };
 
     // The next event, blocking up to tmo (default: forever). 0 = *out filled,
@@ -687,8 +700,9 @@ public:
 
     // Backstores this HBA created -- ones whose dev_config is its own
     // "<dev_config_prefix><identity>" -- whose tombstone this call finds free:
-    // crash recovery, with the identity as the recovery key. Two reasons keep a
-    // backstore of this HBA out of the result, and they are not alike. The flock
+    // crash recovery, with the identity as the recovery key. Both this scan
+    // and synthesized ADDED events skip registrations without readable, valid
+    // block geometry. A live ADDED fails its enable in that case. The flock
     // attempt fails, which a live server's hold explains in the routine case:
     // skipped silently, because it is routine. Or the tombstone is missing or
     // unopenable by this caller, which devlock_free()'s contract
