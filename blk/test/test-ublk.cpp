@@ -1959,16 +1959,18 @@ TEST_F(UblkTest, shutdown_busy) {
 
 // The child daemon of shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout and
 // its handshake with the parent, in microseconds. The daemon polls /proc/mounts for the
-// disk and, as soon as it is there, creates READY and calls shutdown(); the parent, which
-// is holding the mount all along, waits for READY and keeps the mount for HOLD from then,
-// so the shutdown is attempted against a holder for several times the deadline. When
-// shutdown() returns, READY carries whether it returned 0 with the mount still present,
-// and how many attempts were refused (EBUSY) while it was.
+// disk, starts shutdown() in a thread, and writes READY once an attempt is under way
+// while the disk is mounted -- still running, or refused with EBUSY -- with the number
+// of attempts refused so far; the parent, which is holding the mount all along, waits
+// for READY and keeps the mount for HOLD from then, so the attempt runs against a
+// holder for several times the deadline. When shutdown() has returned, DONE says
+// whether it returned 0 with the mount still present, and the refusals counted.
 static constexpr uint64_t DAEMON_MGMT_TIMEOUT   = 100'000;
 static constexpr uint64_t DAEMON_MOUNT_WAIT     = 15'000'000;
 static constexpr uint64_t DAEMON_HOLD           = 3'000'000;
 static constexpr uint64_t DAEMON_SPAWN_TIMEOUT  = 40'000'000;
 static const char DAEMON_READY[] = "/tmp/photon-blk-ublk-mnt-wait.ready";
+static const char DAEMON_DONE[]  = "/tmp/photon-blk-ublk-mnt-wait.done";
 
 // The daemon of the case below, in a child so that "and then the process exits" is
 // part of the verdict: a deadline on STOP_DEV and DEL_DEV used to answer -EINTR
@@ -2028,33 +2030,54 @@ static int shutdown_daemon_body(const test::ConsumerSuiteChild& c) {
         photon::thread_usleep(50'000);
     if (!mounted())
         return ETIMEDOUT;   // the holder never came: nothing was exercised
-    // The parent holds the mount from this signal for DAEMON_HOLD, so every attempt
-    // below starts while the holder is present.
-    auto report = [](int returned_mounted, int attempts) {
-        int rfd = ::open(DAEMON_READY, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (rfd >= 0) {
+    // shutdown() runs in a thread of its own, so this one can watch it: the parent is
+    // told through READY only once an attempt is under way -- still running, or refused
+    // with EBUSY -- while the mount is there. It keeps the mount for DAEMON_HOLD from
+    // then, so the attempt is made against a holder for several times the deadline.
+    auto write = [](const char* path, int a, int b) {
+        int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
             char buf[32];
-            auto n = snprintf(buf, sizeof(buf), "%d %d\n", returned_mounted, attempts);
-            if (::write(rfd, buf, (size_t)n) < 0) {}
-            ::close(rfd);
+            auto n = snprintf(buf, sizeof(buf), "%d %d\n", a, b);
+            if (::write(fd, buf, (size_t)n) < 0) {}
+            ::close(fd);
         }
     };
-    report(-1, 0);
-    int refused = 0;   // shutdown() attempts refused while the mount was still there
-    for (uint64_t waited = 0; ; waited += 50'000) {
-        if (dev->shutdown() == 0) {
-            report(mounted() ? 1 : 0, refused);
-            return 0;   // the exit that follows is the other half of the verdict
+    std::atomic<int> answer{-2};   // -2 while the attempt runs, else shutdown()'s answer
+    std::atomic<int> refused{0};   // attempts refused with EBUSY while the mount was there
+    auto attempt = [&] {
+        for (uint64_t waited = 0; ; waited += 50'000) {
+            if (dev->shutdown() == 0) {
+                answer = 0;
+                return;
+            }
+            int e = errno;
+            if (e == EBUSY && mounted())
+                refused++;
+            if (e != EBUSY || waited >= 2 * DAEMON_HOLD) {
+                answer = e;
+                return;
+            }
+            photon::thread_usleep(50'000);
         }
-        int e = errno;
-        if (e == EBUSY && mounted())
-            refused++;
-        if (e != EBUSY || waited >= 2 * DAEMON_HOLD) {
-            report(-1, refused);
-            return e;
-        }
-        photon::thread_usleep(50'000);
+    };
+    auto th = photon::thread_create11(attempt);
+    photon::thread_enable_join(th);
+    int inflight = 0;
+    for (uint64_t waited = 0; waited < DAEMON_MOUNT_WAIT && !inflight && !refused; waited += 20'000) {
+        photon::thread_usleep(20'000);
+        if (answer == -2 && mounted())
+            inflight = 1;
     }
+    write(DAEMON_READY, inflight, refused);
+    photon::thread_join((photon::join_handle*)th);
+    // DONE tells whether shutdown() returned 0 with the mount still present
+    write(DAEMON_DONE, answer == 0 ? (mounted() ? 1 : 0) : -1, refused);
+    if (answer != 0)
+        return answer;
+    if (!inflight && !refused)
+        return ETIMEDOUT;   // the holder was not there for any attempt: nothing was exercised
+    return 0;   // the exit that follows is the other half of the verdict
 }
 
 // STOP_DEV and DEL_DEV are issued without a deadline, and this is what that buys: the
@@ -2097,6 +2120,7 @@ TEST_F(UblkTest, shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout) {
     bool attempt_seen = false;
     uint64_t mounted_after = 0, released_after = 0;
     ::unlink(DAEMON_READY);
+    ::unlink(DAEMON_DONE);
     test::run_off_vcpu([&] {
         auto t0 = std::chrono::steady_clock::now();
         auto us = [&] {
@@ -2135,13 +2159,18 @@ TEST_F(UblkTest, shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout) {
         mounted_after = us();
         LOG_INFO("the holder is set up after ` us", mounted_after);
         if (rc == -1) {
-            // the daemon signals READY once it has seen the mount and is about to call
-            // shutdown(); the hold starts there, so the attempt meets the holder. The
-            // daemon gives up waiting for the mount after DAEMON_MOUNT_WAIT.
+            // The daemon writes READY once a shutdown() attempt is under way while the
+            // mount is there; the hold starts there, so the attempt meets the holder.
+            // The daemon gives up waiting for the mount after DAEMON_MOUNT_WAIT.
             struct timespec wait{0, 50 * 1000 * 1000};
             for (int i = 0; i < 400 && ::access(DAEMON_READY, F_OK) != 0; i++)
                 ::nanosleep(&wait, nullptr);
-            attempt_seen = ::access(DAEMON_READY, F_OK) == 0;
+            int inflight = 0, refused = 0;
+            if (FILE* f = ::fopen(DAEMON_READY, "r")) {
+                attempt_seen = ::fscanf(f, "%d %d", &inflight, &refused) == 2 &&
+                               (inflight == 1 || refused > 0);
+                ::fclose(f);
+            }
             // the holder, well past the deadline
             struct timespec hold{DAEMON_HOLD / 1000000, (long)(DAEMON_HOLD % 1000000) * 1000};
             ::nanosleep(&hold, nullptr);
@@ -2161,14 +2190,15 @@ TEST_F(UblkTest, shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout) {
         daemon.join();
     });
     DEFER(::rmdir(MNT));
-    // READY as the daemon left it: -1 when shutdown() never returned 0, else whether it
+    // DONE as the daemon left it: -1 when shutdown() never returned 0, else whether it
     // did so with the mount still present; then the attempts refused while mounted
     int returned_mounted = -2, refused = -1;
-    if (FILE* f = ::fopen(DAEMON_READY, "r")) {
+    if (FILE* f = ::fopen(DAEMON_DONE, "r")) {
         if (::fscanf(f, "%d %d", &returned_mounted, &refused) != 2)
             returned_mounted = -2;
         ::fclose(f);
     }
+    ::unlink(DAEMON_DONE);
     ::unlink(DAEMON_READY);
     if (rc == -2) {
         // the holder is what could not be set up: the daemon then never saw the mount,
@@ -2184,10 +2214,11 @@ TEST_F(UblkTest, shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout) {
     EXPECT_TRUE(res.reaped);
     EXPECT_EQ(0, res.status) << "shutdown() answered errno " << res.child_errno;
     EXPECT_NE(0, ::access(cdev.c_str(), F_OK));
-    // The attempt met the holder: the daemon signalled READY before calling shutdown(),
-    // and the mount was kept for DAEMON_HOLD after that. Without the signal the daemon
-    // may have shut an unheld device down, which exercises nothing.
-    EXPECT_TRUE(attempt_seen) << "the daemon never reached shutdown() while the disk was mounted";
+    // The attempt met the holder: READY says a shutdown() attempt was running, or had
+    // been refused, while the disk was mounted, and the mount was kept for DAEMON_HOLD
+    // from then. Without that the daemon may have shut an unheld device down, which
+    // exercises nothing.
+    EXPECT_TRUE(attempt_seen) << "no shutdown() attempt was seen while the disk was mounted";
     EXPECT_NE(-2, returned_mounted) << "the daemon left no report";
     // With the deadline, shutdown() answered while the kernel went on waiting for the
     // holder. A shutdown() that returns 0 with the disk still mounted has not waited.
