@@ -2248,13 +2248,17 @@ struct TcmuDeviceImpl : IBlkDevice {
         // LUN that an earlier run left and detach() kept for this restart were here
         // before it, and a failed restart must leave them exactly as detach() did
         // -- in place, and still tracked here, for a later start() or shutdown()
-        // to handle. The registration's presence is read from configfs under the
-        // claim -- the same read that decides between adopting and creating, so
-        // the two cannot disagree -- not from `created`: that flag only says
-        // whether some run of this object made the registration, and a restart
-        // that got past validate_existing() clears it while the registration stays.
-        bool registration_kept = false;
-        const bool lun_kept = lun_attached;
+        // to handle. Both are read from configfs under the claim, not from this
+        // object's flags: `created` only says whether some run of this object made
+        // the registration, and a restart that got past validate_existing() clears
+        // it while the registration stays; `lun_attached` only says that some run
+        // attached a LUN, and after detach() another server may have adopted the
+        // device and shut it down, taking the LUN with it, while the flag stays --
+        // so a restart that then rebuilds the LUN and fails part-way must undo its
+        // own work rather than keep it as if it had been there. The registration's
+        // read is the same one that decides between adopting and creating, so the
+        // two cannot disagree.
+        bool registration_kept = false, lun_kept = false;
         bool ok = false, claimed = false;
         link.starting = true;   // an ADDED arriving from here on is ours to answer
         // One may also have arrived BEFORE this start(): detach() keeps the
@@ -2287,6 +2291,9 @@ struct TcmuDeviceImpl : IBlkDevice {
         }
         claimed = true;
         registration_kept = path_exists(bs_path);
+        char lun_link[512];   // <lb_path>/tpgt_1/lun/lun_0/<bs_name>, as attach_lun() builds it
+        snprintf(lun_link, sizeof(lun_link), "%s/tpgt_1/lun/lun_0/%s", lb_path, bs_name);
+        lun_kept = path_exists(lun_link);
 
         if (registration_kept) {
             if (validate_existing() < 0)
