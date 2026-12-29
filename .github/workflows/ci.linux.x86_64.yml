@@ -49,6 +49,11 @@ jobs:
                          -D PHOTON_ENABLE_KCP=ON          \
                          -D PHOTON_ENABLE_EXTFS=ON
           cmake --build build -j $(nproc)
+      # The fuse adaptor is compiled by every gcc in the matrix but mounted by none
+      # of the ctest suites (simplefuse is NO_REGISTER), so mount it here.
+      - name: Test fuse (simplefuse)
+        timeout-minutes: 10
+        run: sh fs/test/run-simplefuse.sh build/output/simplefuse
       - name: Test epoll
         timeout-minutes: 60
         run: |

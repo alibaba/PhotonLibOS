@@ -45,12 +45,15 @@ limitations under the License.
 #include <photon/thread/thread-local.h>
 #include <photon/thread/thread-pool.h>
 #include <photon/common/event-loop.h>
+#ifdef __linux__
 #include <photon/io/iouring-wrapper.h>
+#endif
 
 namespace photon {
 namespace fs {
 
 #if FUSE_USE_VERSION >= 30
+#ifdef __linux__
 struct fuse_pipe {
     size_t size;
     int pipefd[2] = {-1, -1};
@@ -169,6 +172,7 @@ int fuse_session_receive_splice(
         struct fuse_pipe *iopipe) {
     return fuse_session_receive_splice(se, buf, iopipe, fuse_session_fd(se));
 }
+#endif
 
 int fuse_session_receive_fd(
         struct fuse_session *se,
@@ -218,6 +222,7 @@ restart:
     return res;
 }
 
+#ifdef __linux__
 int fuse_session_receive_uring_splice(struct fuse_session *se, struct fuse_buf *buf,
         int fd, struct fuse_pipe *iopipe, CascadingEventEngine *cee) {
 
@@ -272,6 +277,7 @@ int fuse_session_receive_uring_splice(struct fuse_session *se, struct fuse_buf *
     return res;
 }
 #endif
+#endif
 
 class EPollSessionLoop : public FuseSessionLoop {
 private:
@@ -283,7 +289,9 @@ private:
     IdentityPool<void, 32> bufpool;
 #else
     IdentityPool<struct fuse_buf, 32> bufpool;
+#ifdef __linux__
     IdentityPool<struct fuse_pipe, 32> pipepool;
+#endif
 #endif
     ThreadPool<32> threadpool;
     EventLoop *loop;
@@ -324,6 +332,7 @@ private:
         DEFER({
             obj->bufpool.put(pfbuf);
         });
+#ifdef __linux__
         if (!obj->args_.force_splice_read)
             res = fuse_session_receive_buf(obj->se, pfbuf);
         else {
@@ -334,6 +343,9 @@ private:
             });
             res = fuse_session_receive_splice(obj->se, pfbuf, pfpipe);
         }
+#else
+        res = fuse_session_receive_buf(obj->se, pfbuf);
+#endif
 #endif
         DEFER({
             if (--obj->ref == 0) obj->cond.notify_all();
@@ -434,7 +446,7 @@ FuseSessionLoop* new_epoll_session_loop(struct fuse_session *se, loop_args args)
 }
 
 
-#if FUSE_USE_VERSION >= FUSE_MAKE_VERSION(3, 0)
+#if FUSE_LINUX_SESSION_LOOPS
 
 #define FUSE_DEV_IOC_MAGIC  229
 #define FUSE_DEV_IOC_CLONE  _IOR(FUSE_DEV_IOC_MAGIC, 0, uint32_t)

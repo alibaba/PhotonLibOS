@@ -256,7 +256,7 @@ static int _run_fuse(int argc, char *argv[],
         return ret;
 
     struct fuse_session *se = fh.se;
-#if FUSE_USE_VERSION >= FUSE_MAKE_VERSION(3, 13)
+#if FUSE_LINUX_SESSION_LOOPS
     if (fh.looptype == FUSE_SESSION_LOOP_SYNC) {
         set_sync_custom_io(se);
     } else if (fh.looptype == FUSE_SESSION_LOOP_IOURING_CASCADING) {
@@ -271,7 +271,11 @@ static int _run_fuse(int argc, char *argv[],
         std::vector<std::thread> ths;
         for (int i = 0; i < fh.threads; ++i) {
           ths.emplace_back(std::thread([&]() {
+#ifdef __linux__
               init(INIT_EVENT_EPOLL, INIT_IO_LIBAIO);
+#else
+              init(INIT_EVENT_KQUEUE, INIT_IO_DEFAULT);
+#endif
               DEFER(fini());
               if (fuse_session_loop_mpt(se, fh) != 0) ret = -1;
           }));

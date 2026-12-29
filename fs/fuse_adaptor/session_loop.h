@@ -26,7 +26,9 @@ limitations under the License.
 #include <fuse.h>
 #endif
 
+#ifdef __linux__
 #include <liburing.h>
+#endif
 
 namespace photon {
 namespace fs {
@@ -44,6 +46,14 @@ const uint64_t FUSE_SESSION_LOOP_DEFAULT = FUSE_SESSION_LOOP_EPOLL |
                                            FUSE_SESSION_LOOP_IOURING;
 #undef SHIFT
 
+// The sync loop clones /dev/fuse with a Linux ioctl and the iouring loop needs
+// io_uring; elsewhere only the event-loop based loop is available.
+#if defined(__linux__) && FUSE_USE_VERSION >= FUSE_MAKE_VERSION(3, 13)
+#define FUSE_LINUX_SESSION_LOOPS 1
+#else
+#define FUSE_LINUX_SESSION_LOOPS 0
+#endif
+
 struct loop_args {
     uint64_t looptype = FUSE_SESSION_LOOP_EPOLL;
     bool force_splice_read = false;
@@ -57,14 +67,16 @@ public:
     virtual void run() = 0;
 };
 
+#if FUSE_LINUX_SESSION_LOOPS
 int set_sync_custom_io(struct fuse_session *);
 int set_iouring_custom_io(struct fuse_session *);
+#endif
 
 #define DECLARE_SESSION_LOOP(name)  \
 FuseSessionLoop *new_##name##_session_loop(struct fuse_session *, loop_args = {})
 
 DECLARE_SESSION_LOOP(epoll);
-#if FUSE_USE_VERSION >= FUSE_MAKE_VERSION(3, 13)
+#if FUSE_LINUX_SESSION_LOOPS
 DECLARE_SESSION_LOOP(sync);
 DECLARE_SESSION_LOOP(iouring);
 #endif
@@ -73,7 +85,7 @@ inline FuseSessionLoop *
 new_session_loop(struct fuse_session *se, loop_args args = {}) {
     switch (args.looptype) {
 // The API function `fuse_session_custom_io` was introduced in version 3.13.0
-#if FUSE_USE_VERSION >= FUSE_MAKE_VERSION(3, 13)
+#if FUSE_LINUX_SESSION_LOOPS
         case FUSE_SESSION_LOOP_SYNC:
             return new_sync_session_loop(se, args);
         case FUSE_SESSION_LOOP_IOURING_CASCADING:
