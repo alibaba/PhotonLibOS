@@ -51,6 +51,7 @@ limitations under the License.
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +61,12 @@ limitations under the License.
 
 namespace photon {
 namespace blk {
+
+// wait_for_event writes to caller-provided storage. Keep the original offsets
+// and size, using the spare bytes after attr for the new block geometry.
+static_assert(offsetof(TcmuHBA::Event, dev_id) == 8, "TCMU event dev_id moved");
+static_assert(offsetof(TcmuHBA::Event, bs_name) == 14, "TCMU event name moved");
+static_assert(sizeof(TcmuHBA::Event) == 608, "TCMU event grew");
 
 // The namespaces this suite claims: its configfs HBA directory (and a second one
 // for the two-instance test), the ownership tag written into dev_config, and the
@@ -879,6 +886,57 @@ TEST_F(TcmuTest, block_size_4k) {
     for (size_t i = 0; i < IO_LEN; i++)
         wbuf[i] = (char)(i * 7 + 3);
     EXPECT_EQ(0, device_io(sd, wbuf, /*verify_backend=*/true));
+
+    ASSERT_EQ(0, dev->detach(true));
+    bool found = false;
+    for (const auto& info : sys->list_orphans()) {
+        if (info.identity == TEST_IDENTITY) {
+            found = true;
+            EXPECT_EQ(12, info.sector_size_shift);
+        }
+    }
+    ASSERT_TRUE(found);
+    EXPECT_EQ(0, dev->start(file));
+}
+
+// A fresh object that never passed validation has no registration to shut
+// down. In particular it must not re-open the ring with a returned backend,
+// or remove the detached owner's LUN when the attempt is destroyed.
+TEST_F(TcmuTest, failed_first_adoption_leaves_shutdown_to_the_owner) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto owner = sys->new_device(cfg);
+    ASSERT_NE(nullptr, owner);
+    DEFER(delete owner);
+    ASSERT_EQ(0, owner->start(file));
+    ASSERT_EQ(0, owner->detach(true));
+    std::string lun = std::string(LB_PATH) + "/tpgt_1/lun/lun_0/" + TEST_IDENTITY;
+    ASSERT_EQ(0, ::access(lun.c_str(), F_OK));
+
+    // Independent registry, same configfs and device lock (as in another daemon).
+    auto peer = new_tcmu_hba(SUITE_SUBTYPE, DEV_CONFIG_PREFIX, SUITE_LOCKS);
+    ASSERT_NE(nullptr, peer);
+    DEFER(delete peer);
+    cfg.info.sector_size_shift = 12;   // owner registered 512-byte blocks
+    {
+        std::atomic<int> destroyed{0};
+        auto adopter = peer->new_device(cfg);
+        ASSERT_NE(nullptr, adopter);
+        DEFER(delete adopter);
+        auto bk = new test::CountingFile(file, &destroyed);
+        ASSERT_EQ(-1, adopter->start(bk, /*ownership=*/true));
+        EXPECT_EQ(EINVAL, errno);
+        ASSERT_EQ(0, destroyed.load());
+        delete bk;
+        EXPECT_EQ(0, adopter->shutdown());
+        EXPECT_EQ(0, adopter->shutdown());
+    }
+    EXPECT_TRUE(lock_free(TEST_IDENTITY));
+    EXPECT_EQ(0, ::access(BS_PATH, F_OK));
+    EXPECT_EQ(0, ::access(lun.c_str(), F_OK));
+    EXPECT_EQ(0, owner->shutdown());
+    EXPECT_NE(0, ::access(BS_PATH, F_OK));
+    EXPECT_NE(0, ::access(lun.c_str(), F_OK));
 }
 
 // A failed restart after detach() must leave what detach() kept. detach()
@@ -4417,7 +4475,7 @@ static int tcmu_crash_child(const test::ConsumerSuiteChild& c) {
     BlkDevInfo info;
     info.identity = TEST_IDENTITY;
     info.size = IMG_SIZE;
-    info.sector_size_shift = 9;   // tcmu is always a 512-byte sector
+    info.sector_size_shift = 9;   // the crash fixture uses 512-byte blocks
     info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
     TcmuHBA::Config cfg(info);
     cfg.loopback_lun = true;

@@ -328,12 +328,13 @@ static inline void put_be64(uint8_t* p, uint64_t v) { *(uint64_t*)p = __builtin_
 static int cfg_write(const char* path, const char* val) {
     int fd = ::open(path, O_WRONLY);
     if (fd < 0)
-        LOG_ERRNO_RETURN(0, -1, "failed to open configfs ` for write", path);
+        LOG_ERROR_RETURN(0, -1, "failed to open configfs ` for write, ", path, ERRNO());
     size_t len = strlen(val);
     ssize_t n = ::write(fd, val, len);
+    int err = errno;
     ::close(fd);
     if (n < 0)
-        LOG_ERRNO_RETURN(0, -1, "failed to write configfs `", path);
+        LOG_ERROR_RETURN(err, -1, "failed to write configfs `, ", path, ERRNO(err));
     if (n != (ssize_t)len)
         LOG_ERROR_RETURN(EIO, -1, "short write to configfs `, wrote ` of `", path, n, len);
     return 0;
@@ -360,11 +361,12 @@ static int cfg_write_u64(const char* path, uint64_t v) {
 static int cfg_read(const char* path, char* buf, size_t n) {
     int fd = ::open(path, O_RDONLY);
     if (fd < 0)
-        LOG_ERRNO_RETURN(0, -1, "failed to open ` for read", path);
+        LOG_ERROR_RETURN(0, -1, "failed to open ` for read, ", path, ERRNO());
     ssize_t r = ::read(fd, buf, n - 1);
+    int err = errno;
     ::close(fd);
     if (r < 0)
-        LOG_ERRNO_RETURN(0, -1, "failed to read `", path);
+        LOG_ERROR_RETURN(err, -1, "failed to read `, ", path, ERRNO(err));
     if ((size_t)r >= n)
         LOG_ERROR_RETURN(ENOBUFS, -1, "no enough buffer");
     // strip a trailing newline
@@ -378,21 +380,19 @@ static uint64_t cfg_read_u64(const char* path, uint64_t dflt) {
     if (cfg_read(path, b, sizeof(b)) < 0) return dflt;
     return strtoull(b, nullptr, 0);
 }
-// the block size a backstore presents, from its hw_block_size attrib: 0 before
-// enable, then 512 unless the control options set another one. A failed read is
-// an error rather than a value: both callers compare the result against the
-// block they asked for and act on the mismatch, so an unseen attrib must not
-// pass for 512.
+// Only enabled registrations have usable block geometry. Never invent a
+// 512-byte block when configfs failed to supply one, including during discovery.
 static int cfg_read_block_size(const char* bs_path, uint64_t* out) {
     char p[PATH_MAX], b[64];
     snprintf(p, sizeof(p), "%s/attrib/hw_block_size", bs_path);
     if (cfg_read(p, b, sizeof(b)) < 0)
         return -1;
-    *out = strtoull(b, nullptr, 0);
+    char* end = nullptr;
+    uint64_t block = strtoull(b, &end, 10);
+    if (*end || block < 512 || block > 4096 || (block & (block - 1)))
+        LOG_ERROR_RETURN(EIO, -1, "invalid hw_block_size at `: ", p, b);
+    *out = block;
     return 0;
-}
-static uint8_t block_size_shift(uint64_t block) {
-    return (uint8_t)(block ? __builtin_ctzll(block) : 9);
 }
 static int cfg_mkdir(const char* path) {
     if (::mkdir(path, 0755) == 0 || errno == EEXIST) return 0;
@@ -1011,6 +1011,12 @@ struct TcmuServer {
     void emulate(uint8_t* cdb, struct iovec* iov, uint32_t iov_cnt, size_t data_len,
                  tcmu_cmd_entry* ent) {
         photon::thread_yield();  // don't hog the pump (overlaybd idiom)
+        // A failed restart returned its backend to the caller. A detached
+        // device may still need a pump to answer commands during LUN removal.
+        if (!backend) {
+            set_sense(ent, SK_ABORTED_COMMAND, ASC_INTERNAL_ERROR, 0);
+            return;
+        }
         // one-shot UNIT ATTENTION "capacity data has changed" after resize();
         // the initiator's retry path re-reads the device (it issues READ
         // CAPACITY again). INQUIRY and REQUEST SENSE must complete normally
@@ -2229,15 +2235,18 @@ struct TcmuDeviceImpl : IBlkDevice {
         // and detach() is not one of its release points; it does not oblige a caller
         // to hand back a different object. nbd, vduse and vhost-user guard this way
         // already. A FAILED start() still hands the backend back to the caller,
-        // because rollback() drops backend and own_backend without deleting.
+        // because the failure path drops backend and own_backend without deleting.
         if (own_backend && backend && backend != bk)
             release_backend();
 
+        // Only a device that served this registration before detach() can
+        // still owe it a shutdown. Deriving a path for a first attempt gives
+        // us no right to tear down a registration we could not adopt.
+        const bool detached = bs_path[0] != '\0';
         backend = bk;
         own_backend = ownership;
-        // bs_name and the registry entry are the ctor's (identity is fixed at
-        // construction); these paths are cleared by rollback(), so re-derive them
-        // empty unless loopback_lun, and then lb_path is never opened
+        // Re-derive the configfs paths for each attempt. With loopback_lun
+        // disabled wwn is empty and lb_path is never opened.
         snprintf(wwn, sizeof(wwn), "%s", cfg.loopback_wwn.c_str());   // bounded by validate()
         snprintf(bs_path, sizeof(bs_path), "%s/core/%s/%s", TARGET_ROOT, hba, bs_name);
         snprintf(lb_path, sizeof(lb_path), "%s/loopback/%s", TARGET_ROOT, wwn);
@@ -2271,8 +2280,20 @@ struct TcmuDeviceImpl : IBlkDevice {
         DEFER({
             int e = errno;
             link.starting = false;
-            if (!ok && claimed)
-                rollback(registration_kept, lun_kept);
+            if (!ok) {
+                if (claimed)
+                    rollback(registration_kept, lun_kept);
+                if (!detached || (claimed && !registration_kept)) {
+                    bs_path[0] = '\0';
+                    node_path[0] = '\0';
+                    lun_attached = false;
+                    created = false;
+                }
+                // Even a failure before server.start() can leave the old
+                // session's pointer here. The caller can free bk immediately.
+                server.backend = backend = nullptr;
+                own_backend = false;
+            }
             // answer the operator's blocked `echo 1 > enable` if the HBA handed
             // this device an ADDED: 0 only now that the ring is served, else the
             // failure errno so the operator's write fails with it
@@ -2281,19 +2302,15 @@ struct TcmuDeviceImpl : IBlkDevice {
             errno = e;
         });
 
-        // Without the claim nothing below runs and nothing is undone: its holder
-        // owns the registration as it stands. The backend goes back to the caller
-        // as after any failed start(); rollback() does that for the other exits.
-        if (acquire_lock() < 0) {
-            backend = nullptr;
-            own_backend = false;
+        if (acquire_lock() < 0)
             return -1;
-        }
         claimed = true;
         registration_kept = path_exists(bs_path);
         char lun_link[512];   // <lb_path>/tpgt_1/lun/lun_0/<bs_name>, as attach_lun() builds it
         snprintf(lun_link, sizeof(lun_link), "%s/tpgt_1/lun/lun_0/%s", lb_path, bs_name);
-        lun_kept = path_exists(lun_link);
+        lun_kept = cfg.loopback_lun && path_exists(lun_link);
+        lun_attached = lun_kept;
+        created = false;
 
         if (registration_kept) {
             if (validate_existing() < 0)
@@ -2309,8 +2326,8 @@ struct TcmuDeviceImpl : IBlkDevice {
         // case, so ENOTSUP is raised here and nowhere before.
         uint64_t block = 0;
         if (cfg_read_block_size(bs_path, &block) < 0)
-            LOG_ERROR_RETURN(EIO, -1, "cannot read the block size the kernel took for `", bs_path);
-        server.block_size = block ? (uint32_t)block : 512;
+            return -1;
+        server.block_size = (uint32_t)block;
         if (server.block_size != (1ul << cfg.info.sector_size_shift))
             LOG_ERROR_RETURN(ENOTSUP, -1, "this kernel keeps the tcmu block at ` bytes and cannot present `; serve the backend through an aligned adapter and ask for 512-byte blocks", server.block_size, 1ul << cfg.info.sector_size_shift);
         server.dev_size = cfg.info.size;
@@ -2825,10 +2842,8 @@ struct TcmuDeviceImpl : IBlkDevice {
 
     // ----- rollback: unwind to the virgin state so start() is retryable -----
 
-    // Undoes a failed start()'s own work. Whatever was there before the attempt
-    // -- a registration and LUN kept across detach(), per the keep_* flags start()
-    // passes -- is neither torn down nor forgotten: it stays in place with the
-    // flags that let a later start() or shutdown() find it.
+    // Undo only this attempt's work. start() decides whether the existing
+    // registration belongs to this object once the pump has been stopped.
     void rollback(bool keep_registration, bool keep_lun) {
         if (lun_attached && !keep_lun)
             detach_lun();
@@ -2841,15 +2856,6 @@ struct TcmuDeviceImpl : IBlkDevice {
         if (created && !keep_registration)
             destroy_backstore();
         release_lock();
-        if (!keep_registration) {
-            created = false;
-            bs_path[0] = '\0';
-        }
-        // virgin state includes backend ownership: a failed start leaves the
-        // backend with the caller (else the destructor and the caller's own
-        // cleanup would both delete it)
-        backend = nullptr;
-        own_backend = false;
     }
 };
 
@@ -3007,8 +3013,10 @@ struct TcmuHBAImpl : TcmuHBA {
             info.identity = identity;
             snprintf(p, sizeof(p), "%s/dev_size", ap);
             info.size = cfg_read_u64(p, 0);
-            snprintf(p, sizeof(p), "%s/hw_block_size", ap);
-            info.sector_size_shift = block_size_shift(cfg_read_u64(p, 512));
+            uint64_t block;
+            if (cfg_read_block_size(bs, &block) < 0)
+                continue;
+            info.sector_size_shift = (uint8_t)__builtin_ctzll(block);
             info.features = 0;
             // read_only stays at its DEFAULT (false) because there is nothing here to
             // read it from. tcmu's write-protect is TcmuServer::read_only: start()
@@ -3591,8 +3599,13 @@ struct TcmuHBAImpl : TcmuHBA {
         // the block the registration presents, so the BlkDevInfo built from the
         // event asks for the same one; a device that guessed 512 would fail
         // start() with drift on a 4 KiB backstore
-        snprintf(p, sizeof(p), "%s/core/%s/%s/attrib/hw_block_size", TARGET_ROOT, subtype, bs);
-        ev.sector_size_shift = block_size_shift(cfg_read_u64(p, 512));
+        snprintf(p, sizeof(p), "%s/core/%s/%s", TARGET_ROOT, subtype, bs);
+        uint64_t block;
+        if (cfg_read_block_size(p, &block) < 0) {
+            reply_done(rsk, fam, TCMU_CMD_ADDED_DEVICE_DONE, dev_id, -errno);
+            return;
+        }
+        ev.sector_size_shift = (uint8_t)__builtin_ctzll(block);
         // Arm the hand-over BEFORE queueing: the consumer runs on another vcpu and
         // may call new_device() the instant the event is delivered, and this
         // dev_id exists nowhere else for it to be learned from.
@@ -3752,8 +3765,10 @@ struct TcmuHBAImpl : TcmuHBA {
             snprintf(ev.dev_config, sizeof(ev.dev_config), "%s", dc);
             snprintf(p, sizeof(p), "%s/attrib/dev_size", bs_path);
             ev.size = cfg_read_u64(p, 0);
-            snprintf(p, sizeof(p), "%s/attrib/hw_block_size", bs_path);
-            ev.sector_size_shift = block_size_shift(cfg_read_u64(p, 512));
+            uint64_t block;
+            if (cfg_read_block_size(bs_path, &block) < 0)
+                continue;
+            ev.sector_size_shift = (uint8_t)__builtin_ctzll(block);
             if (TcmuUio::find(hbanum, e->d_name, node, sizeof(node)) == 0)
                 snprintf(ev.uio_node, sizeof(ev.uio_node), "%s", node);
             queue(ev);
