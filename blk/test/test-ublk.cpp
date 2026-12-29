@@ -2062,6 +2062,8 @@ static int shutdown_daemon_body(const test::ConsumerSuiteChild& c) {
         }
     };
     auto th = photon::thread_create11(attempt);
+    if (!th)
+        return ENOMEM;
     photon::thread_enable_join(th);
     int inflight = 0;
     for (uint64_t waited = 0; waited < DAEMON_MOUNT_WAIT && !inflight && !refused; waited += 20'000) {
