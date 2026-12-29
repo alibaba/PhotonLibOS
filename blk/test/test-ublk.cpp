@@ -46,6 +46,7 @@ limitations under the License.
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -58,6 +59,7 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <dirent.h>
@@ -524,9 +526,14 @@ public:
                 return failed("the device has no node", 0);
             if (dev->detach(true) < 0)
                 return failed("detach()", errno);
-            cached = listed_as_orphan(ctl, id) ? 1 : 0;
+            if (listed_as_orphan(ctl, id))
+                return cached = 1;
         }
-        return cached;
+        // An empty list can also mean the scan failed. Require a positive
+        // observation after the daemon task exits before caching this result.
+        if (!listed_as_orphan(ctl, id))
+            return failed("orphan discovery after pool exit", 0);
+        return cached = 0;
     }
     std::string quiesce_probe_failure;
 
@@ -1521,11 +1528,7 @@ TEST_F(UblkTest, destroy_orphan_refuses_a_live_device) {
     for (auto& i : ctl->list_orphans())
         EXPECT_NE(sid, i.identity);
 
-    // A BlkDevInfo from an EARLIER scan: the record can predate this server
-    // taking the dev_id over, which is the window the claim closes. DEL_DEV is
-    // unconditional -- no EBUSY, no state check -- so unlike tcmu there is no
-    // second gate here to mask a missing flock check: without the claim this call
-    // would really destroy a live device.
+    // A record from an earlier scan can predate this server taking over.
     BlkDevInfo stale;
     stale.identity = sid;
     stale.size = IMG_SIZE;
@@ -1535,6 +1538,21 @@ TEST_F(UblkTest, destroy_orphan_refuses_a_live_device) {
     int e = errno;
     EXPECT_EQ(-1, rc);
     EXPECT_EQ(EBUSY, e) << "a live device must be refused, not destroyed";
+
+    // Exercise the state check independently of the flock. Give the
+    // controller a free claim while the kernel still reports our device LIVE.
+    char dir[] = "/tmp/photon-ublk-claim-XXXXXX";
+    ASSERT_NE(nullptr, ::mkdtemp(dir));
+    DEFER(::rmdir(dir));
+    auto other = new_ublk_controller(dir);
+    ASSERT_NE(nullptr, other);
+    DEFER(delete other);
+    std::string claim = std::string(dir) + "/ublk-" + sid + ".lock";
+    DEFER(::unlink(claim.c_str()));
+    errno = 0;
+    EXPECT_EQ(-1, other->destroy_orphan(stale));
+    EXPECT_EQ(EBUSY, errno);
+    EXPECT_EQ(0, ::access(claim.c_str(), F_OK));
 
     // nothing was torn down, and the proof is that it still works: one real I/O
     // through the node, verified against the backend image
@@ -1957,40 +1975,64 @@ TEST_F(UblkTest, shutdown_busy) {
     EXPECT_NE(0, ::access(node.c_str(), F_OK));
 }
 
-// The child daemon of shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout and
-// its handshake with the parent, in microseconds. The daemon polls /proc/mounts for the
-// disk, starts shutdown() in a thread, and writes READY once an attempt is under way
-// while the disk is mounted -- still running, or refused with EBUSY -- with the number
-// of attempts refused so far; the parent, which is holding the mount all along, waits
-// for READY and keeps the mount for HOLD from then, so the attempt runs against a
-// holder for several times the deadline. When shutdown() has returned, DONE says
-// whether it returned 0 with the mount still present, and the refusals counted.
-static constexpr uint64_t DAEMON_MGMT_TIMEOUT   = 100'000;
-static constexpr uint64_t DAEMON_MOUNT_WAIT     = 15'000'000;
-static constexpr uint64_t DAEMON_HOLD           = 3'000'000;
-static constexpr uint64_t DAEMON_SPAWN_TIMEOUT  = 40'000'000;
-static const char DAEMON_READY[] = "/tmp/photon-blk-ublk-mnt-wait.ready";
-static const char DAEMON_DONE[]  = "/tmp/photon-blk-ublk-mnt-wait.done";
+// The daemon and the holder share one mapping across exec. Only the daemon
+// knows which id START_DEV acquired. Only the holder knows when mount succeeded
+// and when it began the successful umount. CLOCK_MONOTONIC is common to both.
+static constexpr uint64_t DAEMON_MGMT_TIMEOUT  = 100'000;
+static constexpr uint64_t DAEMON_MOUNT_WAIT    = 15'000'000;
+static constexpr uint64_t DAEMON_HOLD          = 3'000'000;
+static constexpr uint64_t DAEMON_SPAWN_TIMEOUT = 40'000'000;
 
-// The daemon of the case below, in a child so that "and then the process exits" is
-// part of the verdict: a deadline on STOP_DEV and DEL_DEV used to answer -EINTR
-// while the kernel went on running the command, and a daemon that trusted that
-// answer hung at exit and survived SIGKILL. argv[4] is the dev_id, argv[5] the
-// mgmt_timeout in microseconds, and the node path is last. Starts the device,
-// waits for the parent to mount the disk, then calls shutdown() until it succeeds.
-// Never seeing the mount is ETIMEDOUT: nothing would have been exercised. EBUSY is
-// retried, being the refusal a kernel with TRY_STOP_DEV answers for as long as the
-// disk is mounted; every other answer is the verdict, the deadline's included.
+struct ShutdownHandshake {
+    std::atomic<uint32_t> dev_id{UINT32_MAX};
+    std::atomic<bool> mounted{false};
+    std::atomic<bool> ready{false};
+    std::atomic<int> refused{0};
+    std::atomic<uint64_t> completed{0};
+    uint64_t release = 0;   // holder only
+
+    static uint64_t now_ns() {
+        struct timespec ts;
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    }
+
+    void record_success() { completed = now_ns(); }
+    void begin_release() { release = now_ns(); }
+    bool waited_for_release() const { return release && completed.load() >= release; }
+};
+
+TEST(UblkShutdown, delayed_report_cannot_hide_early_success) {
+    ShutdownHandshake h;
+    h.mounted = true;
+    h.ready = true;
+    h.record_success();
+    // Delay the verdict until after the holder has actually gone away.
+    ::usleep(1000);
+    h.begin_release();
+    h.mounted = false;
+    EXPECT_FALSE(h.waited_for_release());
+
+    ShutdownHandshake normal;
+    normal.begin_release();
+    normal.record_success();
+    EXPECT_TRUE(normal.waited_for_release());
+}
+
+// Run shutdown in a separate process: a timed-out STOP_DEV can leave a
+// daemon stuck at exit even after it has reported a result to the parent.
 static int shutdown_daemon_body(const test::ConsumerSuiteChild& c) {
-    if (c.argc != 7)
+    if (c.argc != 5)
         return EINVAL;
-    char* end = nullptr;
-    unsigned long id = strtoul(c.argv[4], &end, 10);
-    if (!end || *end || id > UINT32_MAX)
-        return EINVAL;
-    unsigned long long tmo = strtoull(c.argv[5], &end, 10);
-    if (!end || *end || !tmo || tmo == (unsigned long long)-1)
-        return EINVAL;
+    int fd = ::open(c.argv[4], O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return errno;
+    DEFER(::close(fd));
+    void* mem = ::mmap(nullptr, sizeof(ShutdownHandshake), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED)
+        return errno;
+    DEFER(::munmap(mem, sizeof(ShutdownHandshake)));
+    auto& h = *(ShutdownHandshake*)mem;
     int rc = photon::init(test::TEST_EVENT_ENGINE, test::TEST_IO_ENGINE);
     if (rc)
         return rc;
@@ -2004,82 +2046,58 @@ static int shutdown_daemon_body(const test::ConsumerSuiteChild& c) {
         return errno;
     DEFER(delete f);
     UblkController::Config cfg(make_info());
-    cfg.dev_id = (uint32_t)id;
-    cfg.mgmt_timeout = tmo;
+    cfg.mgmt_timeout = DAEMON_MGMT_TIMEOUT;
     auto* dev = ctl->new_device(cfg);
     if (!dev)
         return errno;
     DEFER(delete dev);
     if (dev->start(f) < 0)
         return errno;
-    // a mount table line reads "source mountpoint ...", so the node followed by a
-    // blank is the disk being mounted, wherever the parent mounted it
-    std::string needle = std::string(c.argv[6]) + " ";
-    auto mounted = [&] {
-        int mfd = ::open("/proc/mounts", O_RDONLY);
-        if (mfd < 0)
-            return false;
-        std::string table;
-        char buf[4096];
-        for (ssize_t n; (n = ::read(mfd, buf, sizeof(buf))) > 0;)
-            table.append(buf, (size_t)n);
-        ::close(mfd);
-        return table.find(needle) != std::string::npos;
-    };
-    for (uint64_t waited = 0; waited < DAEMON_MOUNT_WAIT && !mounted(); waited += 50'000)
-        photon::thread_usleep(50'000);
-    if (!mounted())
-        return ETIMEDOUT;   // the holder never came: nothing was exercised
-    // shutdown() runs in a thread of its own, so this one can watch it: the parent is
-    // told through READY only once an attempt is under way -- still running, or refused
-    // with EBUSY -- while the mount is there. It keeps the mount for DAEMON_HOLD from
-    // then, so the attempt is made against a holder for several times the deadline.
-    auto write = [](const char* path, int a, int b) {
-        int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            char buf[32];
-            auto n = snprintf(buf, sizeof(buf), "%d %d\n", a, b);
-            if (::write(fd, buf, (size_t)n) < 0) {}
-            ::close(fd);
-        }
-    };
-    std::atomic<int> answer{-2};   // -2 while the attempt runs, else shutdown()'s answer
-    std::atomic<int> refused{0};   // attempts refused with EBUSY while the mount was there
-    auto attempt = [&] {
+    const char* node = dev->get_device_node();
+    if (!node)
+        return ENODEV;
+    h.dev_id = node_dev_id(node);
+    for (uint64_t waited = 0; waited < DAEMON_MOUNT_WAIT && !h.mounted; waited += 10'000)
+        photon::thread_usleep(10'000);
+    if (!h.mounted)
+        return ETIMEDOUT;
+
+    // This observer runs on the same vcpu as the attempt. It can see running
+    // only after shutdown has yielded, so READY cannot precede the first call.
+    bool running = false, done = false;
+    int answer = 0;
+    auto th = photon::thread_create11([&] {
+        DEFER(done = true);
         for (uint64_t waited = 0; ; waited += 50'000) {
+            running = true;
             if (dev->shutdown() == 0) {
-                answer = 0;
+                h.record_success();   // before yielding, joining or reporting
                 return;
             }
             int e = errno;
-            if (e == EBUSY && mounted())
-                refused++;
+            running = false;
+            if (e == EBUSY && h.mounted) {
+                ++h.refused;
+                h.ready = true;
+            }
             if (e != EBUSY || waited >= 2 * DAEMON_HOLD) {
-                answer = e;
+                answer = e ? e : EIO;
                 return;
             }
             photon::thread_usleep(50'000);
         }
-    };
-    auto th = photon::thread_create11(attempt);
+    });
     if (!th)
         return ENOMEM;
     photon::thread_enable_join(th);
-    int inflight = 0;
-    for (uint64_t waited = 0; waited < DAEMON_MOUNT_WAIT && !inflight && !refused; waited += 20'000) {
-        photon::thread_usleep(20'000);
-        if (answer == -2 && mounted())
-            inflight = 1;
+    while (!done && !h.ready) {
+        if (running && h.mounted)
+            h.ready = true;
+        else
+            photon::thread_usleep(10'000);
     }
-    write(DAEMON_READY, inflight, refused);
     photon::thread_join((photon::join_handle*)th);
-    // DONE tells whether shutdown() returned 0 with the mount still present
-    write(DAEMON_DONE, answer == 0 ? (mounted() ? 1 : 0) : -1, refused);
-    if (answer != 0)
-        return answer;
-    if (!inflight && !refused)
-        return ETIMEDOUT;   // the holder was not there for any attempt: nothing was exercised
-    return 0;   // the exit that follows is the other half of the verdict
+    return answer;
 }
 
 // STOP_DEV and DEL_DEV are issued without a deadline, and this is what that buys: the
@@ -2099,134 +2117,94 @@ static int shutdown_daemon_body(const test::ConsumerSuiteChild& c) {
 // measure the D-state census after any failure.
 TEST_F(UblkTest, shutdown_waits_for_the_node_s_last_opener_past_mgmt_timeout) {
     if (skip_reason) return;
-    // A dev_id for the child to create its device under: the one a probe here gets
-    // and gives back, the kernel handing out the lowest free one.
-    uint32_t id = UINT32_MAX;
-    {
-        UblkController::Config cfg(make_info());
-        auto probe = ctl->new_device(cfg);
-        ASSERT_NE(nullptr, probe);
-        DEFER(delete probe);
-        ASSERT_EQ(0, probe->start(file));
-        id = node_dev_id(node_of(probe).c_str());
-        ASSERT_NE(UINT32_MAX, id);
-        ASSERT_EQ(0, probe->shutdown());
-    }
-    std::string node = "/dev/ublkb" + std::to_string(id);
-    std::string cdev = "/dev/ublkc" + std::to_string(id);
-
-    static const char MNT[] = "/tmp/photon-blk-ublk-mnt-wait";
-    static const char MKFS_LOG[] = "/tmp/photon-blk-ublk-mkfs.log";
-    test::ConsumerIoResult res;
-    int rc = -1, mount_err = 0;
-    bool attempt_seen = false;
-    uint64_t mounted_after = 0, released_after = 0;
-    ::unlink(DAEMON_READY);
-    ::unlink(DAEMON_DONE);
+    // Format only the fixture's regular file. A probe id released before the
+    // daemon starts can be reused by an unrelated disk.
+    // A read-only mount holds the same opener without dirtying an ext4
+    // journal that STOP_DEV would abort on kernels without TRY_STOP_DEV.
+    int mkfs = -1;
     test::run_off_vcpu([&] {
-        auto t0 = std::chrono::steady_clock::now();
-        auto us = [&] {
-            return std::chrono::duration_cast<std::chrono::microseconds>(
-                       std::chrono::steady_clock::now() - t0).count();
-        };
-        std::thread daemon([&] {
-            res = test::consumer_spawn_suite(
-                {std::to_string(id), std::to_string(DAEMON_MGMT_TIMEOUT)}, node, DAEMON_SPAWN_TIMEOUT);
-        });
-        // the node appears with START_DEV, a moment before its first open can succeed
-        // (ENXIO meanwhile), and mkfs needs it open: wait until the capacity reads
-        struct timespec ts{0, 10 * 1000 * 1000};
-        for (int i = 0; i < 1000; i++) {
-            int fd = ::open(node.c_str(), O_RDONLY);
-            if (fd >= 0) {
-                uint64_t sz = 0;
-                int ok = ::ioctl(fd, BLKGETSIZE64, &sz) == 0 && sz > 0;
-                ::close(fd);
-                if (ok)
-                    break;
-            }
-            ::nanosleep(&ts, nullptr);
-        }
-        std::string mkfs = "mkfs.ext4 -q -F " + node + " >" + MKFS_LOG + " 2>&1";
-        if (::system(mkfs.c_str()) != 0) {
-            LOG_INFO("mkfs.ext4 failed: ", test::sh_off_vcpu(std::string("tail -c 400 ") + MKFS_LOG));
-            rc = -2;
-        } else if (::mkdir(MNT, 0755) != 0 && errno != EEXIST) {
-            mount_err = errno;
-            rc = -2;
-        } else if (::mount(node.c_str(), MNT, "ext4", 0, nullptr) != 0) {
-            mount_err = errno;
-            rc = -2;
-        }
-        mounted_after = us();
-        LOG_INFO("the holder is set up after ` us", mounted_after);
-        if (rc == -1) {
-            // The daemon writes READY once a shutdown() attempt is under way while the
-            // mount is there; the hold starts there, so the attempt meets the holder.
-            // The daemon gives up waiting for the mount after DAEMON_MOUNT_WAIT.
-            struct timespec wait{0, 50 * 1000 * 1000};
-            for (int i = 0; i < 400 && ::access(DAEMON_READY, F_OK) != 0; i++)
-                ::nanosleep(&wait, nullptr);
-            int inflight = 0, refused = 0;
-            if (FILE* f = ::fopen(DAEMON_READY, "r")) {
-                attempt_seen = ::fscanf(f, "%d %d", &inflight, &refused) == 2 &&
-                               (inflight == 1 || refused > 0);
-                ::fclose(f);
-            }
-            // the holder, well past the deadline
-            struct timespec hold{DAEMON_HOLD / 1000000, (long)(DAEMON_HOLD % 1000000) * 1000};
-            ::nanosleep(&hold, nullptr);
-            // EBUSY here is a reader the kernel has not released yet; it clears on its own
-            int e = 0;
-            for (int i = 0; i < 50 && (e = ::umount(MNT)) != 0 && errno == EBUSY; i++)
-                ::usleep(100 * 1000);
-            if (e != 0) {
-                ::umount2(MNT, MNT_DETACH);
-                rc = errno;
-            } else {
-                rc = 0;
-            }
-        }
-        released_after = us();
-        LOG_INFO("the holder is released after ` us, rc ", released_after, rc);
-        daemon.join();
+        mkfs = ::system((std::string("mkfs.ext4 -q -F ") + IMG_PATH).c_str());
     });
-    DEFER(::rmdir(MNT));
-    // DONE as the daemon left it: -1 when shutdown() never returned 0, else whether it
-    // did so with the mount still present; then the attempts refused while mounted
-    int returned_mounted = -2, refused = -1;
-    if (FILE* f = ::fopen(DAEMON_DONE, "r")) {
-        if (::fscanf(f, "%d %d", &returned_mounted, &refused) != 2)
-            returned_mounted = -2;
-        ::fclose(f);
-    }
-    ::unlink(DAEMON_DONE);
-    ::unlink(DAEMON_READY);
-    if (rc == -2) {
-        // the holder is what could not be set up: the daemon then never saw the mount,
-        // which is the ETIMEDOUT it answers
-        EXPECT_FALSE(res.hung) << "the daemon did not exit";
-        EXPECT_TRUE(res.status == 0 || res.status == ETIMEDOUT) << "the daemon failed, errno " << res.child_errno;
-        LOG_INFO("the holder could not be set up, ", VALUE(mount_err));
-        return report_skip("mkfs.ext4 or mount not available here");
-    }
-    ASSERT_EQ(0, rc);
+    if (mkfs != 0)
+        return report_skip("mkfs.ext4 not available here");
 
-    EXPECT_FALSE(res.hung) << "the daemon did not exit";
-    EXPECT_TRUE(res.reaped);
-    EXPECT_EQ(0, res.status) << "shutdown() answered errno " << res.child_errno;
+    char path[] = "/tmp/photon-ublk-shutdown-XXXXXX";
+    int fd = ::mkstemp(path);
+    ASSERT_GE(fd, 0);
+    DEFER({ ::close(fd); ::unlink(path); });
+    ASSERT_EQ(0, ::ftruncate(fd, sizeof(ShutdownHandshake)));
+    void* mem = ::mmap(nullptr, sizeof(ShutdownHandshake), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ASSERT_NE(MAP_FAILED, mem);
+    DEFER(::munmap(mem, sizeof(ShutdownHandshake)));
+    auto& h = *new (mem) ShutdownHandshake;
+    char mnt[] = "/tmp/photon-ublk-mnt-XXXXXX";
+    ASSERT_NE(nullptr, ::mkdtemp(mnt));
+    DEFER(::rmdir(mnt));
+
+    test::ConsumerIoResult res;
+    int mount_err = 0, release_err = 0;
+    bool attempt_seen = false;
+    test::run_off_vcpu([&] {
+        std::atomic<bool> exited{false};
+        std::thread daemon([&] {
+            res = test::consumer_spawn_suite({}, path, DAEMON_SPAWN_TIMEOUT);
+            exited = true;
+        });
+        DEFER(daemon.join());
+        for (int i = 0; i < 1500 && h.dev_id == UINT32_MAX && !exited; ++i)
+            ::usleep(10'000);
+        if (h.dev_id == UINT32_MAX || exited)
+            return;
+        std::string node = "/dev/ublkb" + std::to_string(h.dev_id.load());
+        // devtmpfs can lag START_DEV briefly.
+        for (int i = 0; i < 500; ++i) {
+            if (::mount(node.c_str(), mnt, "ext4", MS_RDONLY, nullptr) == 0) {
+                h.mounted = true;
+                break;
+            }
+            mount_err = errno;
+            if (exited || (mount_err != ENOENT && mount_err != ENXIO))
+                return;
+            ::usleep(10'000);
+        }
+        if (!h.mounted)
+            return;
+        mount_err = 0;
+        for (int i = 0; i < 1500 && !h.ready && !exited; ++i)
+            ::usleep(10'000);
+        attempt_seen = h.ready;
+        if (attempt_seen)
+            std::this_thread::sleep_for(std::chrono::microseconds(DAEMON_HOLD));
+        // shutdown may legitimately finish inside umount. Compare with the
+        // beginning of the successful syscall, excluding any EBUSY retries.
+        for (int i = 0; i < 50; ++i) {
+            h.begin_release();
+            if (::umount(mnt) == 0) {
+                h.mounted = false;
+                return;
+            }
+            release_err = errno;
+            if (release_err != EBUSY)
+                break;
+            ::usleep(100'000);
+        }
+        ::umount2(mnt, MNT_DETACH);
+    });
+
+    ASSERT_FALSE(res.hung) << "the daemon did not exit";
+    ASSERT_TRUE(res.reaped);
+    ASSERT_NE(UINT32_MAX, h.dev_id.load()) << "daemon failed to start, status " << res.status;
+    if ((mount_err == EPERM || mount_err == ENODEV) && res.status == ETIMEDOUT)
+        return report_skip("ext4 mount not available here");
+    ASSERT_EQ(0, mount_err);
+    ASSERT_FALSE(h.mounted) << "umount failed, errno " << release_err;
+    EXPECT_EQ(0, res.status) << "daemon failed, errno " << res.child_errno;
+    std::string cdev = "/dev/ublkc" + std::to_string(h.dev_id.load());
     EXPECT_NE(0, ::access(cdev.c_str(), F_OK));
-    // The attempt met the holder: READY says a shutdown() attempt was running, or had
-    // been refused, while the disk was mounted, and the mount was kept for DAEMON_HOLD
-    // from then. Without that the daemon may have shut an unheld device down, which
-    // exercises nothing.
     EXPECT_TRUE(attempt_seen) << "no shutdown() attempt was seen while the disk was mounted";
-    EXPECT_NE(-2, returned_mounted) << "the daemon left no report";
-    // With the deadline, shutdown() answered while the kernel went on waiting for the
-    // holder. A shutdown() that returns 0 with the disk still mounted has not waited.
-    EXPECT_EQ(0, returned_mounted) << "shutdown() succeeded while the disk was still mounted";
-    LOG_INFO("the daemon exited ` us after the release; shutdown() was refused ` times while the disk was mounted",
-             res.elapsed_us - released_after, refused);
+    EXPECT_TRUE(h.waited_for_release()) << "shutdown completed at " << h.completed.load()
+                                        << " ns, holder release began at " << h.release << " ns";
+    LOG_INFO("shutdown() was refused ` times while the disk was mounted", h.refused.load());
 }
 
 TEST_F(UblkTest, detach_then_shutdown) {
@@ -2296,24 +2274,30 @@ TEST_F(UblkTest, shutdown_of_a_detached_device_reattaches_on_its_pool) {
     auto dev = ctl->new_device(cfg);
     ASSERT_NE(nullptr, dev);
     DEFER(delete dev);   // before the pool, which is declared above it
-    rec.gated = true;
+    // Park a single direct read. On kernels without TRY_STOP_DEV a
+    // subsequent fsync or read-back can race STOP_DEV and get EIO even
+    // when the reissued request completed on the right vcpu.
+    auto wbuf = pattern(0x5c, 4096);
+    ASSERT_EQ((ssize_t)wbuf.size(), file->pwrite(wbuf.data(), wbuf.size(), IO_OFF));
+    // START_DEV can synchronously read the partition table even on
+    // kernels that quiesce on close. Only gate I/O after it has returned.
     ASSERT_EQ(0, dev->start(&rec));
     std::string node = node_of(dev);
-
-    // one IO in flight, parked in the backend. A photon thread, not an OS thread:
-    // the IO's read-back is verified against the backend file from this thread, and
-    // that file is a photon one. Bounded, so that a reader whose IO never got there
-    // still returns and the join below is not a hang.
-    auto wbuf = pattern(0x5c);
+    uint64_t baseline = rec.arrivals.load();
+    rec.gated = true;
     test::DeviceIoOpts o;
-    o.backend = file;   // also verify the range in the backend file
+    o.read_only = true;
+    o.direct = true;
     o.timeout = READER_BUDGET;
     std::atomic<int> io_rc{-1};
     auto reader = photon::thread_create11([&] {
         io_rc = test::device_io(node, wbuf.data(), wbuf.size(), IO_OFF, o);
     });
+    if (!reader)
+        rec.release_gate(4096);
+    ASSERT_NE(nullptr, reader);
     photon::thread_enable_join(reader);
-    for (int i = 0; i < 5000 && rec.arrivals.load() == 0; i++)
+    for (int i = 0; i < 5000 && rec.arrivals.load() == baseline; i++)
         photon::thread_usleep(1000);
     uint64_t parked = rec.arrivals.load();
     photon::vcpu_base* caller = photon::get_vcpu();
@@ -2329,7 +2313,7 @@ TEST_F(UblkTest, shutdown_of_a_detached_device_reattaches_on_its_pool) {
     photon::thread_join((photon::join_handle*)reader);
     EXPECT_EQ(0, io_rc.load());
 
-    EXPECT_GT(parked, 0u) << "the consumer's IO never reached the backend";
+    EXPECT_GT(parked, baseline) << "the consumer's IO never reached the backend";
     // every backend IO ran on the pool's one vcpu, the reissued one included -- and
     // there was one: the gate had parked the IO before it was recorded
     EXPECT_GT(rec.arrivals.load(), parked) << "the re-attach served nothing";
@@ -2463,14 +2447,8 @@ TEST_F(UblkTest, consumer_hang_is_contained) {
     // daemon that finds the gate shut parks on it again and never completes the
     // IO, which is the hang this case is supposed to be immune to.
     DEFER(rec.release_gate(1));
-    // This kernel's START_DEV scans the new disk's partitions itself, and the
-    // gated daemon parks that read: start() would never return. The stop below
-    // would not fare better, as it has to quiesce the device with the wedged
-    // consumer's IO in flight. Both are expressible only where the cdev's close
-    // quiesces the device.
     if (quiesces_on_close_checked() != 1)
-        return report_skip("the kernel scans the disk inside START_DEV and quiesces only on the daemon's exit: a gated start never returns");
-    rec.gated = true;
+        return report_skip("cannot re-attach with the original daemon task still alive");
     ASSERT_EQ(0, dev->start(&rec));
 
     // (c) requires the teardown to let the wedged consumer's IO finish while the
@@ -2482,6 +2460,8 @@ TEST_F(UblkTest, consumer_hang_is_contained) {
     if (dev->get_info().shutdown_refusal != BlkShutdownRefusal::RefusesWhenAttached)
         return report_skip("no TRY_STOP_DEV: the stop force-aborts the wedged consumer's IO, so (c) cannot hold");
 
+    // Let START_DEV finish any synchronous partition scan first.
+    rec.gated = true;
     std::string node = node_of(dev);
     ASSERT_FALSE(node.empty());
     uint32_t id = node_dev_id(node.c_str());

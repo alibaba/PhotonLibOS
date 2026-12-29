@@ -2073,6 +2073,16 @@ struct UblkControllerImpl : UblkController {
         // retryable. Same errno guard as above, because devlock_release() calls
         // flock() and close() and either can set errno.
         DEFER({ int e = errno; devlock_release(lock_fd); errno = e; });
+        // A stale orphan record can now name a LIVE device even with a
+        // free flock: detach() gives up its claim before the kernel quiesces.
+        // DEL_DEV can enter the same unbounded stop as shutdown() and wait
+        // for requests nobody is serving. Recheck under the claim.
+        bool present = ctrl.get_info(want, &info) == 0;
+        if (!present && errno != ENODEV)
+            LOG_ERROR_RETURN(0, -1, "ublk GET_DEV_INFO could not recheck dev `, ", want, ERRNO());
+        if (present && info.state == UBLK_S_DEV_LIVE)
+            LOG_ERROR_RETURN(EBUSY, -1, "ublk device ` is still LIVE, leaving it registered", want);
+
         // UNBOUNDED, and that is the kernel's doing rather than a missing knob: with
         // an initiator still holding /dev/ublkbN, DEL_DEV takes the node away and then
         // waits for the last opener to close before returning success. Measured on a
@@ -2083,7 +2093,7 @@ struct UblkControllerImpl : UblkController {
         // in its event loop. blk.h carries the measurements and the blast radius, and
         // tells the caller, who is the one that has to decide whether it can afford to
         // wait.
-        if (ctrl.del_dev(want) < 0 && errno != ENODEV)
+        if (present && ctrl.del_dev(want) < 0 && errno != ENODEV)
             // ENODEV means the registration is already gone, which is the goal.
             // Anything else means it SURVIVES, so this did not do what it claims.
             LOG_ERRNO_RETURN(0, -1, "ublk DEL_DEV failed, dev `", want);

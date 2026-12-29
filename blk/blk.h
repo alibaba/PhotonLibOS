@@ -916,12 +916,10 @@ public:
     // rejected too: it is Config::dev_id's "let the kernel choose" sentinel, not a
     // device. Both are EINVAL, with nothing deleted.
     //
-    // EBUSY here means exactly one thing: another LIVE SERVER owns this dev_id. It
-    // usually holds the tombstone, and then the flock attempt is what says so; the
-    // auto-assigned-id create claims its tombstone only AFTER ADD_DEV, so a starter
-    // can also own a registration it has not locked yet, and the recheck this call
-    // runs under its own claim is what catches that one. Both are the same answer
-    // because both leave the caller the same action: nothing was destroyed, back off.
+    // EBUSY leaves the device intact. Another server may hold the tombstone
+    // or have just registered an auto-assigned id. A device still LIVE after
+    // detach() is also refused: DEL_DEV could wait for unserved I/O indefinitely.
+    // Retry once the device quiesces.
     // The flock is CLAIMED and held across the DEL_DEV rather than merely probed,
     // because DEL_DEV is unconditional -- no EBUSY, no state check -- so a
     // probe-then-destroy pair leaves a window in which another daemon adopts the
