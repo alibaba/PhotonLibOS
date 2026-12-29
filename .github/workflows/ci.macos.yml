@@ -41,6 +41,9 @@ jobs:
         shell: bash
         run: |
           brew install openssl@3 gflags googletest gsasl ${{ matrix.extra_brew }}
+          # libfuse3 headers/libs for the fuse_adaptor build; the FSKit/kext parts of
+          # macFUSE stay disabled on a headless runner, so nothing here can mount.
+          brew install --cask macfuse
 
       - name: Build
         run: |
@@ -53,6 +56,7 @@ jobs:
             -D PHOTON_BUILD_TESTING=ON \
             -D CMAKE_BUILD_TYPE=MinSizeRel \
             -D PHOTON_ENABLE_SASL=ON \
+            -D PHOTON_ENABLE_FUSE=3 \
             -D PHOTON_ENABLE_LIBCURL=ON \
             -D PHOTON_ENABLE_KCP=ON \
             -D OPENSSL_ROOT_DIR=${OPENSSL_DIR}
