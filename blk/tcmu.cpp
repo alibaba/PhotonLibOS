@@ -2244,16 +2244,18 @@ struct TcmuDeviceImpl : IBlkDevice {
         lock_file_name(bs_name, lock_name, sizeof(lock_name));
 
         // What a failure of THIS attempt may undo is only what the attempt
-        // acquires. A registration and LUN that an earlier run left and detach()
-        // kept for this restart were here before it, and a failed restart must
-        // leave them exactly as detach() did -- in place, and still tracked here,
-        // for a later start() or shutdown() to handle. The registration's
-        // presence is read from configfs, not from `created`: that flag only says
+        // acquires, and only once it holds the device's claim. A registration and
+        // LUN that an earlier run left and detach() kept for this restart were here
+        // before it, and a failed restart must leave them exactly as detach() did
+        // -- in place, and still tracked here, for a later start() or shutdown()
+        // to handle. The registration's presence is read from configfs under the
+        // claim -- the same read that decides between adopting and creating, so
+        // the two cannot disagree -- not from `created`: that flag only says
         // whether some run of this object made the registration, and a restart
         // that got past validate_existing() clears it while the registration stays.
-        const bool registration_kept = path_exists(bs_path);
+        bool registration_kept = false;
         const bool lun_kept = lun_attached;
-        bool ok = false;
+        bool ok = false, claimed = false;
         link.starting = true;   // an ADDED arriving from here on is ours to answer
         // One may also have arrived BEFORE this start(): detach() keeps the
         // registration but frees the flock, so an operator re-enabling it hands the
@@ -2265,7 +2267,7 @@ struct TcmuDeviceImpl : IBlkDevice {
         DEFER({
             int e = errno;
             link.starting = false;
-            if (!ok)
+            if (!ok && claimed)
                 rollback(registration_kept, lun_kept);
             // answer the operator's blocked `echo 1 > enable` if the HBA handed
             // this device an ADDED: 0 only now that the ring is served, else the
@@ -2275,10 +2277,18 @@ struct TcmuDeviceImpl : IBlkDevice {
             errno = e;
         });
 
-        if (acquire_lock() < 0)
+        // Without the claim nothing below runs and nothing is undone: its holder
+        // owns the registration as it stands. The backend goes back to the caller
+        // as after any failed start(); rollback() does that for the other exits.
+        if (acquire_lock() < 0) {
+            backend = nullptr;
+            own_backend = false;
             return -1;
+        }
+        claimed = true;
+        registration_kept = path_exists(bs_path);
 
-        if (path_exists(bs_path)) {
+        if (registration_kept) {
             if (validate_existing() < 0)
                 return -1;
         } else if (create_backstore() < 0)

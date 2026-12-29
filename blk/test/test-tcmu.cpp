@@ -925,6 +925,49 @@ TEST_F(TcmuTest, failed_restart_after_detach_keeps_what_detach_kept) {
     EXPECT_NE(nullptr, dev->get_device_node());
 }
 
+// A restart that cannot take the device's claim must change nothing. After
+// detach() another server may hold the tombstone, and the restart then fails
+// with EBUSY before it touches configfs. That failure used to run the same
+// rollback as one that had acquired something: with `created` still set from the
+// first run, it destroyed the registration the other holder was about to serve,
+// and detached the LUN with it. Nothing is undone without the claim now, and the
+// backend is still handed back to the caller rather than kept or deleted.
+TEST_F(TcmuTest, failed_restart_without_the_claim_keeps_what_detach_kept) {
+    if (skip_reason) return;
+    auto dev = sys->new_device(make_cfg(/*loopback=*/true));
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(file));
+    ASSERT_EQ(0, dev->detach(/*wait_pending=*/true));
+    std::string lun = std::string(LB_PATH) + "/tpgt_1/lun/lun_0/" + TEST_IDENTITY;
+    ASSERT_EQ(0, ::access(lun.c_str(), F_OK));
+
+    // another server holds the tombstone
+    std::string lp = lock_path(TEST_IDENTITY);
+    int fd = ::open(lp.c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(fd, 0) << "cannot open the tombstone, errno=" << errno;
+    DEFER(::close(fd));
+    ASSERT_EQ(0, ::flock(fd, LOCK_EX | LOCK_NB));
+
+    std::atomic<int> destroyed{0};
+    fs::IFile* mine = new test::CountingFile(file, &destroyed);
+    errno = 0;
+    EXPECT_EQ(-1, dev->start(mine, /*ownership=*/true));
+    EXPECT_EQ(EBUSY, errno);
+    EXPECT_EQ(0, ::access(BS_PATH, F_OK)) << "the refused restart destroyed the retained registration";
+    EXPECT_EQ(0, ::access(lun.c_str(), F_OK)) << "the refused restart detached the retained LUN";
+    EXPECT_FALSE(lock_free(TEST_IDENTITY)) << "the refused restart disturbed the other holder's lock";
+    EXPECT_EQ(0, destroyed.load()) << "the refused restart deleted the caller's backend";
+    delete mine;
+    EXPECT_EQ(1, destroyed.load()) << "the refused restart kept the caller's backend";
+
+    // the holder lets go, and the same object takes over what was kept
+    ASSERT_EQ(0, ::flock(fd, LOCK_UN));
+    ASSERT_EQ(0, dev->start(file));
+    DEFER(dev->shutdown());
+    EXPECT_NE(nullptr, dev->get_device_node());
+}
+
 TEST_F(TcmuTest, backstore_only) {
     if (skip_reason) return;
     auto cfg = make_cfg(/*loopback=*/false);
