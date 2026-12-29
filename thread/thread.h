@@ -158,28 +158,48 @@ namespace photon
     // The memory layout of its first 4 fields is the same as the one of thread.
     struct partial_thread {
         uint64_t _[2];
-        volatile vcpu_base* vcpu;
+        std::atomic<vcpu_base*> vcpu;
         uint64_t __[3];
         uint32_t flags, ___[3];
         void* tls;
     };
 
+    #define _TOKEN_CONCAT(a, b) a ## b
+    #define _TOKEN_CONCAT_(a, b) _TOKEN_CONCAT(a, b)
+
     // this function doesn't affect whether WS is enabled or not for the thread
     inline void thread_pause_work_stealing(bool flag, thread* th = CURRENT) {
         auto& flags = ((partial_thread*)th)->flags;
-        if (flag) {
-            flags |= THREAD_PAUSE_WORK_STEALING;
-        } else {
-            flags &= ~THREAD_PAUSE_WORK_STEALING;
-        }
+        auto old = __atomic_load_n(&flags, __ATOMIC_RELAXED);
+        auto next = flag ? (old | THREAD_PAUSE_WORK_STEALING)
+                         : (old & ~THREAD_PAUSE_WORK_STEALING);
+        __atomic_store_n(&flags, next, __ATOMIC_RELEASE);
     }
-    #define SCOPED_PAUSE_WORK_STEALING               \
-        thread_pause_work_stealing(true);            \
-        DEFER(thread_pause_work_stealing(false));
+
+    class scoped_pause_work_stealing {
+    public:
+        scoped_pause_work_stealing() : _th(CURRENT) {
+            auto flags = __atomic_load_n(&((partial_thread*)_th)->flags,
+                                         __ATOMIC_RELAXED);
+            _saved_paused = (flags & THREAD_PAUSE_WORK_STEALING) != 0;
+            if (!_saved_paused)
+                thread_pause_work_stealing(true, _th);
+        }
+        ~scoped_pause_work_stealing() {
+            if (!_saved_paused)
+                thread_pause_work_stealing(false, _th);
+        }
+        scoped_pause_work_stealing(const scoped_pause_work_stealing&) = delete;
+        scoped_pause_work_stealing& operator=(const scoped_pause_work_stealing&) = delete;
+    protected:
+        thread* _th;
+        bool _saved_paused;
+    };
+    #define SCOPED_PAUSE_WORK_STEALING \
+        photon::scoped_pause_work_stealing _TOKEN_CONCAT_(__scoped_pause_ws__, __LINE__)
 
     inline vcpu_base* get_vcpu(thread* th = CURRENT) {
-        auto vcpu = ((partial_thread*)th) -> vcpu;
-        return (vcpu_base*)vcpu;
+        return ((partial_thread*)th)->vcpu.load(std::memory_order_relaxed);
     }
 
     const static uint64_t INFO_THREAD_NUM = 0x0;  // runnable + sleeping
@@ -419,9 +439,6 @@ namespace photon
     };
 
     using scoped_lock = locker<mutex>;
-
-    #define _TOKEN_CONCAT(a, b) a ## b
-    #define _TOKEN_CONCAT_(a, b) _TOKEN_CONCAT(a, b)
 
 #if __cpp_deduction_guides >= 201606
     #define SCOPED_LOCK(x, ...) photon::locker \
