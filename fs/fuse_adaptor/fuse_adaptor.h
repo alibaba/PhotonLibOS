@@ -24,6 +24,12 @@ limitations under the License.
 #define FUSE_USE_VERSION 317
 #endif
 
+// macFUSE defaults to Darwin-flavoured signatures for several fuse_operations;
+// the adaptor implements the vanilla POSIX ones, as on Linux.
+#if defined(__APPLE__) && !defined(FUSE_DARWIN_ENABLE_EXTENSIONS)
+#define FUSE_DARWIN_ENABLE_EXTENSIONS 0
+#endif
+
 #if FUSE_USE_VERSION >= 30
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_lowlevel.h>
