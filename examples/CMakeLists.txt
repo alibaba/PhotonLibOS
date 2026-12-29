@@ -16,6 +16,9 @@ photon_add_example(workpool-perf perf/workpool-perf.cpp)
 if (NOT APPLE)
     photon_add_example(io-perf perf/io-perf.cpp)
     photon_add_example(multi-conn-perf perf/multi-conn-perf.cpp)
+    target_compile_options(multi-conn-perf PRIVATE
+        $<$<CXX_COMPILER_ID:Clang>:-Wno-error=vla-cxx-extension>
+    )
 endif ()
 
 photon_add_example(http-perf-client perf/http/http-client.cpp)

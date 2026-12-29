@@ -10,6 +10,9 @@ add_test(NAME perf-objcache COMMAND $<TARGET_FILE:test-objcache>)
 photon_add_test(test-common test.cpp)
 photon_add_test(test-scalepool test_scalepool.cpp)
 photon_add_test(test-throttle test_throttle.cpp)
+target_compile_options(test-throttle PRIVATE
+    $<$<CXX_COMPILER_ID:Clang>:-Wno-error=vla-cxx-extension>
+)
 photon_add_test(test-constexprstr test_constexprstr.cpp)
 photon_add_test(test-lockfree test_lockfree.cpp)
 photon_add_test(test-ringchannel-notify test_ringchannel_notify.cpp)
