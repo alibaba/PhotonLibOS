@@ -3291,7 +3291,17 @@ TEST_F(UblkTest, a_failed_write_zeroes_persist_fails_the_zeroing) {
     if (skip_reason) return;
     UblkController::Config cfg(make_info());
     cfg.info.features = FEATURE_WRITE_ZEROES;   // the mode where a zeroing owes the persist
-    test::BackendProbe probe(file);
+    // Make every dispatch countable. zero_fill falls back to one pwritev
+    // for this 4 KiB range, and a kernel retry as WRITE also uses pwritev.
+    struct Probe : test::BackendProbe {
+        using BackendProbe::BackendProbe;
+        std::atomic<int> zeroes{0};
+        int fallocate(int, off_t, off_t) override {
+            ++zeroes;
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+    } probe(file);
     probe.fail_syncs = true;
     auto dev = ctl->new_device(cfg);
     ASSERT_NE(nullptr, dev);
@@ -3307,10 +3317,11 @@ TEST_F(UblkTest, a_failed_write_zeroes_persist_fails_the_zeroing) {
     errno = 0;
     int rc = one_write_zeroes(node, file, ZERO_OFF, ZERO_LEN);
     EXPECT_EQ(EIO, rc) << "a zeroing whose persist failed was completed as if it were durable";
-    // the persist was ASKED FOR, which is what separates this from a skipped one. The block
-    // layer only falls back to writing zero pages on an -EOPNOTSUPP, so an -EIO from the
-    // request reaches the ioctl as a failure rather than being retried into a success.
-    EXPECT_EQ(1, probe.datasyncs.load());
+    // Linux 6.8 also retries an EIO as an ordinary WRITE of zero pages.
+    // Require the offload and exactly one failed persist per backend write.
+    EXPECT_EQ(1, probe.zeroes.load());
+    EXPECT_GT(probe.writes.load(), 0);
+    EXPECT_EQ(probe.writes.load(), probe.datasyncs.load());
     EXPECT_EQ(0, probe.syncs.load());
 }
 
