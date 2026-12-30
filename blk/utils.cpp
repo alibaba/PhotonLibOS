@@ -118,6 +118,35 @@ int validate_scope_dir(const char* dir, const char* what) {
     return 0;
 }
 
+int ScopeDir::open(bool create) {
+    SCOPED_LOCK(lock);
+    if (fd >= 0) {
+        struct stat by_fd, by_name;
+        if (::fstat(fd, &by_fd) != 0)
+            LOG_ERRNO_RETURN(0, -1, "fstat on the scope directory ` failed", path);
+        // not the directory at the name any more: let go of it, and pin whatever
+        // stands there now (or nothing, if the name is gone)
+        if (!(::stat(path, &by_name) == 0 && by_fd.st_dev == by_name.st_dev && by_fd.st_ino == by_name.st_ino)) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    if (fd < 0) {
+        if (create && ::mkdir(path, 0755) != 0 && errno != EEXIST)
+            LOG_ERRNO_RETURN(0, -1, "failed to create the scope directory ", path);
+        fd = ::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            if (create)
+                LOG_ERRNO_RETURN(0, -1, "failed to open the scope directory ", path);
+            return -1;   // a scan of a missing directory finds nothing; errno says so
+        }
+    }
+    int d = ::dup(fd);
+    if (d < 0 && create)
+        LOG_ERRNO_RETURN(0, -1, "failed to dup the scope directory ` descriptor", path);
+    return d;
+}
+
 // flock attaches to the open file DESCRIPTION, not to the name, so a descriptor
 // opened before somebody unlinked the tombstone still locks -- an inode no path
 // reaches any more. Answering "held" about such an fd is what let a caller go on to
@@ -126,16 +155,18 @@ int validate_scope_dir(const char* dir, const char* what) {
 // 1 = the fd and the name are one inode, 0 = they are not, -1 = the fd or the name
 // could not be inspected at all (errno says which; ENOENT is the routine shape of a
 // name that is simply gone, and is not logged as an error).
-int devlock_same_inode(int fd, const char* dir, const char* name) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
+int devlock_same_inode(int fd, ScopeDir& dir, const char* name) {
     struct stat by_fd, by_name;
+    int dfd = dir.open(false);
     if (::fstat(fd, &by_fd) != 0)
         LOG_ERRNO_RETURN(0, -1, "fstat on a claimed tombstone failed");
-    if (::stat(path, &by_name) != 0) {
+    if (dfd < 0)
+        return -1;   // no directory, so no name in it either; errno says so
+    DEFER(::close(dfd));
+    if (::fstatat(dfd, name, &by_name, 0) != 0) {
         if (errno == ENOENT)
             return -1;
-        LOG_ERRNO_RETURN(0, -1, "stat on the tombstone path ` failed", path);
+        LOG_ERRNO_RETURN(0, -1, "fstatat on the tombstone `/` failed", dir.path, name);
     }
     return (by_fd.st_dev == by_name.st_dev && by_fd.st_ino == by_name.st_ino) ? 1 : 0;
 }
@@ -147,20 +178,21 @@ int devlock_same_inode(int fd, const char* dir, const char* name) {
 // words for: somebody else has this identity.
 static constexpr int DEVLOCK_ACQUIRE_TRIES = 16;
 
-int devlock_acquire(const char* dir, const char* name, int* fd_out) {
-    if (::mkdir(dir, 0755) != 0 && errno != EEXIST)
-        LOG_ERRNO_RETURN(0, -1, "failed to create lock dir ", dir);
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
+int devlock_acquire(ScopeDir& dir, const char* name, int* fd_out) {
     for (int tries = 0; ; tries++) {
-        int fd = ::open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        // re-taken every round: a name that moved may have taken the directory with it
+        int dfd = dir.open(true);
+        if (dfd < 0)
+            return -1;   // logged
+        DEFER(::close(dfd));
+        int fd = ::openat(dfd, name, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (fd < 0)
-            LOG_ERRNO_RETURN(0, -1, "failed to open lock file ", path);
+            LOG_ERRNO_RETURN(0, -1, "failed to open lock file `/`", dir.path, name);
         if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
             int e = (errno == EWOULDBLOCK) ? EBUSY : errno;
             ::close(fd);
             if (e != EBUSY)
-                LOG_ERROR("flock on ` failed, ", path, ERRNO());
+                LOG_ERROR("flock on `/` failed, ", dir.path, name, ERRNO());
             errno = e;
             return -1;
         }
@@ -181,7 +213,7 @@ int devlock_acquire(const char* dir, const char* name, int* fd_out) {
             return -1;   // devlock_same_inode logged it
         }
         if (tries + 1 >= DEVLOCK_ACQUIRE_TRIES)
-            LOG_ERROR_RETURN(EBUSY, -1, "the tombstone ` kept changing inode under the claim, so something is contesting the name; giving up", path);
+            LOG_ERROR_RETURN(EBUSY, -1, "the tombstone `/` kept changing inode under the claim, so something is contesting the name; giving up", dir.path, name);
     }
 }
 
@@ -191,10 +223,12 @@ void devlock_release(int fd) {
     ::close(fd);
 }
 
-int devlock_free(const char* dir, const char* name) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
-    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+int devlock_free(ScopeDir& dir, const char* name) {
+    int dfd = dir.open(false);
+    if (dfd < 0)
+        return -1;
+    DEFER(::close(dfd));
+    int fd = ::openat(dfd, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
     DEFER(::close(fd));
@@ -204,18 +238,25 @@ int devlock_free(const char* dir, const char* name) {
     return free_lock ? 1 : 0;
 }
 
-int devlock_unlink(const char* dir, const char* name) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
-    if (::unlink(path) != 0 && errno != ENOENT)
-        LOG_ERRNO_RETURN(0, -1, "failed to remove the tombstone ", path);
+int devlock_unlink(ScopeDir& dir, const char* name) {
+    int dfd = dir.open(false);
+    if (dfd < 0) {
+        if (errno == ENOENT)
+            return 0;   // no directory, so no tombstone in it either
+        LOG_ERRNO_RETURN(0, -1, "cannot open the scope directory ` to remove a tombstone", dir.path);
+    }
+    DEFER(::close(dfd));
+    if (::unlinkat(dfd, name, 0) != 0 && errno != ENOENT)
+        LOG_ERRNO_RETURN(0, -1, "failed to remove the tombstone `/`", dir.path, name);
     return 0;
 }
 
-ssize_t devlock_read_payload(const char* dir, const char* name, void* buf, size_t n) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
-    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+ssize_t devlock_read_payload(ScopeDir& dir, const char* name, void* buf, size_t n) {
+    int dfd = dir.open(false);
+    if (dfd < 0)
+        return -1;
+    DEFER(::close(dfd));
+    int fd = ::openat(dfd, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
     DEFER(::close(fd));

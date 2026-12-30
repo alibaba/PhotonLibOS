@@ -358,15 +358,12 @@ static int cfg_write_u64(const char* path, uint64_t v) {
     return cfg_write(path, b);
 }
 
-static int cfg_read(const char* path, char* buf, size_t n) {
-    int fd = ::open(path, O_RDONLY);
-    if (fd < 0)
-        LOG_ERROR_RETURN(0, -1, "failed to open ` for read, ", path, ERRNO());
+static int cfg_read_fd(int fd, const char* what, char* buf, size_t n) {
     ssize_t r = ::read(fd, buf, n - 1);
     int err = errno;
     ::close(fd);
     if (r < 0)
-        LOG_ERROR_RETURN(err, -1, "failed to read `, ", path, ERRNO(err));
+        LOG_ERROR_RETURN(err, -1, "failed to read `, ", what, ERRNO(err));
     if ((size_t)r >= n)
         LOG_ERROR_RETURN(ENOBUFS, -1, "no enough buffer");
     // strip a trailing newline
@@ -374,25 +371,52 @@ static int cfg_read(const char* path, char* buf, size_t n) {
     buf[r] = '\0';
     return (int)r;
 }
+static int cfg_read(const char* path, char* buf, size_t n) {
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0)
+        LOG_ERROR_RETURN(0, -1, "failed to open ` for read, ", path, ERRNO());
+    return cfg_read_fd(fd, path, buf, n);
+}
+// The same through a directory descriptor, which is how a scan reads the entries of
+// the directory it is iterating: `rel` is resolved against `dfd` and names the file
+// as a literal ("attrib/dev_size"), so no path is spelled out per entry.
+static int cfg_read_at(int dfd, const char* rel, char* buf, size_t n) {
+    int fd = ::openat(dfd, rel, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        LOG_ERROR_RETURN(0, -1, "failed to open ` for read, ", rel, ERRNO());
+    return cfg_read_fd(fd, rel, buf, n);
+}
 // reads an integer attribute (base auto: handles the hex map0/size and decimal attribs)
 static uint64_t cfg_read_u64(const char* path, uint64_t dflt) {
     char b[64];
     if (cfg_read(path, b, sizeof(b)) < 0) return dflt;
     return strtoull(b, nullptr, 0);
 }
+static uint64_t cfg_read_u64_at(int dfd, const char* rel, uint64_t dflt) {
+    char b[64];
+    if (cfg_read_at(dfd, rel, b, sizeof(b)) < 0) return dflt;
+    return strtoull(b, nullptr, 0);
+}
 // Only enabled registrations have usable block geometry. Never invent a
 // 512-byte block when configfs failed to supply one, including during discovery.
-static int cfg_read_block_size(const char* bs_path, uint64_t* out) {
-    char p[PATH_MAX], b[64];
-    snprintf(p, sizeof(p), "%s/attrib/hw_block_size", bs_path);
-    if (cfg_read(p, b, sizeof(b)) < 0)
+// `dir` is the backstore's directory and `what` names the attribute in its logs.
+static int cfg_read_block_size_at(int dir, const char* what, uint64_t* out) {
+    char b[64];
+    if (cfg_read_at(dir, what, b, sizeof(b)) < 0)
         return -1;
     char* end = nullptr;
     uint64_t block = strtoull(b, &end, 10);
     if (*end || block < 512 || block > 4096 || (block & (block - 1)))
-        LOG_ERROR_RETURN(EIO, -1, "invalid hw_block_size at `: ", p, b);
+        LOG_ERROR_RETURN(EIO, -1, "invalid hw_block_size at `: ", what, b);
     *out = block;
     return 0;
+}
+static int cfg_read_block_size(const char* bs_path, uint64_t* out) {
+    int bd = ::open(bs_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (bd < 0)
+        LOG_ERRNO_RETURN(0, -1, "failed to open the backstore directory `", bs_path);
+    DEFER(::close(bd));
+    return cfg_read_block_size_at(bd, "attrib/hw_block_size", out);
 }
 static int cfg_mkdir(const char* path) {
     if (::mkdir(path, 0755) == 0 || errno == EEXIST) return 0;
@@ -451,12 +475,11 @@ struct TcmuUio {
         struct dirent* e;
         while ((e = readdir(d))) {
             if (strncmp(e->d_name, "uio", 3) != 0) continue;
-            char buf[512];
-            snprintf(buf, sizeof(buf), "/sys/class/uio/%s/name", e->d_name);
-            // one buffer serves both: open() consumes the path before read()
-            // overwrites buf with the uio name (node is too small for this:
-            // callers give 64 bytes, the name can reach ~330)
-            if (cfg_read(buf, buf, sizeof(buf)) < 0) continue;
+            // read through the descriptor opendir() holds, so an entry's name is
+            // the only thing spelled out per entry
+            char rel[sizeof(e->d_name) + 8], buf[512];
+            snprintf(rel, sizeof(rel), "%s/name", e->d_name);
+            if (cfg_read_at(dirfd(d), rel, buf, sizeof(buf)) < 0) continue;
             // buf = "tcm-user/<hbanum>/<bs_name>/<dev_config...>"; only the
             // first three fields matter (dev_config may itself contain '/').
             // `fields` must be named: the iterator points back into it
@@ -2018,7 +2041,7 @@ struct TcmuDeviceImpl : IBlkDevice {
     // The scope directory this device claims its tombstone in, handed over by the
     // HBA -- the same one its list_orphans() and on_added() probe. COPIED, not
     // borrowed: a device may outlive its HBA (orphan() exists for that).
-    char lock_dir[SCOPE_DIR_BUF] = {};
+    ScopeDir lock_dir;
     char lock_name[80] = {};  // "tcmu-<bs_name>.lock" inside the lock dir
     // log as (const char*), never VALUE(): alog would emit all 128 bytes
     char bs_path[128] = {};      // configfs backstore dir (≤ 103 chars)
@@ -2055,17 +2078,16 @@ struct TcmuDeviceImpl : IBlkDevice {
     // not give it back even if asked. That is why blk.h requires info.identity to
     // NAME the backstore -- the derived name is the lookup key.
     TcmuDeviceImpl(TcmuRegistry* r, int fam, const char* subtype, const char* prefix,
-                   bool reply, const char* ldir, const TcmuHBA::Config& c)
-        : cfg(c), reg(r), kern_reply(reply) {
+                   bool reply, const ScopeDir& ldir, const TcmuHBA::Config& c)
+        : cfg(c), lock_dir(ldir), reg(r), kern_reply(reply) {
         link.dev = this;
         link.fam = fam;
-        // all three strings are the HBA's own copies, which new_tcmu_hba() required
-        // and bounded, so none of these can truncate
+        // both strings are the HBA's own copies, which new_tcmu_hba() required
+        // and bounded, so neither can truncate
         snprintf(hba, sizeof(hba), "%s", subtype);
         if (strncmp(hba, "user_", 5) == 0 && hba[5])
             strcpy(hbanum, hba + 5);
         snprintf(dev_config_prefix, sizeof(dev_config_prefix), "%s", prefix);
-        snprintf(lock_dir, sizeof(lock_dir), "%s", ldir);
         sanitize(bs_name, sizeof(bs_name), cfg.info.identity.c_str());
         // Refuse rather than evict: a second device for a name another live device
         // already owns must not unregister it (see try_register_link). Claim the
@@ -2884,8 +2906,8 @@ struct TcmuHBAImpl : TcmuHBA {
     char dev_config_prefix[DEV_CONFIG_PREFIX_BUF] = {};   // the dev_config ownership tag
     // The HBA's one and only scope: list_orphans() and on_added() probe it, and
     // the devices new_device() builds claim their tombstones in it. new_tcmu_hba()
-    // requires it and bounds it, so the copy below cannot truncate.
-    char lock_dir[SCOPE_DIR_BUF] = {};
+    // requires it and bounds it, so the copy cannot truncate.
+    ScopeDir lock_dir;
     std::thread vcpu_thread;
     // the listener vcpu's two handshakes, one signal each: it publishes state
     // then signals started, and signals exited as its very last act -- after
@@ -2910,17 +2932,16 @@ struct TcmuHBAImpl : TcmuHBA {
     std::deque<TcmuHBA::Event> q;
     photon::semaphore q_sem;
 
-    // All three strings are required and bounded by new_tcmu_hba(). An over-long
-    // subtype leaves hbanum empty, which start() rejects: a truncated copy would
-    // silently claim a different HBA directory.
+    // The subtype is required and bounded by new_tcmu_hba(). An over-long subtype
+    // leaves hbanum empty, which start() rejects: a truncated copy would silently
+    // claim a different HBA directory.
     TcmuHBAImpl(const char* st, const char* prefix, const char* ld, bool reply,
                 bool defensive)
-        : netlink_reply(reply), defensive_reply(defensive) {
+        : lock_dir(ld), netlink_reply(reply), defensive_reply(defensive) {
         if (snprintf(subtype, sizeof(subtype), "%s", st) < (int)sizeof(subtype) &&
             strncmp(subtype, "user_", 5) == 0 && subtype[5])
             strcpy(hbanum, subtype + 5);
         snprintf(dev_config_prefix, sizeof(dev_config_prefix), "%s", prefix);
-        snprintf(lock_dir, sizeof(lock_dir), "%s", ld);
     }
 
     // Devices are the caller's, not ours: they outlive nothing here, but a device
@@ -2967,15 +2988,15 @@ struct TcmuHBAImpl : TcmuHBA {
         struct dirent* be;
         while ((be = readdir(hd))) {
             if (be->d_name[0] == '.') continue;
-            char bs[640];   // hba/<d_name>
-            snprintf(bs, sizeof(bs), "%s/%s", hba, be->d_name);
-            struct stat st;
-            if (::stat(bs, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-            char ap[672], p[704];   // bs/attrib, ap/<attrib file>
-            snprintf(ap, sizeof(ap), "%s/attrib", bs);
-            snprintf(p, sizeof(p), "%s/dev_config", ap);
+            // Each entry is read through its own directory descriptor, opened off the
+            // one opendir() holds, so the attributes below are literal names. The HBA
+            // directory also carries attribute FILES (hba_info/hba_mode), which
+            // O_DIRECTORY refuses -- the S_ISDIR test this used to do by stat().
+            int bd = ::openat(dirfd(hd), be->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (bd < 0) continue;
+            DEFER(::close(bd));
             char b[256];
-            if (cfg_read(p, b, sizeof(b)) < 0) continue;
+            if (cfg_read_at(bd, "attrib/dev_config", b, sizeof(b)) < 0) continue;
             // an operator's device, not ours
             if (strncmp(b, dev_config_prefix, plen) != 0) continue;
             const char* identity = b + plen;
@@ -3011,10 +3032,9 @@ struct TcmuHBAImpl : TcmuHBA {
             }
             BlkDevInfo info;
             info.identity = identity;
-            snprintf(p, sizeof(p), "%s/dev_size", ap);
-            info.size = cfg_read_u64(p, 0);
+            info.size = cfg_read_u64_at(bd, "attrib/dev_size", 0);
             uint64_t block;
-            if (cfg_read_block_size(bs, &block) < 0)
+            if (cfg_read_block_size_at(bd, "attrib/hw_block_size", &block) < 0)
                 continue;
             info.sector_size_shift = (uint8_t)__builtin_ctzll(block);
             info.features = 0;
@@ -3593,15 +3613,25 @@ struct TcmuHBAImpl : TcmuHBA {
         snprintf(ev.bs_name, sizeof(ev.bs_name), "%s", bs);
         snprintf(ev.dev_config, sizeof(ev.dev_config), "%s", dev_cfg);
         snprintf(ev.uio_node, sizeof(ev.uio_node), "/dev/uio%u", minor);
-        char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%s/core/%s/%s/attrib/dev_size", TARGET_ROOT, subtype, bs);
-        ev.size = cfg_read_u64(p, 0);
+        // both attributes are read through the backstore's own descriptor, so the
+        // path is spelled out once. Every failure from here on answers the kernel:
+        // its ADDED wait is what the operator's `echo 1 > enable` is blocked on.
+        char bs_path[PATH_MAX];   // TARGET_ROOT/core/<subtype>/<bs>
+        snprintf(bs_path, sizeof(bs_path), "%s/core/%s/%s", TARGET_ROOT, subtype, bs);
+        int bd = ::open(bs_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (bd < 0) {
+            int e = errno;
+            LOG_ERROR("tcmu backstore `: cannot open ` to read its registration, ", bs, bs_path, ERRNO(e));
+            reply_done(rsk, fam, TCMU_CMD_ADDED_DEVICE_DONE, dev_id, -e);
+            return;
+        }
+        DEFER(::close(bd));
+        ev.size = cfg_read_u64_at(bd, "attrib/dev_size", 0);
         // the block the registration presents, so the BlkDevInfo built from the
         // event asks for the same one; a device that guessed 512 would fail
         // start() with drift on a 4 KiB backstore
-        snprintf(p, sizeof(p), "%s/core/%s/%s", TARGET_ROOT, subtype, bs);
         uint64_t block;
-        if (cfg_read_block_size(p, &block) < 0) {
+        if (cfg_read_block_size_at(bd, "attrib/hw_block_size", &block) < 0) {
             reply_done(rsk, fam, TCMU_CMD_ADDED_DEVICE_DONE, dev_id, -errno);
             return;
         }
@@ -3741,13 +3771,13 @@ struct TcmuHBAImpl : TcmuHBA {
         while ((e = readdir(hd))) {
             if (e->d_name[0] == '.')
                 continue;
-            char bs_path[384], p[PATH_MAX];   // hba_dir/<d_name>
-            snprintf(bs_path, sizeof(bs_path), "%s/%s", hba_dir, e->d_name);
-            struct stat st;   // the HBA dir also carries attribute FILES
-            if (::stat(bs_path, &st) != 0 || !S_ISDIR(st.st_mode))
-                continue;     // (hba_info/hba_mode): skip them
-            snprintf(p, sizeof(p), "%s/enable", bs_path);
-            if (cfg_read_u64(p, 0) != 1)
+            // read through the entry's own descriptor, off the one opendir() holds;
+            // O_DIRECTORY is what skips the attribute FILES (hba_info/hba_mode)
+            int bd = ::openat(dirfd(hd), e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (bd < 0)
+                continue;
+            DEFER(::close(bd));
+            if (cfg_read_u64_at(bd, "enable", 0) != 1)
                 continue;   // not configured (or a configure is mid-flight; its
                             // ADDED is in the socket buffer and will be handled)
             char lock[80];
@@ -3755,18 +3785,16 @@ struct TcmuHBAImpl : TcmuHBA {
             if (devlock_free(lock_dir, lock) == 0)
                 continue;   // tombstone locked: nothing to hand over
             char dc[256], node[64];
-            snprintf(p, sizeof(p), "%s/attrib/dev_config", bs_path);
-            if (cfg_read(p, dc, sizeof(dc)) < 0)
+            if (cfg_read_at(bd, "attrib/dev_config", dc, sizeof(dc)) < 0)
                 continue;
             TcmuHBA::Event ev{};
             ev.kind = TcmuHBA::EventKind::ADDED;
             ev.synthesized = true;
             snprintf(ev.bs_name, sizeof(ev.bs_name), "%s", e->d_name);
             snprintf(ev.dev_config, sizeof(ev.dev_config), "%s", dc);
-            snprintf(p, sizeof(p), "%s/attrib/dev_size", bs_path);
-            ev.size = cfg_read_u64(p, 0);
+            ev.size = cfg_read_u64_at(bd, "attrib/dev_size", 0);
             uint64_t block;
-            if (cfg_read_block_size(bs_path, &block) < 0)
+            if (cfg_read_block_size_at(bd, "attrib/hw_block_size", &block) < 0)
                 continue;
             ev.sector_size_shift = (uint8_t)__builtin_ctzll(block);
             if (TcmuUio::find(hbanum, e->d_name, node, sizeof(node)) == 0)

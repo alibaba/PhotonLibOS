@@ -1458,7 +1458,7 @@ TEST_F(VduseConfigTest, ring_capacity_is_derived_from_queue_depth) {
     BlkConfig cfg(make_info());
     cfg.queues = 1;
     cfg.queue_depth = 3;
-    VduseDeviceImpl d(cfg, SUITE_LOCKS);
+    VduseDeviceImpl d(cfg, ScopeDir(SUITE_LOCKS));
     ASSERT_EQ(1u, d.vqs.size());
     d.vq_bind(0);
     EXPECT_EQ(3u, d.vqs[0]->srv.queue_depth)
@@ -3596,34 +3596,35 @@ TEST(VduseDevlock, the_probe_and_the_claim_disagree_about_a_directory_and_about_
     snprintf(path, sizeof(path), "%s/%s", DIR, LN);
     ASSERT_EQ(0, ::mkdir(DIR, 0755));
     ASSERT_EQ(0, ::mkdir(path, 0755));   // operator state where a tombstone should be
+    ScopeDir lock_dir(DIR);
 
-    EXPECT_EQ(1, devlock_free(DIR, LN))
+    EXPECT_EQ(1, devlock_free(lock_dir, LN))
         << "the probe cannot tell a directory from a free tombstone, so it cannot be "
            "what authorises a removal";
     int fd = -1;
     errno = 0;
-    EXPECT_EQ(-1, devlock_acquire(DIR, LN, &fd));
+    EXPECT_EQ(-1, devlock_acquire(lock_dir, LN, &fd));
     EXPECT_EQ(EISDIR, errno) << "a directory at the tombstone path has to be refused, "
                                 "not fallen through on";
     EXPECT_EQ(-1, fd) << "a refused claim left an fd behind";
     // and nothing removed it on the way: a directory there is operator state, and
     // devlock_unlink() reports EISDIR rather than recursing into it
     errno = 0;
-    EXPECT_EQ(-1, devlock_unlink(DIR, LN));
+    EXPECT_EQ(-1, devlock_unlink(lock_dir, LN));
     EXPECT_EQ(EISDIR, errno);
     EXPECT_EQ(0, ::access(path, F_OK)) << "the directory was removed on the operator's behalf";
 
     ASSERT_EQ(0, ::rmdir(path));
-    EXPECT_EQ(-1, devlock_free(DIR, LN))
+    EXPECT_EQ(-1, devlock_free(lock_dir, LN))
         << "an absent tombstone is not 'free', it is absent, and the two have to stay "
            "different answers or a name that was never a device reports success";
     int fd2 = -1;
-    ASSERT_EQ(0, devlock_acquire(DIR, LN, &fd2));
+    ASSERT_EQ(0, devlock_acquire(lock_dir, LN, &fd2));
     DEFER(devlock_release(fd2));
     EXPECT_EQ(0, ::access(path, F_OK))
         << "the claim did not create the file the probe had just reported absent, so "
            "it cannot be the thing that classifies";
-    EXPECT_EQ(0, devlock_free(DIR, LN))
+    EXPECT_EQ(0, devlock_free(lock_dir, LN))
         << "a claim this process holds read as free to a probe of its own";
 }
 
@@ -3809,7 +3810,7 @@ TEST(iotlbBudget, a_range_that_misses_every_entry_accounts_nothing_and_one_that_
 TEST(iotlbBudget, vq_tick_quiesces_at_the_cap_and_not_one_byte_below_it) {
     // --- one byte below the cap: nothing may be released ---------------------
     {
-        VduseDeviceImpl d(budget_cfg("iotlb-under"), SUITE_LOCKS);
+        VduseDeviceImpl d(budget_cfg("iotlb-under"), ScopeDir(SUITE_LOCKS));
         ASSERT_EQ(1u, d.vqs.size());
         Fake f;
         ASSERT_TRUE(f.make(BUDGET - 1));
@@ -3831,7 +3832,7 @@ TEST(iotlbBudget, vq_tick_quiesces_at_the_cap_and_not_one_byte_below_it) {
 
     // --- exactly at the cap: quiesce, drain, release --------------------------
     {
-        VduseDeviceImpl d(budget_cfg("iotlb-atcap"), SUITE_LOCKS);
+        VduseDeviceImpl d(budget_cfg("iotlb-atcap"), ScopeDir(SUITE_LOCKS));
         ASSERT_EQ(1u, d.vqs.size());
         Fake f;
         ASSERT_TRUE(f.make(BUDGET));
@@ -3949,7 +3950,7 @@ TEST(iotlbReclaim, a_reader_admitted_after_the_gate_is_still_seen_by_the_flush) 
     const size_t LEN = 2ull << 20;
     BlkConfig cfg = budget_cfg("iotlb-reclaim");
     cfg.queues = 2;
-    VduseDeviceImpl d(cfg, SUITE_LOCKS);
+    VduseDeviceImpl d(cfg, ScopeDir(SUITE_LOCKS));
     ASSERT_EQ(2u, d.vqs.size());
 
     Fake f;

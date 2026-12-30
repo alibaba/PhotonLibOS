@@ -620,10 +620,9 @@ struct UblkDeviceImpl : IBlkDevice {
     // The scope directory this device claims its tombstone in, handed over by the
     // UblkController that built it. COPIED, not borrowed: a device may outlive its
     // controller.
-    char lock_dir[SCOPE_DIR_BUF] = {};
+    ScopeDir lock_dir;
 
-    UblkDeviceImpl(const UblkController::Config& c, const char* ldir) : cfg(c) {
-        snprintf(lock_dir, sizeof(lock_dir), "%s", ldir);   // the controller's bounded copy
+    UblkDeviceImpl(const UblkController::Config& c, const ScopeDir& ldir) : cfg(c), lock_dir(ldir) {
         sector_shift = cfg.info.sector_size_shift;
         features = cfg.info.features;
         read_only = cfg.read_only;
@@ -1820,12 +1819,11 @@ struct UblkDeviceImpl : IBlkDevice {
 };
 
 struct UblkControllerImpl : UblkController {
-    char lock_dir[SCOPE_DIR_BUF] = {};   // the controller's, copied at construction
+    // the controller's scope directory; the factory required and bounded the path,
+    // so the copy cannot truncate
+    ScopeDir lock_dir;
 
-    explicit UblkControllerImpl(const char* ld) {
-        // the factory required it and bounded it, so this cannot truncate
-        snprintf(lock_dir, sizeof(lock_dir), "%s", ld);
-    }
+    explicit UblkControllerImpl(const char* ld) : lock_dir(ld) {}
 
     IBlkDevice* new_device(const UblkController::Config& cfg) override {
         if (UblkDeviceImpl::validate(cfg) < 0)
