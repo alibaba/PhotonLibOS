@@ -22,6 +22,7 @@ limitations under the License.
 #include <queue>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <thread>
 #include <unistd.h>
@@ -119,7 +120,7 @@ void print_heap(SleepQueue& sleepq)
     LOG_INFO("    ");
     int i = 0, k = 1;
     for (auto it : sleepq.q) {
-        printf("%llu(%d)", (unsigned long long)it->ts_wakeup, it->idx);
+        printf("%llu(%d)", (unsigned long long)it->ts_wakeup, it->idx.load());
         i++;
         if (i == k) {
             printf("\n");
@@ -736,6 +737,238 @@ void semaphore_test_catch(semaphore* sem, int &step) {
     LOG_DEBUG("+4");
 }
 
+TEST(Semaphore, interrupt_does_not_grant) {
+    semaphore sem;
+    bool done = false;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(1, 1000000));
+        done = true;
+    });
+    auto join = thread_enable_join(th);
+    thread_yield();
+    thread_interrupt(th, -1);
+    thread_yield();
+    EXPECT_FALSE(done);
+    sem.signal(1);
+    thread_join(join);
+    EXPECT_TRUE(done);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, interrupted_head_releases_available_permits) {
+    semaphore sem;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(3, 1000000));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto first = thread_enable_join(th);
+    auto next = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+    }));
+    thread_yield();
+    sem.signal(2);
+    EXPECT_EQ(2u, sem.count());
+    thread_interrupt(th, EINTR);
+    thread_join(first);
+    thread_join(next);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, poll_cannot_claim_a_later_signal) {
+    semaphore sem;
+    bool ran = false;
+    auto sender = thread_enable_join(thread_create11([&] {
+        ran = true;
+        sem.signal(1);
+    }));
+    EXPECT_EQ(-1, sem.wait(1, 0));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    EXPECT_FALSE(ran);
+    thread_join(sender);
+    EXPECT_EQ(0, sem.wait(1, 0));
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, grant_precedes_wakeup) {
+    semaphore sem;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(1, 1000000));
+    });
+    auto join = thread_enable_join(th);
+    thread_yield_to(th);
+    EXPECT_EQ(SLEEPING, thread_stat(th));
+    sem.signal(1);
+    EXPECT_EQ(READY, thread_stat(th));
+    EXPECT_EQ(0u, sem.count());
+    thread_interrupt(th, EINTR);
+    EXPECT_EQ(-1, sem.wait(1, 0));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    thread_join(join);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, remote_batch_debits_only_completed_requests) {
+    semaphore sem;
+    auto first = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+    });
+    auto second = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(3, 1000000));
+    });
+    auto last = thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(4, 1000000));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto a = thread_enable_join(first);
+    auto b = thread_enable_join(second);
+    auto c = thread_enable_join(last);
+    thread_yield();
+    std::thread([&] { sem.signal(6); }).join();
+    EXPECT_EQ(STANDBY, thread_stat(first));
+    EXPECT_EQ(STANDBY, thread_stat(second));
+    EXPECT_EQ(SLEEPING, thread_stat(last));
+    EXPECT_EQ(1u, sem.count());
+    thread_interrupt(last, EINTR);
+    sem.signal(3);
+    thread_join(a);
+    thread_join(b);
+    thread_join(c);
+    EXPECT_EQ(4u, sem.count());
+}
+
+TEST(Semaphore, timeout_releases_eligible_follower) {
+    semaphore sem;
+    auto first = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(3, 1000));
+        EXPECT_EQ(ETIMEDOUT, errno);
+    }));
+    auto second = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+    }));
+    thread_yield();
+    sem.signal(2);
+    thread_join(first);
+    thread_join(second);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(Semaphore, arrivals_respect_queued_demand) {
+    for (bool ordered : {true, false}) {
+        semaphore sem(1, ordered);
+        auto head = thread_create11([&] {
+            EXPECT_EQ(0, sem.wait_interruptible(2, 1000000));
+        });
+        auto join = thread_enable_join(head);
+        thread_yield_to(head);
+        ASSERT_EQ(SLEEPING, thread_stat(head));
+        EXPECT_EQ(1u, sem.count());
+        if (ordered) {
+            EXPECT_EQ(-1, sem.wait(1, 0));
+            EXPECT_EQ(ETIMEDOUT, errno);
+        } else {
+            EXPECT_EQ(0, sem.wait(1, 0));
+            sem.signal(1);
+        }
+        EXPECT_EQ(1u, sem.count());
+        sem.signal(1);
+        EXPECT_EQ(0u, sem.count());
+        thread_join(join);
+    }
+}
+
+TEST(Semaphore, concurrent_completions_publish_results) {
+    for (bool early : {true, false}) {
+        semaphore sem;
+        int result[128] = {};
+        auto waiter = thread_create11([&] {
+            EXPECT_EQ(0, sem.wait(128, 1000000));
+            for (int i = 0; i < 128; ++i)
+                EXPECT_EQ(i + 1, result[i]);
+        });
+        auto join = thread_enable_join(waiter);
+        if (!early) thread_yield_to(waiter);
+        std::thread workers[4];
+        for (int i = 0; i < 4; ++i) {
+            workers[i] = std::thread([&, i] {
+                for (int j = i; j < 128; j += 4) {
+                    result[j] = j + 1;
+                    sem.signal(1);
+                }
+            });
+        }
+        if (!early) thread_join(join);
+        for (auto& w : workers) w.join();
+        if (early) thread_join(join);
+        EXPECT_EQ(0u, sem.count());
+    }
+}
+
+TEST(Semaphore, partial_batch_racing_interrupt) {
+    semaphore sem(1);
+    auto first = thread_create11([&] {
+        EXPECT_EQ(0, sem.wait_interruptible(2));
+    });
+    auto second = thread_create11([&] {
+        EXPECT_EQ(-1, sem.wait_interruptible(3));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto a = thread_enable_join(first);
+    auto b = thread_enable_join(second);
+    thread_yield();
+    // Hold the same lock as an interrupt arriving during a signal.
+    // The sender can pin the first request but must retry the second.
+    second->lock.lock();
+    std::thread sender([&] { sem.signal(4); });
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!first->lock.locked() && std::chrono::steady_clock::now() < until)
+        spin_wait();
+    EXPECT_TRUE(first->lock.locked());
+    prelocked_thread_interrupt(second, EINTR);
+    second->lock.unlock();
+    sender.join();
+    thread_join(a);
+    thread_join(b);
+    EXPECT_EQ(3u, sem.count());
+}
+
+TEST(Semaphore, full_width_balance) {
+    semaphore sem(UINT64_MAX);
+    EXPECT_EQ(0, sem.wait(UINT64_MAX));
+    auto join = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, sem.wait(UINT64_MAX, 1000000));
+    }));
+    thread_yield();
+    sem.signal(UINT64_MAX - 1);
+    EXPECT_EQ(UINT64_MAX - 1, sem.count());
+    sem.signal(1);
+    EXPECT_EQ(0u, sem.count());
+    thread_join(join);
+}
+
+TEST(Semaphore, mixed_counts_keep_resume_policy) {
+    for (bool ordered : {true, false}) {
+        semaphore sem(1, ordered);
+        ASSERT_EQ(0, sem.wait(1));
+        auto big = thread_create11([&] {
+            EXPECT_EQ(-1, sem.wait_interruptible(2));
+            EXPECT_EQ(EINTR, errno);
+        });
+        auto first = thread_enable_join(big);
+        thread_yield_to(big);
+        auto small = thread_create11([&] { EXPECT_EQ(0, sem.wait(1)); });
+        auto second = thread_enable_join(small);
+        thread_yield_to(small);
+        sem.signal(1);
+        EXPECT_EQ(SLEEPING, thread_stat(big));
+        EXPECT_EQ(ordered ? SLEEPING : READY, thread_stat(small));
+        EXPECT_EQ(ordered ? 1u : 0u, sem.count());
+        thread_interrupt(big, EINTR);
+        thread_join(first);
+        thread_join(second);
+        EXPECT_EQ(0u, sem.count());
+    }
+}
+
 TEST(Semaphore, basic) {
     int step = 0;
     semaphore sem(0);
@@ -842,6 +1075,82 @@ void *rwlocktest(void* args) {
     rwl.unlock();
     // LOG_DEBUG("unlocked ", VALUE(id), VALUE(mode));
     return NULL;
+}
+
+TEST(RWLock, grant_leading_readers_before_writer) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    int readers = 0;
+    bool wrote = false;
+    auto read = [&] {
+        ASSERT_EQ(0, lock.lock(RLOCK));
+        EXPECT_FALSE(wrote);
+        ++readers;
+        lock.unlock();
+    };
+    auto a = thread_enable_join(thread_create11(read));
+    auto b = thread_enable_join(thread_create11(read));
+    auto w = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(WLOCK));
+        EXPECT_EQ(2, readers);
+        wrote = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    lock.unlock();
+    // Neither reader has run yet. Both shares have already been assigned.
+    EXPECT_EQ(2, lock.state);
+    EXPECT_EQ(0, readers);
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    EXPECT_TRUE(wrote);
+    lock.unlock();
+    thread_join(a);
+    thread_join(b);
+    thread_join(w);
+}
+
+TEST(RWLock, new_writers_cannot_overtake_queued_reader) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    bool read = false;
+    auto reader = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(RLOCK));
+        read = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    lock.unlock();
+    // Reacquire immediately, before the reader has been scheduled. If this
+    // succeeds ahead of the reader, a loop of writers could starve it.
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    EXPECT_TRUE(read);
+    lock.unlock();
+    thread_join(reader);
+}
+
+TEST(RWLock, interrupted_writer_passes_turn_to_next_writer) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, lock.lock(WLOCK));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto victim = thread_enable_join(th);
+    bool wrote = false;
+    auto writer = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(WLOCK));
+        wrote = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    thread_interrupt(th, EINTR);
+    lock.unlock();
+    // An empty wait queue must not let a newcomer overtake the chosen writer.
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    EXPECT_TRUE(wrote);
+    lock.unlock();
+    thread_join(victim);
+    thread_join(writer);
 }
 
 TEST(RWLock, checklock) {
@@ -1052,6 +1361,149 @@ void test_smp_waitq_resumer(int n, smp_args* args)
         ::usleep(rand()%1024 + 1024);
         args->q.resume_one();
     }
+}
+
+struct CountingEngine : photon::NullEventEngine {
+    std::atomic<int> cancels{0};
+    int waits = 0;
+
+    int cancel_wait() override {
+        ++cancels;
+        return NullEventEngine::cancel_wait();
+    }
+
+    ssize_t wait_and_fire_events(uint64_t timeout) override {
+        if (!timeout) return 0;
+        std::unique_lock<std::mutex> guard(_mutex);
+        ++waits;
+        _cvar.notify_all();
+        _cvar.wait_for(guard, std::chrono::seconds(5), [&] { return notify.load(); });
+        return 0;
+    }
+
+    bool wait_until_armed() {
+        std::unique_lock<std::mutex> guard(_mutex);
+        return _cvar.wait_for(guard, std::chrono::seconds(5), [&] { return waits > 0; });
+    }
+};
+
+TEST(smp, continuous_handoffs_exhaust_probe_budget) {
+    HandoffBudget budget;
+    std::atomic<bool> pending{true};
+    uint64_t stamp = 0;
+    for (uint32_t i = 0; i < HandoffBudget::max_checks; ++i) {
+        stamp += HandoffBudget::quiet_us / 2;
+        ASSERT_TRUE(budget.probe(pending, stamp));
+    }
+    // Repeated hits cannot pay for more spins, even across many milliseconds.
+    for (int i = 0; i < 8; ++i) {
+        stamp += HandoffBudget::quiet_us - 1;
+        EXPECT_FALSE(budget.probe(pending, stamp));
+    }
+    EXPECT_FALSE(budget.probe(pending, stamp - 1));
+    stamp += HandoffBudget::quiet_us;
+    EXPECT_TRUE(budget.probe(pending, stamp));
+    pending = false;
+    EXPECT_FALSE(budget.probe(pending, stamp));
+    pending = true;
+    EXPECT_FALSE(budget.probe(pending, stamp));
+}
+
+TEST(smp, notification_before_sleep) {
+    auto cpu = CURRENT->get_vcpu();
+    CountingEngine engine;
+    auto saved = cpu->master_event_engine;
+    cpu->master_event_engine = &engine;
+    DEFER(cpu->master_event_engine = saved);
+
+    photon::condition_variable cv;
+    semaphore sem;
+    std::vector<join_handle*> joins;
+    for (int i = 0; i < 8; ++i) {
+        joins.push_back(thread_enable_join(thread_create11([&] {
+            EXPECT_EQ(0, cv.wait_no_lock(1000000));
+        })));
+        joins.push_back(thread_enable_join(thread_create11([&] {
+            EXPECT_EQ(0, sem.wait(1, 1000000));
+        })));
+    }
+    auto victim = thread_create11([] {
+        EXPECT_EQ(-1, thread_usleep(1000000));
+        EXPECT_EQ(EINTR, errno);
+    });
+    joins.push_back(thread_enable_join(victim));
+    thread_yield();
+    std::thread([&] {
+        EXPECT_EQ(8, cv.notify_all());
+        sem.signal(8);
+    }).join();
+    EXPECT_EQ(0, engine.cancels.load());
+    EXPECT_EQ(16u, get_info(INFO_STANDBY_THREAD_NUM));
+    // The idler's last check must catch work posted before it armed.
+    EXPECT_FALSE(cpu->wait_for_work(100000));
+    EXPECT_EQ(0, engine.waits);
+    std::thread([&] { thread_interrupt(victim, EINTR); }).join();
+    EXPECT_EQ(0, engine.cancels.load());
+    EXPECT_EQ(17u, get_info(INFO_STANDBY_THREAD_NUM));
+    EXPECT_FALSE(cpu->wait_for_work(100000));
+    for (auto join : joins) thread_join(join);
+    EXPECT_EQ(0u, sem.count());
+}
+
+TEST(smp, interrupt_between_arm_and_wait) {
+    // Deliver from another OS thread after the idler has armed but before
+    // the engine enters its blocking wait. No timing assumptions needed.
+    struct Engine : CountingEngine {
+        photon::thread* victim = nullptr;
+        ssize_t wait_and_fire_events(uint64_t timeout) override {
+            if (!victim) return NullEventEngine::wait_and_fire_events(timeout);
+            std::thread([&] { thread_interrupt(victim, EINTR); }).join();
+            EXPECT_EQ(bool(timeout), notify.load());
+            return NullEventEngine::wait_and_fire_events(timeout);
+        }
+    } engine;
+    auto cpu = CURRENT->get_vcpu();
+    auto saved = cpu->master_event_engine;
+    cpu->master_event_engine = &engine;
+    DEFER(cpu->master_event_engine = saved);
+
+    for (auto timeout : {0, 100000}) {
+        engine.victim = thread_create11([] {
+            EXPECT_EQ(-1, thread_usleep(1000000));
+            EXPECT_EQ(EINTR, errno);
+        });
+        auto join = thread_enable_join(engine.victim);
+        thread_yield_to(engine.victim);
+        EXPECT_TRUE(cpu->wait_for_work(timeout));
+        EXPECT_EQ(timeout ? 1 : 0, engine.cancels.load());
+        engine.victim = nullptr;
+        thread_join(join);
+    }
+}
+
+TEST(smp, notification_during_sleep) {
+    auto cpu = CURRENT->get_vcpu();
+    CountingEngine engine;
+    auto saved = cpu->master_event_engine;
+    cpu->master_event_engine = &engine;
+    DEFER(cpu->master_event_engine = saved);
+
+    photon::condition_variable cv;
+    std::vector<join_handle*> joins;
+    for (int i = 0; i < 8; ++i) {
+        joins.push_back(thread_enable_join(thread_create11([&] {
+            EXPECT_EQ(0, cv.wait_no_lock(1000000));
+        })));
+    }
+    thread_yield();
+    std::thread sender([&] {
+        EXPECT_TRUE(engine.wait_until_armed());
+        EXPECT_EQ(8, cv.notify_all());
+    });
+    EXPECT_TRUE(cpu->wait_for_work(1000000));
+    sender.join();
+    EXPECT_EQ(1, engine.cancels.load());
+    for (auto join : joins) thread_join(join);
 }
 
 TEST(smp, waitq)
@@ -1278,6 +1730,26 @@ TEST(smp, semaphore)
     std_threads_create_join(n, &photon_do,
         n*n, &test_smp_semaphore, &args);
     EXPECT_EQ(args.sem.m_count, n*n*n*n*n + n/2ULL);
+}
+
+TEST(sleep_defer, shutdown_caps_sleep_and_preserves_callback) {
+    int calls = 0;
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, thread_usleep_defer(1000000, [&] { ++calls; }));
+        EXPECT_EQ(EPERM, errno);
+        EXPECT_EQ(-1, thread_usleep(1000000));
+        EXPECT_EQ(EPERM, errno);
+    });
+    auto join = thread_enable_join(th);
+    thread_shutdown(th);
+    for (int i = 0; i < 2; ++i) {
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        EXPECT_LE(th->ts_wakeup, photon::now + 10000);
+        thread_resume(th);
+    }
+    thread_join(join);
+    EXPECT_EQ(1, calls);
 }
 
 TEST(sleep_defer, basic) {
@@ -1753,6 +2225,129 @@ TEST(intrusive_list, split) {
     }
     EXPECT_EQ(3, cnt);
 
+}
+
+TEST(mutex, wake_without_handoff_requeues) {
+    for (bool contending : {false, true}) {
+        photon::mutex m(0, contending);
+        photon::scoped_lock owner(m);
+        bool acquired = false;
+        auto th = thread_create11([&] {
+            photon::scoped_lock lock(m);
+            acquired = true;
+        });
+        auto join = thread_enable_join(th);
+        thread_yield_to(th);
+        thread_interrupt(th, -1);
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        EXPECT_FALSE(acquired);
+        owner.unlock();
+        thread_join(join);
+        EXPECT_TRUE(acquired);
+    }
+}
+
+TEST(mutex, handoff_skips_interrupted_waiter) {
+    photon::mutex m(0);
+    m.lock();
+    int order = 0;
+    auto first = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, m.lock());
+        EXPECT_EQ(0, order++);
+        m.unlock();
+    }));
+    auto victim = thread_create11([&] {
+        EXPECT_EQ(-1, m.lock());
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto second = thread_enable_join(victim);
+    auto third = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, m.lock());
+        EXPECT_EQ(1, order++);
+        m.unlock();
+    }));
+    thread_yield();
+    thread_interrupt(victim, EINTR);
+    m.unlock();
+    // The first waiter owns the mutex even before it runs.
+    EXPECT_EQ(-1, m.try_lock());
+    thread_join(first);
+    thread_join(second);
+    thread_join(third);
+    EXPECT_EQ(2, order);
+}
+
+TEST(condition_variable, notify_as_soon_as_sleeping) {
+    photon::condition_variable cv;
+    auto waiter = CURRENT;
+    std::atomic<bool> stop{false};
+    // Once SLEEPING is visible, the notifier must find the first waiter
+    // even if the vCPU has not finished switching stacks.
+    std::thread notifier([&] {
+        for (int i = 0; !stop.load(); ++i) {
+            while (thread_stat(waiter) != SLEEPING) {
+                if (stop.load()) return;
+                spin_wait();
+            }
+            if (i % 2) {
+                ASSERT_EQ(1, cv.notify_all());
+            } else {
+                ASSERT_EQ(waiter, cv.notify_one());
+            }
+        }
+    });
+    DEFER({ stop = true; notifier.join(); });
+    for (int i = 0; i < 128; ++i) {
+        ASSERT_EQ(0, cv.wait_no_lock(1000000));
+        EXPECT_EQ(nullptr, cv.notify_one());
+        EXPECT_EQ(0, cv.notify_all());
+    }
+}
+
+TEST(condition_variable, notify_and_interrupt_reacquire_mutex) {
+    photon::condition_variable cv;
+    photon::mutex m(0);
+    int finished = 0;
+    auto waiter = [&](int reason) {
+        SCOPED_LOCK(m);
+        int ret = cv.wait(m);
+        int err = errno;
+        EXPECT_EQ(reason ? -1 : 0, ret);
+        if (reason) { EXPECT_EQ(reason, err); }
+        EXPECT_EQ(CURRENT, m.owner.load());
+        ++finished;
+    };
+    auto a = thread_create11(waiter, 0);
+    auto b = thread_create11(waiter, EINTR);
+    auto first = thread_enable_join(a);
+    auto second = thread_enable_join(b);
+    thread_yield();
+    {
+        SCOPED_LOCK(m);
+        EXPECT_EQ(a, cv.notify_one());
+        thread_interrupt(b, EINTR);
+        thread_yield();
+        EXPECT_EQ(0, finished);
+    }
+    thread_join(first);
+    thread_join(second);
+    EXPECT_EQ(2, finished);
+}
+
+TEST(interrupt, ready_preserves_first_reason) {
+    auto victim = thread_create11([] {
+        EXPECT_EQ(EINTR, thread_yield());
+        EXPECT_EQ(0, thread_yield());
+    });
+    auto join = thread_enable_join(victim);
+    thread_yield_to(victim);
+    ASSERT_EQ(states::READY, thread_stat(victim));
+    std::thread([&] {
+        thread_interrupt(victim, EINTR);
+        thread_interrupt(victim, ESHUTDOWN);
+    }).join();
+    thread_join(join);
 }
 
 TEST(interrupt, mutex) {
@@ -2334,6 +2929,20 @@ TEST(WorkStealing, vcpu_churn_with_active_stealer) {
     }
 }
 
+TEST(future, timeout_then_retry) {
+    Future<int> fut;
+    EXPECT_EQ(-1, fut.wait_for(1000));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    fut.get_promise().set_value(42);
+    EXPECT_EQ(42, fut.get());
+
+    Awaiter<StdContext> waiter;
+    EXPECT_EQ(-1, waiter.suspend(0));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    waiter.resume();
+    EXPECT_EQ(0, waiter.suspend(0));
+}
+
 TEST(future, test1) {
     Future<int> fut;
     auto th = thread_create(promise_worker, &fut);
@@ -2392,6 +3001,170 @@ TEST(qrwlock, TryLock) {
     EXPECT_FALSE(mtx.try_lock(WLOCK) == 0);
     mtx.unlock();
     mtx.unlock();
+}
+
+TEST(qrwlock, BargingAndInterruptedRetry) {
+    qrwlock mtx;
+    ASSERT_EQ(0, mtx.lock(RLOCK));
+    auto writer = thread_create11([&] {
+        EXPECT_EQ(-1, mtx.lock(WLOCK, 1000000));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto join = thread_enable_join(writer);
+    thread_yield_to(writer);
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+
+    // A queued writer does not close the reader fast path.
+    EXPECT_EQ(0, mtx.try_lock(RLOCK));
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(READY, thread_stat(writer));
+
+    // Even after notification, the writer must compete for ownership.
+    EXPECT_EQ(0, mtx.try_lock(RLOCK));
+    thread_yield_to(writer);
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+    thread_interrupt(writer, -1);
+    thread_yield_to(writer);
+    EXPECT_EQ(SLEEPING, thread_stat(writer));
+    thread_interrupt(writer, EINTR);
+    thread_join(join);
+    EXPECT_EQ(1u, mtx.lock_state.load());
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(0u, mtx.lock_state.load());
+}
+
+TEST(qrwlock, WakeReferenceSurvivesReacquisition) {
+    qrwlock mtx;
+    photon::semaphore held, release;
+    auto owner = spawn_vcpu(0, [&] {
+        EXPECT_EQ(0, mtx.lock(WLOCK));
+        held.signal(1);
+        release.wait(1);
+        EXPECT_EQ(0, mtx.unlock());
+    });
+    held.wait(1);
+    {
+        // Suspend a slow writer between registration and its retry. The
+        // owner cannot finish checking the queue until this guard drops.
+        SCOPED_LOCK(mtx.cv_unique.q.lock);
+        mtx.register_waiter(true);
+        release.signal(1);
+        while (mtx.lock_state.load() & qrwlock::OWNER_MASK) spin_wait();
+        EXPECT_EQ(0, mtx.try_lock(WLOCK));
+        mtx.register_waiter(false);
+        EXPECT_EQ(0, mtx.unlock());
+        // The earlier unlock still protects the queues from destruction.
+        EXPECT_EQ(1u, mtx.lock_state.load() / qrwlock::WAKE_REF);
+    }
+    owner.join();
+    EXPECT_EQ(0u, mtx.lock_state.load());
+    EXPECT_EQ(0, mtx.try_lock(WLOCK));
+    EXPECT_EQ(0, mtx.unlock());
+}
+
+TEST(qrwlock, ExpiredRetryDoesNotRequeue) {
+    for (int mode : {RLOCK, WLOCK}) {
+        qrwlock mtx;
+        ASSERT_EQ(0, mtx.lock(WLOCK));
+        auto th = thread_create11([&] {
+            EXPECT_EQ(-1, mtx.lock(mode, 10000));
+            EXPECT_EQ(ETIMEDOUT, errno);
+        });
+        auto join = thread_enable_join(th);
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        // Remove the waiter from the timer heap before its deadline.
+        // It then loses the retry after the original deadline has passed.
+        thread_interrupt(th, -1);
+        while (photon::__update_now() < th->ts_wakeup) spin_wait();
+        thread_yield_to(th);
+        EXPECT_EQ(DONE, thread_stat(th));
+        thread_join(join);
+        EXPECT_EQ(0, mtx.unlock());
+    }
+}
+
+TEST(qrwlock, CancellationAtReaderLimitDisarmsBothWakeups) {
+    qrwlock mtx;
+    constexpr auto limit = qrwlock::MAX_SHARED_LOCK_COUNT;
+    for (uint64_t i = 0; i < limit; ++i)
+        ASSERT_EQ(0, mtx.try_lock(RLOCK));
+
+    // A reader can wake when a slot opens and a writer on final release.
+    // Cancelling the last waiter must disarm both future wakeups.
+    auto reader = thread_create11([&] {
+        EXPECT_EQ(-1, mtx.lock(RLOCK));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto join = thread_enable_join(reader);
+    thread_yield_to(reader);
+    EXPECT_EQ(2u, mtx.lock_state.load() / qrwlock::WAKE_REF);
+    thread_interrupt(reader, EINTR);
+    thread_join(join);
+    EXPECT_EQ(limit, mtx.lock_state.load());
+    for (uint64_t i = 0; i < limit; ++i)
+        ASSERT_EQ(0, mtx.unlock());
+    EXPECT_EQ(0u, mtx.lock_state.load());
+}
+
+TEST(qrwlock, ReaderSlotReopensBeforeLastUnlock) {
+    qrwlock mtx;
+    constexpr auto limit = qrwlock::MAX_SHARED_LOCK_COUNT;
+    for (uint64_t i = 0; i < limit; ++i)
+        ASSERT_EQ(0, mtx.try_lock(RLOCK));
+    EXPECT_EQ(-1, mtx.try_lock(RLOCK));
+    auto reader = thread_create11([&] {
+        ASSERT_EQ(0, mtx.lock(RLOCK, 1000000));
+        EXPECT_EQ(-1, mtx.try_lock(RLOCK));
+        EXPECT_EQ(0, mtx.unlock());
+    });
+    auto join = thread_enable_join(reader);
+    thread_yield_to(reader);
+    EXPECT_EQ(SLEEPING, thread_stat(reader));
+    EXPECT_EQ(0, mtx.unlock());
+    EXPECT_EQ(READY, thread_stat(reader));
+    thread_join(join);
+    for (uint64_t i = 1; i < limit; ++i)
+        ASSERT_EQ(0, mtx.unlock());
+    EXPECT_EQ(0u, mtx.lock_state.load());
+}
+
+TEST(qrwlock, RemoteWriterWakesWriterThenReaders) {
+    qrwlock mtx;
+    photon::semaphore held, release;
+    auto owner = spawn_vcpu(0, [&] {
+        EXPECT_EQ(0, mtx.lock(WLOCK));
+        held.signal(1);
+        EXPECT_EQ(0, release.wait(1));
+        EXPECT_EQ(0, mtx.unlock());
+    });
+    EXPECT_EQ(0, held.wait(1));
+    int order = 0;
+    auto waiter = [&](int mode) {
+        auto th = thread_create11([&, mode] {
+            ASSERT_EQ(0, mtx.lock(mode, 1000000));
+            if (mode == WLOCK) EXPECT_EQ(0, order);
+            else EXPECT_GT(order, 0);
+            ++order;
+            EXPECT_EQ(0, mtx.unlock());
+        });
+        auto join = thread_enable_join(th);
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        return join;
+    };
+    auto first = waiter(RLOCK);
+    auto second = waiter(RLOCK);
+    auto writer = waiter(WLOCK);
+    release.signal(1);
+    thread_join(writer);
+    thread_join(first);
+    thread_join(second);
+    owner.join();
+    EXPECT_EQ(3, order);
+    EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
 TEST(qrwlock, MultipleReaders) {
@@ -2526,6 +3299,7 @@ TEST(qrwlock, LockTimeout) {
 
     photon::thread_join(jh);
     mtx.unlock();
+    EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
 TEST(qrwlock, WriteLockTimeout) {
@@ -2546,6 +3320,7 @@ TEST(qrwlock, WriteLockTimeout) {
 
     photon::thread_join(jh);
     mtx.unlock();
+    EXPECT_EQ(0u, mtx.lock_state.load());
 }
 
 int main(int argc, char** arg)

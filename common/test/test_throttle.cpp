@@ -145,6 +145,91 @@ TEST(Throttle, long_sleep) {
     test_with_idle([] { photon::thread_usleep(1100ULL * 1000); });
 }
 
+TEST(Throttle, queued_consumers_cannot_drain_partial_refills) {
+    photon::throttle t(100, 1000000000, 100);
+    ASSERT_EQ(0, t.consume(99));
+    int order = 0;
+    auto first = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(0, t.consume(3));
+        EXPECT_EQ(1, ++order);
+    }));
+    auto next = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(0, t.consume(1));
+        EXPECT_EQ(2, ++order);
+    }));
+    photon::thread_yield();
+    t.restore(1);
+    EXPECT_EQ(-1, t.try_consume(1));
+    EXPECT_EQ(ETIMEDOUT, errno);
+    EXPECT_EQ(0, t.try_consume(0));
+    t.restore(2);
+    photon::thread_join(first);
+    photon::thread_join(next);
+    EXPECT_EQ(2, order);
+}
+
+TEST(Throttle, keep_turn_across_refill_timeouts) {
+    // Ten tokens per slice. Continuous one-slice requests must not
+    // postpone a ten-slice request until the entire stream stops.
+    photon::throttle t(1000, 1000000, 100);
+    ASSERT_EQ(0, t.consume(500));
+    ASSERT_EQ(0, t.consume(500));
+    bool large_done = false;
+    auto small = photon::thread_enable_join(photon::thread_create11([&] {
+        for (int i = 0; i < 40 && !large_done; ++i)
+            EXPECT_EQ(0, t.consume(10));
+        EXPECT_TRUE(large_done);
+    }));
+    auto large = photon::thread_enable_join(photon::thread_create11([&] {
+        EXPECT_EQ(0, t.consume(100));
+        large_done = true;
+    }));
+    photon::thread_join(small);
+    photon::thread_join(large);
+}
+
+TEST(Throttle, smaller_limit_releases_overdue_turn) {
+    photon::throttle t(1000, 100000000, 10);
+    ASSERT_EQ(0, t.consume(999));
+    auto large = photon::thread_create11([&] {
+        EXPECT_EQ(-1, t.consume(150));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto join = photon::thread_enable_join(large);
+    photon::thread_yield_to(large);
+    // Drive four slice timeouts without waiting for a real refill.
+    for (int i = 0; i < 4; ++i) {
+        photon::thread_interrupt(large, ETIMEDOUT);
+        photon::thread_yield_to(large);
+    }
+    EXPECT_EQ(-1, t.try_consume(1));
+    t.update(100);
+    photon::thread_interrupt(large, ETIMEDOUT);
+    photon::thread_yield_to(large);
+    EXPECT_EQ(0, t.try_consume(1));
+    photon::thread_interrupt(large, EINTR);
+    photon::thread_join(join);
+}
+
+TEST(Throttle, interrupt_waiting_consumer) {
+    photon::throttle t(100, 1000000000, 100);
+    ASSERT_EQ(0, t.consume(99));
+    auto wait = [&] {
+        EXPECT_EQ(-1, t.consume(2));
+        EXPECT_EQ(EINTR, errno);
+    };
+    auto first = photon::thread_create11(wait);
+    auto next = photon::thread_create11(wait);
+    auto a = photon::thread_enable_join(first);
+    auto b = photon::thread_enable_join(next);
+    photon::thread_yield();
+    photon::thread_interrupt(next, EINTR);
+    photon::thread_join(b);
+    photon::thread_interrupt(first, EINTR);
+    photon::thread_join(a);
+    EXPECT_EQ(0, t.try_consume(1));
+}
+
 TEST(Throttle, try_consume) {
     // using throttle to limit action
     photon::throttle t(100);

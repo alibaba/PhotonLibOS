@@ -8,6 +8,8 @@ namespace photon {
 class throttle {
 protected:
     photon::semaphore sem;
+    // Serialize overdue requests across refill timeouts.
+    photon::mutex m_turn{0};
     uint64_t last_retrieve = 0;
     uint64_t m_limit = -1ULL;
     uint64_t m_limit_per_slice = -1ULL;
@@ -65,40 +67,55 @@ public:
         // TODO: Handle the situation when throttle limit is extremely low
         assert(amount < m_limit);
 
-        int ret = -1;
-        int err = ETIMEDOUT;
-        do {
+        if (!amount) return 0;
+        // Allow competing requests a refill budget equal to our own.
+        // Count only timeouts after admission, not priority delays.
+        uint64_t budget = m_limit_per_slice
+            ? 2 * (1 + (amount - 1) / m_limit_per_slice) : UINT64_MAX;
+        while (true) {
+            // update() can shrink the bucket while a request is asleep.
+            // Leave both queues until the request fits again.
+            if (unlikely(amount > m_limit)) {
+                if (photon::thread_usleep(m_time_window_per_slice) != 0)
+                    return -1;
+                continue;
+            }
             try_signal();
             auto& starving_slice_num = m_starving_slice_num[int(prio)];
             if (starving_slice_num * 100 > m_slice_num * starving_percent) {
-                // Avoid the high priority requests consumed all tokens,
-                // and make the low priority ones starving.
                 starving_slice_num = 0;
-                goto break_starving;
-            }
-            if (sem.count() * 100 < m_limit * fulfil_percent) {
-                // Request are fulfilled only if they saw enough percent of tokens,
-                // otherwise wait a `time_window_per_slice`.
-                int sleep_ret = photon::thread_usleep(m_time_window_per_slice);
-                if (sleep_ret != 0) {
-                    // Interrupted, just return
+            } else if (sem.count() * 100 < m_limit * fulfil_percent) {
+                if (photon::thread_usleep(m_time_window_per_slice) != 0)
                     return -1;
-                }
-                starving_slice_num++;
+                ++starving_slice_num;
                 continue;
             }
-break_starving:
-            ret = sem.wait_interruptible(amount, m_time_window_per_slice);
-            err = errno;
-        } while (ret < 0 && err == ETIMEDOUT);
-        if (ret < 0) {
-            errno = err;
-            return ret;
+
+            // Normal requests still compete by slice. Once overdue, keep
+            // the turn until enough tokens accumulate or we are interrupted.
+            locker<mutex> turn(m_turn, 0);
+            if (!budget || m_turn.locked()) {
+                if (turn.lock(false) < 0) return -1;
+                if (unlikely(amount > m_limit)) continue;
+                try_signal();
+            }
+            while (true) {
+                int ret = sem.wait_interruptible(amount, m_time_window_per_slice);
+                if (ret == 0 || errno != ETIMEDOUT) return ret;
+                if (budget) {
+                    --budget;
+                    break;
+                }
+                if (unlikely(amount > m_limit)) break;
+                try_signal();
+            }
         }
-        return 0;
     }
 
     int try_consume(uint64_t amount) {
+        if (!amount) return 0;
+        if (m_turn.lock(0) < 0) return -1;
+        DEFER(m_turn.unlock());
         try_signal();
         return sem.wait(amount, 0);
     }

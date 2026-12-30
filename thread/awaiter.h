@@ -50,13 +50,14 @@ struct Awaiter<PhotonContext> {
 template <>
 struct Awaiter<StdContext> {
     std::promise<void> p;
+    std::future<void> result = p.get_future();
     void resume() { return p.set_value(); }
     int suspend(Timeout timeout = {}) {
         auto duration = timeout.std_duration();
         if (duration == std::chrono::microseconds().max()) {
-            p.get_future().wait();
+            result.wait();
         } else {
-            auto ret = p.get_future().wait_for(duration);
+            auto ret = result.wait_for(duration);
             if (ret == std::future_status::timeout) {
                 errno = ETIMEDOUT;
                 return -1;
