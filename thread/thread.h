@@ -102,6 +102,10 @@ namespace photon
     // suspend CURRENT thread for specified time duration, and switch
     // control to other threads, resuming possible sleepers.
     // Return 0 if timeout, return -1 if interrupted, and errno is set by the interrupt invoker.
+    // An already-expired timeout (e.g. usleep(0)) only yields once, but the yield
+    // also requests one event poll on the vCPU: fd interests registered across it,
+    // such as a zero-timeout wait_for_fd(), are checked immediately rather than
+    // at the idle loop's next periodic poll.
     int thread_usleep(Timeout timeout);
 
     inline int thread_usleep(uint64_t useconds) {

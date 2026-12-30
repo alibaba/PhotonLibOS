@@ -546,6 +546,8 @@ namespace photon
         // threads scheduled by other vCPUs are added to standbyq by those vCPUs,
         // then moved to runq later by this vCPU at some proper occasion.
         thread_list standbyq;
+        // set by usleep(0) on this vCPU's own thread, consumed by its idler
+        bool poll_requested = false;
     };
     // the should locate in a same cache line, to
     // ensure consistent access from another vcpu
@@ -1431,6 +1433,13 @@ insert_list:
         return sw;
     }
     inline int yield_as_sleep() {
+        // usleep(0) is a scheduling point: ask the idler for one event poll, so that
+        // a zero-timeout wait_for_fd() -- whose interest is registered across this
+        // very yield -- sees fd readiness now rather than at the idler's next
+        // periodic poll. The idler resumes right after its own thread_yield()
+        // below, i.e. while the interest is still registered, so the event is
+        // delivered.
+        CURRENT->get_vcpu()->poll_requested = true;
         int ret = thread_yield();
         if (unlikely(ret)) { errno = ret; return -1; }
         return 0;
@@ -2169,9 +2178,11 @@ insert_list:
                 thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
-                if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
+                if (!vcpu->poll_requested &&
+                    vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
                     sat_sub(now, last_idle) < 1000ULL) continue;
                 auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                vcpu->poll_requested = false;
                 if (n > 0)
                     interval = initial_interval;
                 else if (n == 0)
