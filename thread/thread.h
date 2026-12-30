@@ -165,14 +165,7 @@ namespace photon
     };
 
     // this function doesn't affect whether WS is enabled or not for the thread
-    inline void thread_pause_work_stealing(bool flag, thread* th = CURRENT) {
-        auto& flags = ((partial_thread*)th)->flags;
-        if (flag) {
-            flags |= THREAD_PAUSE_WORK_STEALING;
-        } else {
-            flags &= ~THREAD_PAUSE_WORK_STEALING;
-        }
-    }
+    void thread_pause_work_stealing(bool flag, thread* th = CURRENT);
     #define SCOPED_PAUSE_WORK_STEALING               \
         thread_pause_work_stealing(true);            \
         DEFER(thread_pause_work_stealing(false));
@@ -299,13 +292,18 @@ namespace photon
         waitq(waitq&& rhs) = delete;
         void operator = (const waitq&) = delete;
         void operator = (waitq&&) = delete;
-        ~waitq() { assert(q.th == nullptr); }
+        ~waitq() { assert(q.empty()); }
 
     protected:
-        struct {
-            thread* th = nullptr;           // the first thread in queue, if any
+        struct wait_queue {
+            std::atomic<thread*> th{nullptr};
             spinlock lock;
-            operator bool () { return th; }
+
+            // Only the empty check may bypass lock. Never dereference an
+            // unlocked snapshot, since the waiter may already have exited.
+            bool empty() const { return !th.load(std::memory_order_acquire); }
+            operator bool() const { return !empty(); }
+            thread* front() const { return th.load(std::memory_order_relaxed); }
         } q;
     };
 
