@@ -1,8 +1,9 @@
-// Tests for io/epoll.cpp: what a single event poll owes to a zero-timeout
-// wait_for_fd() caller. Such a caller gets exactly one poll, so anything a poll
-// leaves behind is a missed event for it. Covers the two misses a poll used to
-// have: the idler yielding before its first poll on a fresh vCPU, and a batch of
-// ready fds larger than the engine's epoll_wait buffer.
+// Tests for the epoll event engines (io/epoll.cpp, io/epoll-ng.cpp): what a
+// single event poll owes to a zero-timeout wait_for_fd() caller. Such a caller
+// gets exactly one poll, so anything a poll leaves behind is a missed event for
+// it. Covers the two misses a poll used to have: the idler yielding before its
+// first poll on a fresh vCPU, and a batch of ready fds larger than the engine's
+// epoll_wait buffer.
 #include <photon/photon.h>
 #include <photon/io/fd-events.h>
 #include <photon/thread/thread.h>
@@ -54,7 +55,12 @@ TEST(ManyReadyFds, one_poll_reports_all_zero_timeout_waiters) {
 int main(int argc, char** argv) {
     auto efd = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd < 0) return 1;
-    if (photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE) < 0)
+#ifdef TEST_ENGINE_EPOLL_NG
+    auto engine = photon::INIT_EVENT_EPOLL_NG;
+#else
+    auto engine = photon::INIT_EVENT_EPOLL;
+#endif
+    if (photon::init(engine, photon::INIT_IO_NONE) < 0)
         return 1;
     fresh_vcpu_ret = photon::wait_for_fd_readable(efd, 0);
     close(efd);

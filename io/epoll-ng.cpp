@@ -144,6 +144,9 @@ public:
 #define poller(x) (pl[(int)x])
 
     int evfd = -1;
+    // set by wait_for_events() when a poller's last reap filled its buffer,
+    // i.e. more ready fds may be left behind in that poller
+    bool _full_batch = false;
 
     int init() {
         for (int i = 0; i < 4; i++) {
@@ -223,6 +226,7 @@ public:
     template <typename DataCB, typename FDCB>
     int wait_for_events(uint64_t timeout, const DataCB& datacb,
                          const FDCB& fdcb, size_t count = SIZE_MAX) {
+        _full_batch = false;
         auto notify = [&]() {
             int fired = 0, turn;
             do {
@@ -250,6 +254,7 @@ public:
                             auto& p = poller(data.u64);
                             if (p.reap(0, count - engine.remains) < 0) error = -1;
                             count -= p.remains;
+                            _full_batch |= p.remains == (int)LEN(p.events);
                             return;
                         }
                         case (uint64_t)POLLERTYPE::EVENT:
@@ -285,17 +290,28 @@ public:
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout) override {
         ssize_t n = 0;
-        int ret = wait_for_events(
-            timeout,
-            [&](epoll_data_t data) __INLINE__ {
-                assert(data.ptr);
-                auto waiter = (Event*)data.ptr;
-                rm_interest(*waiter);
-                thread_interrupt((thread*)waiter->data, EOK);
-                n++;
-            },
-            [&]() __INLINE__ { return true; });
-        return ret < 0 ? -1 : n;
+        bool oneshot = true;
+        // A zero-timeout waiter gets this poll only, so a full batch must not
+        // leave ready fds behind: keep reaping until a batch comes back short.
+        // Persistent interests would be reported again from every epoll_wait,
+        // so a batch containing one is not followed up.
+        do {
+            oneshot = true;
+            int ret = wait_for_events(
+                timeout,
+                [&](epoll_data_t data) __INLINE__ {
+                    assert(data.ptr);
+                    auto waiter = (Event*)data.ptr;
+                    oneshot &= (waiter->interests & ONE_SHOT) != 0;
+                    rm_interest(*waiter);
+                    thread_interrupt((thread*)waiter->data, EOK);
+                    n++;
+                },
+                [&]() __INLINE__ { return true; });
+            if (ret < 0) return n ? n : -1;
+            timeout = 0;
+        } while (_full_batch && oneshot);
+        return n;
     }
     virtual int cancel_wait() override { return eventfd_write(evfd, 1); }
 

@@ -200,6 +200,9 @@ ok:     entry.interests |= eint;
 
     epoll_event _events[16];
     uint16_t _events_remain = 0;
+    // set by wait_for_events() when it consumed a full batch of one-shot
+    // interests only, i.e. more ready fds may be left behind
+    bool _full_oneshot_batch = false;
     int do_epoll_wait(uint64_t timeout) {
         assert(_events_remain == 0);
         uint8_t cool_down_ms = 1;
@@ -229,7 +232,6 @@ ok:     entry.interests |= eint;
                          const FDCB& fdcb) {
         int reaped = 0;
         if (!_events_remain) {
-    again:
             reaped = do_epoll_wait(timeout);
             if (reaped < 0) return -1;
         }
@@ -265,13 +267,7 @@ ok:     entry.interests |= eint;
                 oneshot = false;   // stays registered, would be reported again
             }
         }
-        // A full batch may have left ready fds behind, and a zero-timeout waiter
-        // gets no later poll: reap the rest now. Every such batch retires at
-        // least one one-shot interest, so this ends.
-        if (!_events_remain && oneshot && reaped == (int)LEN(_events)) {
-            timeout = 0;
-            goto again;
-        }
+        _full_oneshot_batch = !_events_remain && oneshot && reaped == (int)LEN(_events);
         return 0;
     }
     virtual ssize_t wait_for_events(void** data, size_t count,
@@ -297,14 +293,22 @@ ok:     entry.interests |= eint;
     }
     virtual ssize_t wait_and_fire_events(uint64_t timeout) override {
         ssize_t n = 0;
-        int ret = wait_for_events(timeout,
-            [&](void* data) __INLINE__ {
-                assert(data);
-                thread_interrupt((thread*)data, EOK);
-                n++;
-            },
-            [&]() __INLINE__ { return true; });
-        return ret < 0 ? -1 : n;
+        // A zero-timeout waiter gets this poll only, so a full batch must not
+        // leave ready fds behind: keep reaping until a batch comes back short.
+        // Persistent interests would be reported again from every epoll_wait,
+        // so a batch containing one is not followed up (see wait_for_events()).
+        do {
+            int ret = wait_for_events(timeout,
+                [&](void* data) __INLINE__ {
+                    assert(data);
+                    thread_interrupt((thread*)data, EOK);
+                    n++;
+                },
+                [&]() __INLINE__ { return true; });
+            if (ret < 0) return n ? n : -1;
+            timeout = 0;
+        } while (_full_oneshot_batch);
+        return n;
     }
     virtual int cancel_wait() override { return eventfd_write(_evfd, 1); }
 
