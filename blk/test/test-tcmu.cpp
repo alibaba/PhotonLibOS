@@ -51,6 +51,7 @@ limitations under the License.
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +61,12 @@ limitations under the License.
 
 namespace photon {
 namespace blk {
+
+// wait_for_event writes to caller-provided storage. Keep the original offsets
+// and size, using the spare bytes after attr for the new block geometry.
+static_assert(offsetof(TcmuHBA::Event, dev_id) == 8, "TCMU event dev_id moved");
+static_assert(offsetof(TcmuHBA::Event, bs_name) == 14, "TCMU event name moved");
+static_assert(sizeof(TcmuHBA::Event) == 608, "TCMU event grew");
 
 // The namespaces this suite claims: its configfs HBA directory (and a second one
 // for the two-instance test), the ownership tag written into dev_config, and the
@@ -288,6 +295,20 @@ static std::string wait_photon_sd(uint64_t expect_sectors, int tries = 5000) {
     return "";
 }
 
+// a /sys/block/<sd>/queue attribute. The queue's files are populated by async
+// work after the disk has shown its size -- the same work get_device_node()
+// waits for -- so a value that is not there yet (or still the default) is read
+// again rather than failed: a read taken right after the size shows, with
+// another tcm_loop LUN torn down just before, has been seen to miss the file.
+static bool wait_queue_attr(const std::string& sd, const char* attr, const char* expect, int tries = 5000) {
+    for (int i = 0; i < tries; i++) {
+        std::string v;
+        if (sysfs_read("/sys/block/" + sd.substr(5) + "/queue/" + attr, v) && v == expect) return true;
+        photon::thread_usleep(1000);
+    }
+    return false;
+}
+
 // open a freshly-scanned /dev/sdX, retrying the brief window where the device
 // node exists (state=running) but open() still returns ENXIO until the block
 // layer settles. Must be called off the photon vcpu (from a worker std::thread);
@@ -467,7 +488,7 @@ public:
         BlkDevInfo info;
         info.identity = ev.bs_name;
         info.size = ev.size;
-        info.sector_size_shift = 9;   // tcmu is always a 512-byte sector
+        info.sector_size_shift = ev.sector_size_shift;   // the registration's block, not a guess
         info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
         TcmuHBA::Config cfg(info);
         cfg.adopt_external = true;
@@ -535,7 +556,7 @@ public:
         BlkDevInfo i;
         i.identity = TEST_IDENTITY;
         i.size = IMG_SIZE;
-        i.sector_size_shift = 9;  // tcmu is always 512-byte sector
+        i.sector_size_shift = 9;  // the 512-byte default; block_size_4k asks for another
         i.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
         return i;
     }
@@ -630,14 +651,39 @@ TEST_F(TcmuTest, config_validation) {
     EXPECT_EQ(nullptr, sys->new_device(bad));
     EXPECT_EQ(EINVAL, errno);
 
-    // tcmu has its own validate() rather than validate_info(), so the dependency the
-    // other transports enforce has to be enforced here too: the read-zero promise
-    // without a discard to attach it to would advertise LBPRZ with LBPME clear
+    // the block is bounded to 512..4096 whatever the shift says: outside that
+    // range the config is refused before any shift is taken (64 would be UB)
+    for (uint8_t shift : {uint8_t(8), uint8_t(13), uint8_t(64)}) {
+        bad = cfg;
+        bad.info.sector_size_shift = shift;
+        errno = 0;
+        EXPECT_EQ(nullptr, sys->new_device(bad)) << "shift " << (int)shift;
+        EXPECT_EQ(EINVAL, errno) << "shift " << (int)shift;
+    }
+
+    // a 4 KiB block the size is not a multiple of
+    bad = cfg;
+    bad.info.sector_size_shift = 12;
+    bad.info.size = IMG_SIZE + 512;
+    errno = 0;
+    EXPECT_EQ(nullptr, sys->new_device(bad));
+    EXPECT_EQ(EINVAL, errno);
+
+    // tcmu's validate() gets the dependency the other transports have from
+    // validate_info(): the read-zero promise without a discard to attach it to
+    // would advertise LBPRZ with LBPME clear
     bad = cfg;
     bad.info.features = FEATURE_FLUSH | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
     errno = 0;
     EXPECT_EQ(nullptr, sys->new_device(bad));
     EXPECT_EQ(EINVAL, errno);
+
+    // 4 KiB is accepted at construction: whether the kernel takes it is start()'s
+    bad = cfg;
+    bad.info.sector_size_shift = 12;
+    auto fourk = sys->new_device(bad);
+    ASSERT_NE(nullptr, fourk);
+    delete fourk;
 
     // a null backend is start()'s to reject: it is not part of the config
     auto dev = sys->new_device(cfg);
@@ -802,6 +848,182 @@ TEST_F(TcmuTest, loopback_io) {
     for (size_t i = 0; i < IO_LEN; i++)
         wbuf[i] = (char)(i * 7 + 3);
     EXPECT_EQ(0, device_io(sd, wbuf, /*verify_backend=*/true));
+}
+
+// A 4 KiB block: create_backstore() carries hw_block_size in the control
+// options, and the kernel either takes it -- the backstore attrib and the sdX the
+// LUN shows then both say 4096 -- or keeps 512, which start() must refuse with
+// ENOTSUP and roll the registration back, leaving the caller free to retry
+// through an aligned adapter at 512. A kernel that has the option cannot produce
+// that refusal, so the fallback branch below runs only where it is the real
+// behaviour and not an artefact of the test.
+TEST_F(TcmuTest, block_size_4k) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    cfg.info.sector_size_shift = 12;
+    auto dev = sys->new_device(cfg);
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    if (dev->start(file) < 0) {
+        EXPECT_EQ(ENOTSUP, errno) << "start() failed for another reason: " << strerror(errno);
+        EXPECT_NE(0, ::access(BS_PATH, F_OK)) << "the refused registration was left behind";
+        EXPECT_NE(0, ::access(LB_PATH, F_OK)) << "the refused LUN was left behind";
+        return report_skip("this kernel keeps the tcmu block at 512 (no hw_block_size option)");
+    }
+    DEFER(dev->shutdown());
+    std::string v;
+    ASSERT_TRUE(sysfs_read(std::string(BS_PATH) + "/attrib/hw_block_size", v));
+    EXPECT_EQ("4096", v);
+
+    // /sys/block/<sd>/size is in 512-byte units whatever the logical block is,
+    // so the LUN is found by the same size as the 512-byte tests; the block
+    // layer's own view is where the 4 KiB must show
+    std::string sd = wait_photon_sd(IMG_SIZE / 512);
+    ASSERT_FALSE(sd.empty()) << "no /dev/sdX appeared for the tcm_loop LUN";
+    EXPECT_TRUE(wait_queue_attr(sd, "logical_block_size", "4096")) << "the initiator did not see 4 KiB logical blocks";
+
+    std::vector<char> wbuf(IO_LEN);
+    for (size_t i = 0; i < IO_LEN; i++)
+        wbuf[i] = (char)(i * 7 + 3);
+    EXPECT_EQ(0, device_io(sd, wbuf, /*verify_backend=*/true));
+
+    ASSERT_EQ(0, dev->detach(true));
+    bool found = false;
+    for (const auto& info : sys->list_orphans()) {
+        if (info.identity == TEST_IDENTITY) {
+            found = true;
+            EXPECT_EQ(12, info.sector_size_shift);
+        }
+    }
+    ASSERT_TRUE(found);
+    EXPECT_EQ(0, dev->start(file));
+}
+
+// A fresh object that never passed validation has no registration to shut
+// down. In particular it must not re-open the ring with a returned backend,
+// or remove the detached owner's LUN when the attempt is destroyed.
+TEST_F(TcmuTest, failed_first_adoption_leaves_shutdown_to_the_owner) {
+    if (skip_reason) return;
+    auto cfg = make_cfg(/*loopback=*/true);
+    auto owner = sys->new_device(cfg);
+    ASSERT_NE(nullptr, owner);
+    DEFER(delete owner);
+    ASSERT_EQ(0, owner->start(file));
+    ASSERT_EQ(0, owner->detach(true));
+    std::string lun = std::string(LB_PATH) + "/tpgt_1/lun/lun_0/" + TEST_IDENTITY;
+    ASSERT_EQ(0, ::access(lun.c_str(), F_OK));
+
+    // Independent registry, same configfs and device lock (as in another daemon).
+    auto peer = new_tcmu_hba(SUITE_SUBTYPE, DEV_CONFIG_PREFIX, SUITE_LOCKS);
+    ASSERT_NE(nullptr, peer);
+    DEFER(delete peer);
+    cfg.info.sector_size_shift = 12;   // owner registered 512-byte blocks
+    {
+        std::atomic<int> destroyed{0};
+        auto adopter = peer->new_device(cfg);
+        ASSERT_NE(nullptr, adopter);
+        DEFER(delete adopter);
+        auto bk = new test::CountingFile(file, &destroyed);
+        ASSERT_EQ(-1, adopter->start(bk, /*ownership=*/true));
+        EXPECT_EQ(EINVAL, errno);
+        ASSERT_EQ(0, destroyed.load());
+        delete bk;
+        EXPECT_EQ(0, adopter->shutdown());
+        EXPECT_EQ(0, adopter->shutdown());
+    }
+    EXPECT_TRUE(lock_free(TEST_IDENTITY));
+    EXPECT_EQ(0, ::access(BS_PATH, F_OK));
+    EXPECT_EQ(0, ::access(lun.c_str(), F_OK));
+    EXPECT_EQ(0, owner->shutdown());
+    EXPECT_NE(0, ::access(BS_PATH, F_OK));
+    EXPECT_NE(0, ::access(lun.c_str(), F_OK));
+}
+
+// A failed restart after detach() must leave what detach() kept. detach()
+// retains the registration and the LUN on purpose, for a later start(); when
+// that start() fails -- here on a size drift the operator introduced while the
+// device was detached, which validate_existing() sees before it clears `created`
+// -- the failure path used to roll back as if this attempt had made them: it
+// detached the LUN and destroyed the registration. Only what an attempt acquires
+// is undone now; what it found stays, and stays tracked -- across any number of
+// failed restarts -- so that a later start() can take it over and shutdown()
+// can still remove it.
+TEST_F(TcmuTest, failed_restart_after_detach_keeps_what_detach_kept) {
+    if (skip_reason) return;
+    auto dev = sys->new_device(make_cfg(/*loopback=*/true));
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(file));
+    ASSERT_EQ(0, dev->detach(/*wait_pending=*/true));
+    std::string lun = std::string(LB_PATH) + "/tpgt_1/lun/lun_0/" + TEST_IDENTITY;
+    ASSERT_EQ(0, ::access(lun.c_str(), F_OK)) << "detach did not keep the LUN";
+
+    // the kernel commits the attrib before any reply, so validate_existing()
+    // reads the operator's value
+    std::string dev_size = std::string(BS_PATH) + "/attrib/dev_size";
+    ASSERT_EQ(0, cfs_write(dev_size, std::to_string(IMG_SIZE + 512)));
+    // Two failed restarts in a row: the second must find the same kept state as
+    // the first, whatever the first one left behind in the object's flags
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        errno = 0;
+        EXPECT_EQ(-1, dev->start(file)) << "attempt " << attempt;
+        EXPECT_EQ(EINVAL, errno) << "attempt " << attempt;
+        EXPECT_EQ(0, ::access(BS_PATH, F_OK)) << "attempt " << attempt << " destroyed the retained registration";
+        EXPECT_EQ(0, ::access(lun.c_str(), F_OK)) << "attempt " << attempt << " detached the retained LUN";
+        EXPECT_TRUE(lock_free(TEST_IDENTITY)) << "attempt " << attempt << " kept the lock";
+    }
+    // and shutdown() still knows about both, and removes them
+    EXPECT_EQ(0, dev->shutdown());
+    EXPECT_NE(0, ::access(BS_PATH, F_OK));
+    EXPECT_NE(0, ::access(lun.c_str(), F_OK));
+
+    // with the registration gone the same object starts over from scratch
+    ASSERT_EQ(0, dev->start(file));
+    DEFER(dev->shutdown());
+    EXPECT_NE(nullptr, dev->get_device_node());
+}
+
+// A restart that cannot take the device's claim must change nothing. After
+// detach() another server may hold the tombstone, and the restart then fails
+// with EBUSY before it touches configfs. That failure used to run the same
+// rollback as one that had acquired something: with `created` still set from the
+// first run, it destroyed the registration the other holder was about to serve,
+// and detached the LUN with it. Nothing is undone without the claim now, and the
+// backend is still handed back to the caller rather than kept or deleted.
+TEST_F(TcmuTest, failed_restart_without_the_claim_keeps_what_detach_kept) {
+    if (skip_reason) return;
+    auto dev = sys->new_device(make_cfg(/*loopback=*/true));
+    ASSERT_NE(nullptr, dev);
+    DEFER(delete dev);
+    ASSERT_EQ(0, dev->start(file));
+    ASSERT_EQ(0, dev->detach(/*wait_pending=*/true));
+    std::string lun = std::string(LB_PATH) + "/tpgt_1/lun/lun_0/" + TEST_IDENTITY;
+    ASSERT_EQ(0, ::access(lun.c_str(), F_OK));
+
+    // another server holds the tombstone
+    std::string lp = lock_path(TEST_IDENTITY);
+    int fd = ::open(lp.c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(fd, 0) << "cannot open the tombstone, errno=" << errno;
+    DEFER(::close(fd));
+    ASSERT_EQ(0, ::flock(fd, LOCK_EX | LOCK_NB));
+
+    std::atomic<int> destroyed{0};
+    fs::IFile* mine = new test::CountingFile(file, &destroyed);
+    errno = 0;
+    EXPECT_EQ(-1, dev->start(mine, /*ownership=*/true));
+    EXPECT_EQ(EBUSY, errno);
+    EXPECT_EQ(0, ::access(BS_PATH, F_OK)) << "the refused restart destroyed the retained registration";
+    EXPECT_EQ(0, ::access(lun.c_str(), F_OK)) << "the refused restart detached the retained LUN";
+    EXPECT_FALSE(lock_free(TEST_IDENTITY)) << "the refused restart disturbed the other holder's lock";
+    EXPECT_EQ(0, destroyed.load()) << "the refused restart deleted the caller's backend";
+    delete mine;
+    EXPECT_EQ(1, destroyed.load()) << "the refused restart kept the caller's backend";
+
+    // the holder lets go, and the same object takes over what was kept
+    ASSERT_EQ(0, ::flock(fd, LOCK_UN));
+    ASSERT_EQ(0, dev->start(file));
+    DEFER(dev->shutdown());
+    EXPECT_NE(nullptr, dev->get_device_node());
 }
 
 TEST_F(TcmuTest, backstore_only) {
@@ -2926,6 +3148,67 @@ TEST_F(TcmuTest, stopping_the_hba_refuses_an_unconsumed_added) {
     EXPECT_EQ(-ENOSYS, op.join());
 }
 
+// The operator's 4 KiB backstore: hw_block_size goes into the control file before
+// enable, and the ADDED must carry the block the registration got -- a device
+// built from the event with a guessed 512 fails start() with drift, which is the
+// documented event-only adoption flow. A kernel without the option leaves the
+// attrib at 0 until enable makes it 512; that is a skip, not a failure.
+TEST_F(TcmuTest, passive_daemon_4k) {
+    if (skip_reason) return;
+    delete sys;   // SetUp built this one with netlink_reply off; replace it
+    sys = new_tcmu_hba(SUITE_SUBTYPE, DEV_CONFIG_PREFIX, SUITE_LOCKS,
+                       /*netlink_reply=*/true);
+    ASSERT_NE(nullptr, sys);
+    // every operator write goes off the vcpu: only enable is known to block
+    // until we serve, but with a reply-mode HBA listening this is not the place
+    // to find out which of the others do
+    Operator setup;
+    setup.run([] {
+        if (::mkdir(PASSIVE_BS_PATH, 0755) != 0) return -errno;
+        if (int rc = cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_config", PASSIVE_IMG)) return rc;
+        if (int rc = cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_size", std::to_string(PASSIVE_SIZE))) return rc;
+        return cfs_write(std::string(PASSIVE_BS_PATH) + "/control", "hw_block_size=4096");
+    });
+    ASSERT_EQ(0, setup.join());
+    std::string v;
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    if (v != "4096")
+        return report_skip("this kernel keeps the tcmu block at 512 (no hw_block_size option)");
+    constexpr uint64_t TMO = 30ull * 1000 * 1000;
+
+    Operator op;
+    op.run([] { return cfs_write(std::string(PASSIVE_BS_PATH) + "/enable", "1"); });   // blocks until we serve
+    TcmuHBA::Event ev;
+    ASSERT_EQ(0, sys->wait_for_event(&ev, TMO));
+    ASSERT_EQ(TcmuHBA::EventKind::ADDED, ev.kind);
+    EXPECT_EQ(PASSIVE_SIZE, ev.size);
+    EXPECT_EQ(12, (int)ev.sector_size_shift) << "the event did not carry the registration's block";
+
+    fs::IFile* bk = nullptr;
+    auto dev = serve_added(ev, &bk);
+    ASSERT_NE(nullptr, dev) << "serving a 4 KiB backstore from its event failed";
+    ASSERT_NE(nullptr, bk);
+    DEFER(delete bk);
+    DEFER(delete dev);
+    EXPECT_EQ(0, op.join()) << "the operator's enable did not return once we served";
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    EXPECT_EQ("4096", v);
+
+    int lrc = -1;
+    test::run_off_vcpu([&] { lrc = lun_attach(PASSIVE_WWN, PASSIVE_BS_PATH, PASSIVE_BS); });
+    ASSERT_EQ(0, lrc);
+    std::string sd = wait_photon_sd(PASSIVE_SIZE / 512);
+    ASSERT_FALSE(sd.empty());
+    EXPECT_TRUE(wait_queue_attr(sd, "logical_block_size", "4096"));
+
+    // the operator detaches its LUN first (the kernel refuses to remove a
+    // backstore a LUN still references), then the registration goes
+    test::run_off_vcpu([&] { lun_detach(PASSIVE_WWN, PASSIVE_BS); });
+    EXPECT_EQ(0, dev->shutdown());
+    EXPECT_NE(0, ::access(PASSIVE_BS_PATH, F_OK));
+    EXPECT_TRUE(lock_free(PASSIVE_BS));
+}
+
 // netlink_reply=false: no synchronous feedback. Every operator write returns at
 // once and the event loop learns about the device asynchronously.
 TEST_F(TcmuTest, passive_daemon_async) {
@@ -3052,6 +3335,46 @@ TEST_F(TcmuTest, passive_daemon_scan) {
     EXPECT_EQ(0, dev->shutdown());
     EXPECT_NE(0, ::access(PASSIVE_BS_PATH, F_OK));
     EXPECT_TRUE(lock_free(PASSIVE_BS));
+}
+
+// The startup scan reports the block the same way: a 4 KiB backstore configured
+// while no HBA ran is served from its synthesized event, with the block the
+// registration carries rather than the default. (TearDown's force_cleanup
+// removes the backstore this case leaves when it skips.)
+TEST_F(TcmuTest, passive_daemon_scan_4k) {
+    if (skip_reason) return;
+    delete sys;
+    sys = nullptr;
+    ASSERT_EQ(0, ::mkdir(PASSIVE_BS_PATH, 0755));
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_config", PASSIVE_IMG));
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/attrib/dev_size", std::to_string(PASSIVE_SIZE)));
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/control", "hw_block_size=4096"));
+    std::string v;
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    if (v != "4096")
+        return report_skip("this kernel keeps the tcmu block at 512 (no hw_block_size option)");
+    ASSERT_EQ(0, cfs_write(std::string(PASSIVE_BS_PATH) + "/enable", "1"));   // nobody listening
+    constexpr uint64_t TMO = 30ull * 1000 * 1000;
+
+    sys = new_tcmu_hba(SUITE_SUBTYPE, DEV_CONFIG_PREFIX, SUITE_LOCKS);
+    ASSERT_NE(nullptr, sys);
+    TcmuHBA::Event ev;
+    ASSERT_EQ(0, sys->wait_for_event(&ev, TMO));
+    ASSERT_EQ(TcmuHBA::EventKind::ADDED, ev.kind);
+    EXPECT_TRUE(ev.synthesized);
+    EXPECT_EQ(PASSIVE_SIZE, ev.size);
+    EXPECT_EQ(12, (int)ev.sector_size_shift);
+
+    fs::IFile* bk = nullptr;
+    auto dev = serve_added(ev, &bk);
+    ASSERT_NE(nullptr, dev) << "serving a scanned 4 KiB backstore from its event failed";
+    ASSERT_NE(nullptr, bk);
+    DEFER(delete bk);
+    DEFER(delete dev);
+    ASSERT_TRUE(sysfs_read(std::string(PASSIVE_BS_PATH) + "/attrib/hw_block_size", v));
+    EXPECT_EQ("4096", v);
+    EXPECT_EQ(0, dev->shutdown());
+    EXPECT_NE(0, ::access(PASSIVE_BS_PATH, F_OK));
 }
 
 // BlkConfig::spin_us has three modes that select what the pump does when idle:
@@ -4152,7 +4475,7 @@ static int tcmu_crash_child(const test::ConsumerSuiteChild& c) {
     BlkDevInfo info;
     info.identity = TEST_IDENTITY;
     info.size = IMG_SIZE;
-    info.sector_size_shift = 9;   // tcmu is always a 512-byte sector
+    info.sector_size_shift = 9;   // the crash fixture uses 512-byte blocks
     info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
     TcmuHBA::Config cfg(info);
     cfg.loopback_lun = true;
