@@ -2,10 +2,10 @@
 # Load the kernel modules the blk transports need and print what the test binaries
 # will actually see. Called from ci.linux.x86_64.yml before the build.
 #
-# tcmu, ublk and vduse gate every case on a kernel-side prerequisite and skip when it
-# is absent -- but the skip is a LOG_INFO line, because report_skip() never tells gtest
-# -- so ctest counts those cases as passed while they did nothing. Loading the modules
-# here makes the run's own log say which of them came up, and warns when none did.
+# tcmu, ublk and vduse gate every case on a kernel-side prerequisite and FAIL the
+# case when it is absent, so a host without the modules reports the cases as failed
+# rather than as passed. Loading the modules here is what lets the run's log say
+# which of them came up, and warns when none did.
 #
 # Every action prints what it ran and what came back, including modprobe's own words on
 # failure: "absent from /lib/modules" and "present but refused" need different fixes,

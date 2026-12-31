@@ -32,7 +32,19 @@ namespace blk {
 // Op support bits for BlkDevInfo::features
 static constexpr uint64_t FEATURE_FLUSH         = 1ull << 0;
 static constexpr uint64_t FEATURE_DISCARD       = 1ull << 1;
-static constexpr uint64_t FEATURE_WRITE_ZEROES  = 1ull << 2;
+// A discarded range reads back as zeros. Only meaningful together with
+// FEATURE_DISCARD, which validate_info() enforces. This is what lets a
+// transport tell an initiator it may turn a zeroing into a deallocation:
+// tcmu's LBPRZ and virtio-blk's write_zeroes_may_unmap are published only
+// while it is in force, and a write zeroes carrying the UNMAP flag is
+// answered by trim() only then, by clearing the range otherwise. While it is
+// negotiated a completed discard leaves the range reading as zeros whatever
+// the backend can do: trim() where it can punch a hole, a zeroing where it
+// cannot (EOPNOTSUPP / ENOSYS). Without it a discard is a hint and a backend
+// that cannot trim keeps the data. ublk does not offer this bit: its kernel
+// parameters cannot carry it back for validate_params() to compare.
+static constexpr uint64_t FEATURE_DISCARD_AS_ZEROES = 1ull << 2;
+static constexpr uint64_t FEATURE_WRITE_ZEROES  = 1ull << 3;
 
 // The four lifecycle axes below exist because the transports do not agree, and a
 // caller used to have to know which factory built its device to predict what
@@ -144,13 +156,15 @@ struct BlkDevInfo {
     uint64_t features = 0;          // FEATURE_*, REQUESTED -- see offered/negotiated below
 
     // `features` is what was asked for; these are what exists. `offered` is what this
-    // implementation can serve at all, and the two differ: vhost-user and vduse accept
-    // FEATURE_DISCARD and FEATURE_WRITE_ZEROES in a config and offer neither, because
-    // their virtio command set serves IN/OUT/FLUSH/GET_ID only. `offered` never depends
-    // on what was asked for, but it can depend on the platform: nbd offers
-    // FEATURE_WRITE_ZEROES everywhere and FEATURE_DISCARD only where IFile::trim's
+    // implementation can serve at all, and the two differ: a virtio frontend accepts
+    // a subset of the offer, so `offered` on vduse and vhost-user is what their command
+    // set serves. `offered` never depends on what was asked for, but it can depend on
+    // the platform: nbd, vduse and vhost-user offer FEATURE_WRITE_ZEROES everywhere
+    // and FEATURE_DISCARD, with FEATURE_DISCARD_AS_ZEROES, only where IFile::trim's
     // fallocate punch-hole exists, because zeroing has a portable spelling and
-    // discarding does not. So `features & ~offered` shows the requests a transport
+    // discarding does not; a punched hole reads back as zeros by definition, so the
+    // second bit is offered wherever the first is, except on ublk. So `features &
+    // ~offered` shows the requests a transport
     // accepted and cannot honour only where it accepts them -- nbd turns `features`
     // straight into transmission flags, which a client takes as a whole session or not
     // at all, so its factory refuses an unoffered bit with EINVAL and the expression is
@@ -400,12 +414,16 @@ struct BlkConfig {
 
     // The two contracts a non-null `pool` comes with.
     //
-    // CONTRACT 1 -- lifetime. detach()/shutdown() every device that uses this pool
-    // BEFORE destroying it. Breaking that does not crash: the serving coroutines
-    // are asleep on their fds, so they are on the sleepq, and photon::fini()'s
-    // wait_all() then never returns -- a hang with no log line. There is no
-    // reference accounting to catch it, because WorkPool does not expose its
-    // vcpus, so nothing can be counted against them.
+    // CONTRACT 1 -- lifetime. The pool outlives every device object created with it,
+    // detached ones included: the shutdown() of a detached device re-attaches and
+    // serves first (ublk completes the IO its quiesce reissued), and that serving
+    // runs on the pool. Destroy the pool only after every such device object is
+    // destroyed. A pool destroyed under a SERVED device does not crash: the serving
+    // coroutines are asleep on their fds, so they are on the sleepq, and
+    // photon::fini()'s wait_all() then never returns -- a hang with no log line. A
+    // pool destroyed under a DETACHED one is a dangling pointer at that device's
+    // next shutdown(). There is no reference accounting to catch either, because
+    // WorkPool does not expose its vcpus, so nothing can be counted against them.
     //
     // CONTRACT 2 -- engines. Every vcpu in the pool must be able to host the
     // serving coroutines. The event-engine half is verified: start() asks each
@@ -522,7 +540,7 @@ struct BlkConfig {
 
     // ONE budget for every MANAGEMENT operation -- no per-operation knobs. It bounds
     // each control-command round-trip (ublk's ADD_DEV / SET_PARAMS / START_DEV /
-    // START|END_USER_RECOVERY / GET_* / UPDATE_SIZE / STOP_DEV / DEL_DEV), each poll
+    // START|END_USER_RECOVERY / GET_* / UPDATE_SIZE), each poll
     // that waits for a kernel-side state change (the quiesce after detach(), the
     // LIVE-daemon probe and the START_USER_RECOVERY retry in start()), the TRY_STOP
     // retry window against transient openers, and the token that waits for a queue's
@@ -530,6 +548,10 @@ struct BlkConfig {
     // may a lifecycle call wait on the kernel" -- and splitting it let a caller set
     // three numbers that only made sense together. -1ul = no deadline; 0 = refuse to
     // wait at all.
+    // ublk's STOP_DEV and DEL_DEV are the exception: they wait inside the kernel for
+    // the node's last opener and cannot be cut short, so they are issued without a
+    // deadline (UblkCtrl::transact) and shutdown() blocks for as long as the node is
+    // held, whatever this value says.
     uint64_t mgmt_timeout = 5ull * 1000 * 1000;
 
     bool read_only = false;       // export a read-only device; the write path fails:
@@ -922,12 +944,10 @@ public:
     // rejected too: it is Config::dev_id's "let the kernel choose" sentinel, not a
     // device. Both are EINVAL, with nothing deleted.
     //
-    // EBUSY here means exactly one thing: another LIVE SERVER owns this dev_id. It
-    // usually holds the tombstone, and then the flock attempt is what says so; the
-    // auto-assigned-id create claims its tombstone only AFTER ADD_DEV, so a starter
-    // can also own a registration it has not locked yet, and the recheck this call
-    // runs under its own claim is what catches that one. Both are the same answer
-    // because both leave the caller the same action: nothing was destroyed, back off.
+    // EBUSY leaves the device intact. Another server may hold the tombstone
+    // or have just registered an auto-assigned id. A device still LIVE after
+    // detach() is also refused: DEL_DEV could wait for unserved I/O indefinitely.
+    // Retry once the device quiesces.
     // The flock is CLAIMED and held across the DEL_DEV rather than merely probed,
     // because DEL_DEV is unconditional -- no EBUSY, no state check -- so a
     // probe-then-destroy pair leaves a window in which another daemon adopts the

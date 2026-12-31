@@ -612,7 +612,7 @@ TEST_F(NbdTest, capabilities_descriptor) {
     // was then answered NBD_ENOTSUP. That caller is
     // a_feature_this_build_cannot_serve_yields_no_device below.
 #ifdef __linux__
-    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES, i.offered);
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, i.offered);
 #else
     EXPECT_EQ(FEATURE_FLUSH | FEATURE_WRITE_ZEROES, i.offered);
 #endif
@@ -642,7 +642,7 @@ TEST_F(NbdTest, capabilities_descriptor) {
 // build and advertised a command it could not serve.
 TEST_F(NbdTest, a_feature_this_build_cannot_serve_yields_no_device) {
     BlkDevInfo info = make_info();
-    info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
+    info.features = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES;
     NbdConfig cfg(info);
     cfg.loopback_device = false;
     cfg.enable_tcp = true;
@@ -652,7 +652,7 @@ TEST_F(NbdTest, a_feature_this_build_cannot_serve_yields_no_device) {
     DEFER(delete dev);   // nullptr on the refusing platform, and delete(nullptr) is legal
 #ifdef __linux__
     ASSERT_NE(nullptr, dev);
-    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES, dev->get_info().offered);
+    EXPECT_EQ(FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES | FEATURE_WRITE_ZEROES, dev->get_info().offered);
 #else
     EXPECT_EQ(nullptr, dev);
     EXPECT_EQ(EINVAL, errno);
@@ -1952,6 +1952,62 @@ TEST_F(NbdTest, restarting_with_the_same_owned_backend_deletes_it_exactly_once) 
     EXPECT_EQ(1, destroyed.load());
 }
 
+// A backend whose fallocate answers EOPNOTSUPP: IFile::trim() cannot punch a hole
+// through it. Does not own the wrapped file, exactly as BackendProbe does not.
+class NoTrimFile : public test::BackendProbe {
+public:
+    explicit NoTrimFile(fs::IFile* f) : test::BackendProbe(f) {}
+    int fallocate(int, off_t, off_t) override { errno = EOPNOTSUPP; return -1; }
+};
+
+// The protocol's trim is a hint that leaves the contents undefined (proto.md: after a
+// NBD_CMD_TRIM "a client MUST NOT make any assumptions about the contents"), so a
+// backend that keeps the data honours it. FEATURE_DISCARD_AS_ZEROES is this device's
+// own promise on top, settled together with SEND_TRIM: where it was asked for a backend
+// that cannot punch a hole has the range cleared, and -- FLUSH not offered, so the
+// client was given no command to ask with -- that clearing is persisted before the
+// reply, exactly as a WRITE_ZEROES is. Without the bit the same TRIM keeps the data and
+// syncs nothing.
+TEST_F(NbdTest, a_trim_the_backend_cannot_punch_clears_the_range_under_discard_as_zeroes) {
+#ifdef __linux__
+    for (uint64_t with_bit : {FEATURE_DISCARD_AS_ZEROES, uint64_t(0)}) {
+        NoTrimFile backend(file);
+        BlkDevInfo info = make_info();
+        info.features &= ~FEATURE_FLUSH;
+        info.features |= with_bit;
+        NbdConfig cfg(info);
+        cfg.loopback_device = false;
+        cfg.enable_tcp = true;
+        cfg.tcp_endpoint = net::EndPoint("127.0.0.1", 0);
+        auto dev = new_nbd_device(cfg);
+        ASSERT_NE(nullptr, dev);
+        DEFER(delete dev);
+        ASSERT_EQ(0, dev->start(&backend));
+        DEFER(dev->shutdown());
+        EXPECT_EQ(info.features, dev->get_info().negotiated) << "with_bit " << with_bit;
+        net::EndPoint ep;
+        ASSERT_EQ(0, dev->get_server_sockets().tcp->getsockname(ep));
+
+        NbdTestClient cli;
+        ASSERT_EQ(0, cli.connect_tcp("127.0.0.1", ep.port));
+        ASSERT_EQ(0, cli.handshake());
+        std::vector<char> pat(8192, 0x36), back(8192);
+        ASSERT_EQ(0, cli.xfer(NBD_CMD_WRITE, 0, pat.data(), pat.size()));
+        int syncs_before = backend.datasyncs.load();
+        ASSERT_EQ(0, cli.xfer(NBD_CMD_TRIM, 0, nullptr, 8192));
+        ASSERT_EQ(0, cli.xfer(NBD_CMD_READ, 0, back.data(), back.size()));
+        if (with_bit) {
+            for (int i = 0; i < 8192; i++)
+                ASSERT_EQ(0, back[i]) << "byte " << i;
+            EXPECT_EQ(syncs_before + 1, backend.datasyncs.load());
+        } else {
+            EXPECT_EQ(0, memcmp(pat.data(), back.data(), pat.size()));
+            EXPECT_EQ(syncs_before, backend.datasyncs.load());
+        }
+    }
+#endif
+}
+
 // FUA means the bytes are durable before the reply, and the reply is the device's
 // word that they are. pwritev2(RWF_DSYNC) cannot carry that word: IFile::pwritev2 is
 // not pure virtual and its base body discards `flags` and forwards to pwritev, so a
@@ -2211,16 +2267,15 @@ TEST_F(NbdTest, a_zeroing_stays_cached_when_flush_is_offered) {
 // errno therefore reported whatever the last unrelated failure happened to leave
 // behind -- and errno_to_nbd(0) is NBD_SUCCESS, so a zero-fill that wrote 8191 of
 // 8192 bytes was acked as complete and the last byte was never anybody's problem.
+//
+// Linux-only by compilation, not by a runtime skip: not the COMMAND is Linux-only --
+// WRITE_ZEROES is served on every platform -- but the fallback under test is. This
+// case pins nbd's own write_zeroes_fallback, which only the Linux branch calls,
+// because it maps a short pwritev count to NBD_EIO where the portable branch's
+// zero_fill has nothing but errno to report one with. Off Linux the same probe would
+// be exercising zero_fill rather than anything in nbd.cpp, so the case is not built.
+#ifdef __linux__
 TEST_F(NbdTest, a_short_zero_fill_is_not_success) {
-#ifndef __linux__
-    // Not the COMMAND that is Linux-only here -- WRITE_ZEROES is served on every
-    // platform -- but the fallback under test is: this case pins nbd's own
-    // write_zeroes_fallback, which only the Linux branch calls, because it maps a short
-    // pwritev count to NBD_EIO where the portable branch's zero_fill has nothing but
-    // errno to report one with. Off Linux the same probe would be exercising zero_fill
-    // rather than anything in nbd.cpp.
-    report_skip("the short-count-to-EIO mapping under test lives in nbd's Linux-only write_zeroes_fallback");
-#else
     ShortZeroFile probe(file);
     NbdConfig cfg(make_info());
     cfg.loopback_device = false;
@@ -2241,8 +2296,8 @@ TEST_F(NbdTest, a_short_zero_fill_is_not_success) {
     // the fallback really did run and really did write: this is a short write, not a
     // refused one, and the distinction is the whole finding
     EXPECT_GT(probe.writes.load(), 0);
-#endif
 }
+#endif
 
 // An option payload used to be skip_read and discarded, which let a 4-byte OPT_GO
 // through although even an empty name with no items needs 6, and left the export name
