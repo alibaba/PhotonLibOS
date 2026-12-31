@@ -227,11 +227,13 @@ ok:     entry.interests |= eint;
     template <typename DataCB, typename FDCB>
     int wait_for_events(uint64_t timeout, const DataCB& datacb,
                          const FDCB& fdcb) {
+        int reaped = 0;
         if (!_events_remain) {
-            int ret = do_epoll_wait(timeout);
-            if (ret < 0) return -1;
+    again:
+            reaped = do_epoll_wait(timeout);
+            if (reaped < 0) return -1;
         }
-
+        bool oneshot = true;
         while (_events_remain && fdcb()) {
             auto& e = _events[--_events_remain];
             if ((int)e.data.u64 == _evfd) {
@@ -259,7 +261,16 @@ ok:     entry.interests |= eint;
                 rm_interest({.fd = (int)e.data.u64,
                              .interests = events,
                              .data = nullptr});
+            } else if (events) {
+                oneshot = false;   // stays registered, would be reported again
             }
+        }
+        // A full batch may have left ready fds behind, and a zero-timeout waiter
+        // gets no later poll: reap the rest now. Every such batch retires at
+        // least one one-shot interest, so this ends.
+        if (!_events_remain && oneshot && reaped == (int)LEN(_events)) {
+            timeout = 0;
+            goto again;
         }
         return 0;
     }

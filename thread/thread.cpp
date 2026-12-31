@@ -2175,22 +2175,25 @@ insert_list:
             while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
                    likely(try_work_stealing(vcpu))) {
+                // Checked before yielding too: on a fresh vCPU the idler has not
+                // entered this loop when the first usleep(0) reaches it.
+                if (vcpu->poll_requested ||
+                    vcpu->switch_count - last_poll_switch >= uint64_t(interval) * 2 ||
+                    sat_sub(now, last_idle) >= 1000ULL) {
+                    auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                    vcpu->poll_requested = false;
+                    if (n > 0)
+                        interval = initial_interval;
+                    else if (n == 0)
+                        interval = min(interval + (interval + 1) / 2, max_interval);
+                    else
+                        interval = max_interval;
+                    last_poll_switch = vcpu->switch_count;
+                    last_idle = now;
+                }
                 thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
-                if (!vcpu->poll_requested &&
-                    vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
-                    sat_sub(now, last_idle) < 1000ULL) continue;
-                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
-                vcpu->poll_requested = false;
-                if (n > 0)
-                    interval = initial_interval;
-                else if (n == 0)
-                    interval = min(interval + (interval + 1) / 2, max_interval);
-                else
-                    interval = max_interval;
-                last_poll_switch = vcpu->switch_count;
-                last_idle = now;
             }
             if (vcpu->state == states::DONE)
                 break;

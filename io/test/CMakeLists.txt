@@ -1,6 +1,7 @@
 # signalfd and fork are Linux-only kernel features. Skip these tests on
 # macOS and Windows.
 if (LINUX)
+    photon_add_test(test-epoll test-epoll.cpp)
     photon_add_test(signalfdtest signalfdtest.cpp)
     photon_add_test(signalfdboom signalfdboom.cpp)
     photon_add_test(test-fork test-fork.cpp
