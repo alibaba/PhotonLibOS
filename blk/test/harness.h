@@ -73,18 +73,20 @@ std::string sh_off_vcpu(const std::string& cmd, int* rc = nullptr);
 // ---------------------------------------------------------------------------
 
 // Base for the fixtures whose whole suite needs an environment the build host
-// may not have -- root, a kernel module, a host tool. The gtest a host finds
-// can predate GTEST_SKIP, so a skip here is the ecosystem's idiom (see
-// io/test/test-iouring-uaf.cpp): print a notice, then return. A fixture that
-// gates in SetUp() needs one more step, because gtest runs the body even when
-// SetUp() returned early -- hence skip_reason, which such a fixture's bodies
-// check before touching members SetUp() never reached.
+// may not have -- root, a kernel module, a host tool. A host without one FAILS
+// the cases that need it (report_skip below); nothing is skipped at runtime, so
+// a pass count is a count of cases that ran. A case that is not meant to exist on
+// a platform is left out at compile time instead. A fixture that gates in SetUp()
+// needs one more step, because gtest runs the body even when SetUp() returned
+// early -- hence skip_reason, which such a fixture's bodies check before touching
+// members SetUp() never reached.
 class SkippableTest : public ::testing::Test {
 public:
     // nullptr while the environment is available, else the reason it is not
     const char* skip_reason = nullptr;
 
-    // print the notice and record the reason; the caller returns right after
+    // fail the running case with the reason and record it; the caller returns
+    // right after, or carries on with the part of the case that can still run
     void report_skip(const char* why);
 };
 

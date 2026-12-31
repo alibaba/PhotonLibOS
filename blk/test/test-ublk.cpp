@@ -2721,9 +2721,10 @@ TEST_F(UblkTest, a_failed_write_zeroes_persist_fails_the_zeroing) {
     int rc = one_write_zeroes(node, file, ZERO_OFF, ZERO_LEN);
     EXPECT_EQ(EIO, rc) << "a zeroing whose persist failed was completed as if it were durable";
     // the persist was ASKED FOR, which is what separates this from a skipped one. The block
-    // layer only falls back to writing zero pages on an -EOPNOTSUPP, so an -EIO from the
-    // request reaches the ioctl as a failure rather than being retried into a success.
-    EXPECT_EQ(1, probe.datasyncs.load());
+    // layer falls back to writing zero pages on an -EOPNOTSUPP, and before 7.0 on any other
+    // error too (block/blk-lib.c), so on those kernels the zero-page retry asks for the
+    // persist a second time and fails the same way: at least one attempt, never a success.
+    EXPECT_GE(probe.datasyncs.load(), 1);
     EXPECT_EQ(0, probe.syncs.load());
 }
 

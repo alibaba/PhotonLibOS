@@ -50,6 +50,7 @@ limitations under the License.
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <limits.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -1294,6 +1295,10 @@ struct TcmuServer {
         buf[1] = 0xB2;
         put_be16(buf + 2, 4);                // page length 4 -> total 8
         buf[5] = 0x80 | 0x40;                // LBPU | LBPWS
+        // LBPRZ (bit 2) answers the same question as RC16 byte 14: reads after an
+        // unmap return zeros only while FEATURE_DISCARD_AS_ZEROES is in force
+        if (features & FEATURE_DISCARD_AS_ZEROES)
+            buf[5] |= 0x04;
         return 8;
     }
 
@@ -1327,7 +1332,9 @@ struct TcmuServer {
             put_be64(buf, last);
             put_be32(buf + 8, block_size);
             if (features & FEATURE_DISCARD)
-                buf[14] = 0xC0;   // LBPME | LBPRZ
+                buf[14] = 0x80;   // LBPME
+            if (features & FEATURE_DISCARD_AS_ZEROES)
+                buf[14] |= 0x40;  // LBPRZ
             iovector_view(iov, iov_cnt).memcpy_from(buf, 32);
         } else {
             uint8_t buf[8] = {};
@@ -1540,10 +1547,12 @@ struct TcmuServer {
                 set_sense(ent, SK_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
                 return;
             }
-            // LBPRZ (advertised in RC16 byte 14) promises reads after an unmap
-            // return zeros, so a backend that cannot punch a hole -- trim() answers
-            // EOPNOTSUPP/ENOSYS -- must still zero the range instead of reporting
-            // GOOD over untouched blocks. Handled per descriptor, so ranges already
+            // LBPRZ is advertised (RC16 byte 14 and VPD 0xB2) exactly while
+            // FEATURE_DISCARD_AS_ZEROES is in force, and it promises reads after an
+            // unmap return zeros; a backend that cannot punch a hole -- trim() answers
+            // EOPNOTSUPP/ENOSYS -- must then still zero the range instead of reporting
+            // GOOD over untouched blocks. Without the bit UNMAP is a hint, as SBC
+            // allows, and the data stays. Handled per descriptor, so ranges already
             // trimmed or zeroed above survive a later descriptor's failure, which is
             // also what the kernel does (it unwinds nothing on the error path).
             //
@@ -1559,6 +1568,8 @@ struct TcmuServer {
                 set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
                 return;
             }
+            if (!(features & FEATURE_DISCARD_AS_ZEROES))
+                continue;
             if (zero_fill(backend, off, len) < 0) {
                 set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
                 return;
@@ -1580,8 +1591,10 @@ struct TcmuServer {
         set_status(ent, SAM_GOOD);
     }
 
-    // WRITE SAME: the UNMAP bit trims; NDOB or an all-zero block zero-fills
-    // (the common mkfs case); a non-zero pattern is left to the initiator
+    // WRITE SAME: the UNMAP bit trims a range whose block is zeros (or NDOB); NDOB or
+    // an all-zero block without UNMAP zero-fills (the common mkfs case); a non-zero
+    // block is repeated over the range, with or without UNMAP (SBC: a device that does
+    // not deallocate writes the block)
     void emul_write_same(uint8_t* cdb, struct iovec* iov, uint32_t iov_cnt, size_t data_len,
                          tcmu_cmd_entry* ent) {
         if (read_only) { set_sense(ent, SK_DATA_PROTECT, ASC_WRITE_PROTECTED, 0); return; }
@@ -1644,11 +1657,21 @@ struct TcmuServer {
             set_sense(ent, SK_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
             return;
         }
-        if (unmap) {
+        // The data-out buffer is one logical block, and that is checked before any
+        // branch reads it: a short buffer that happens to hold zeros only is not a
+        // block of zeros, and clearing the range on it would read a block this device
+        // never received. With UNMAP set it must not reach trim() either. NDOB has no
+        // buffer at all.
+        if (!ndob && data_len != block_size) {
+            set_sense(ent, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+            return;
+        }
+        bool zero_block = ndob || iovector_view(iov, iov_cnt).is_zero();
+        if (unmap && zero_block) {
             // LBPRZ promises reads after an unmap return zeros, so a backend that
             // cannot punch a hole must still zero the range rather than report GOOD
-            // over untouched blocks. The successful trim gets no sync, for the reason
-            // emul_unmap states: Linux never attaches a durability ask to a discard.
+            // over untouched blocks -- and here the zeros are the command's own data,
+            // so the fallback does not depend on the bit.
             if (backend->trim(off, len) < 0) {
                 if (errno != EOPNOTSUPP && errno != ENOSYS) {
                     set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
@@ -1658,19 +1681,20 @@ struct TcmuServer {
                     set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
                     return;
                 }
-                // write_through alone, and no FUA term, exactly as in emul_unmap's
-                // fallback: the UNMAP bit this branch took is cdb[1] & 0x08, the bit
-                // an ordinary WRITE carries FUA in, so this CDB has spent it on
-                // something else -- there is no FUA to honour here.
-                if (write_through && backend->fdatasync() < 0) {
-                    set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
-                    return;
-                }
             }
-            set_status(ent, SAM_GOOD);
+            // write_through alone, and no FUA term, exactly as in the zero path below:
+            // SBC gives WRITE SAME no FUA bit. The persist is owed whether trim() or the
+            // zeros served it: a punch hole is filesystem metadata the journal has to
+            // hold before this completion, or a crash hands the old contents back over a
+            // range this GOOD called zeros -- which is also why an UNMAP served by
+            // trim() here is not treated like the UNMAP command (a discard) above.
+            if (write_through && backend->fdatasync() < 0)
+                set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
+            else
+                set_status(ent, SAM_GOOD);
             return;
         }
-        if (ndob || data_len == 0 || iovector_view(iov, iov_cnt).is_zero()) {
+        if (zero_block) {
             if (zero_fill(backend, off, len) < 0) {
                 set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
                 return;
@@ -1705,10 +1729,41 @@ struct TcmuServer {
                 set_status(ent, SAM_GOOD);
             return;
         }
-        // recognized command but an unsupported (non-zero) pattern: report an
-        // invalid field, not an unknown opcode; the initiator falls back to
-        // plain writes either way
-        set_sense(ent, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+        // A data-out block that is not all zeros is repeated over the range, with or
+        // without UNMAP: SBC has a device that does not deallocate write the block
+        // (Table 237, note e), and a punch hole after writing it would destroy the very
+        // data the command carries, so this device writes it and deallocates nothing.
+        // The block arrives in the initiator's iovecs, possibly split over several of
+        // them; those entries are laid out again and again into one array, filled
+        // once, and each pwritev writes a prefix of it holding a whole number of
+        // blocks. Nothing of the block is copied. The kernel hands over one page per
+        // block at most, so a block split past IOV_MAX entries is a request this
+        // engine cannot lay out, and it is refused rather than left to a per_call of
+        // zero -- an empty pwritev that returns 0 and never advances.
+        if (iov_cnt > IOV_MAX) {
+            set_sense(ent, SK_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+            return;
+        }
+        struct iovec vec[IOV_MAX];
+        uint32_t per_call = IOV_MAX / iov_cnt;   // whole blocks per pwritev
+        for (uint32_t b = 0; b < per_call; b++)
+            memcpy(vec + b * iov_cnt, iov, iov_cnt * sizeof(struct iovec));
+        for (uint64_t left = nblocks; left > 0;) {
+            uint32_t n = std::min<uint64_t>(left, per_call);
+            ssize_t w = backend->pwritev(vec, n * iov_cnt, off);
+            if (w != (ssize_t)(n * block_size)) {
+                set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
+                return;
+            }
+            off += n * block_size;
+            left -= n;
+        }
+        // Durability follows the gate above, and for the same reason: no FUA exists for
+        // this command, so write_through alone decides whether this GOOD is durable.
+        if (write_through && backend->fdatasync() < 0)
+            set_sense(ent, SK_MEDIUM_ERROR, ASC_WRITE_ERROR, 0);
+        else
+            set_status(ent, SAM_GOOD);
     }
 };
 
@@ -2021,7 +2076,8 @@ struct TcmuDeviceImpl : IBlkDevice {
         // runs. That rmdir's EBUSY (destroy_backstore) therefore fires only for a LUN an
         // EXTERNAL initiator attached, which shutdown() neither owns nor disconnects --
         // so the refusal is real but covers only that external case, not the owned LUN.
-        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_WRITE_ZEROES;
+        cfg.info.offered = FEATURE_FLUSH | FEATURE_DISCARD | FEATURE_DISCARD_AS_ZEROES |
+                          FEATURE_WRITE_ZEROES;
         cfg.info.backlog = BlkBacklog::KernelSide;
         cfg.info.shutdown_refusal = BlkShutdownRefusal::Disconnects;
         cfg.info.resize_effect = BlkResizeEffect::NotifiedOrFailed;
@@ -2063,6 +2119,11 @@ struct TcmuDeviceImpl : IBlkDevice {
         if (c.info.size % 512)
             LOG_ERROR_RETURN(EINVAL, -1, "size ` is not a multiple of the 512-byte tcmu sector",
                              c.info.size);
+        // the same dependency validate_info() enforces for the other transports: tcmu
+        // has its own validate(), so without it here a config asking for the read-zero
+        // promise alone would be accepted and advertise LBPRZ with LBPME clear
+        if ((c.info.features & FEATURE_DISCARD_AS_ZEROES) && !(c.info.features & FEATURE_DISCARD))
+            LOG_ERROR_RETURN(EINVAL, -1, "FEATURE_DISCARD_AS_ZEROES without FEATURE_DISCARD");
         if (c.info.sector_size_shift != 9)
             LOG_WARN("tcmu forces a 512-byte sector; ignoring sector_size_shift=`",
                      (int)c.info.sector_size_shift);
