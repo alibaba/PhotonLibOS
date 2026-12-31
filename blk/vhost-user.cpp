@@ -351,7 +351,7 @@ struct VhostUserDeviceImpl : IBlkDevice {
     // The controller's directory, which is where this device's identity lock
     // lives. A copy, not a back-pointer: a device may outlive the controller that
     // made it, and do_listen() needs the directory for as long as serving does.
-    char lock_dir[SCOPE_DIR_BUF] = {};
+    ScopeDir lock_dir;
 
     bool own_backend = false;
     bool started = false;
@@ -370,15 +370,13 @@ struct VhostUserDeviceImpl : IBlkDevice {
     // plus wake/interrupt/join instead. So this needs no atomic.
     bool stopping = false;
 
-    explicit VhostUserDeviceImpl(const VhostUserController::Config& c, const char* dir) : cfg(c) {
+    explicit VhostUserDeviceImpl(const VhostUserController::Config& c, const ScopeDir& dir)
+        : cfg(c), lock_dir(dir) {
         sector_shift = cfg.info.sector_size_shift;
         read_only = cfg.read_only;
         capacity_sectors = cfg.info.size >> 9;
         // Cannot truncate: validate() refused a sock_path this buffer does not hold.
         snprintf(sock_path, sizeof(sock_path), "%s", cfg.sock_path.c_str());
-        // bounded: the factory checked the length before it got here, and a
-        // truncated directory would lock in a DIFFERENT one than the scan reads
-        snprintf(lock_dir, sizeof(lock_dir), "%s", dir);
 
         // Clamped, not rejected, and 0 means "you choose" -- the same reading the
         // ublk transport gives this field, so one BlkConfig means the same thing
@@ -2074,11 +2072,10 @@ struct VhostUserDeviceImpl : IBlkDevice {
 };
 
 struct VhostUserControllerImpl : VhostUserController {
-    char sock_dir[SCOPE_DIR_BUF] = {};   // never empty: the factory rejects that
+    // never empty: the factory rejects that, and bounds the length
+    ScopeDir sock_dir;
 
-    explicit VhostUserControllerImpl(const char* d) {
-        snprintf(sock_dir, sizeof(sock_dir), "%s", d);   // bounded: the factory checked
-    }
+    explicit VhostUserControllerImpl(const char* d) : sock_dir(d) {}
 
     // Is path's directory dir? Textual, with trailing slashes stripped from both
     // sides, and deliberately NOT resolved: realpath would be I/O in a factory,
@@ -2104,9 +2101,9 @@ struct VhostUserControllerImpl : VhostUserController {
         if (VhostUserDeviceImpl::validate(cfg) < 0)
             return nullptr;
         // the one coupling this controller exists to state: we listen where we scan
-        if (!inside(sock_dir, cfg.sock_path.c_str()))
+        if (!inside(sock_dir.path, cfg.sock_path.c_str()))
             LOG_ERROR_RETURN(EINVAL, nullptr, "socket ` is not inside this controller's directory ",
-                             cfg.sock_path.c_str(), sock_dir);
+                             cfg.sock_path.c_str(), sock_dir.path);
         return new VhostUserDeviceImpl(cfg, sock_dir);
     }
 
@@ -2117,7 +2114,7 @@ struct VhostUserControllerImpl : VhostUserController {
     // this path followed by start(), which reads nothing from the node but its name.
     std::vector<BlkDevInfo> list_orphans() override {
         std::vector<BlkDevInfo> ret;
-        DIR* dd = ::opendir(sock_dir);
+        DIR* dd = sock_dir.opendir(false);
         if (!dd)
             return ret;
         DEFER(::closedir(dd));
@@ -2125,11 +2122,13 @@ struct VhostUserControllerImpl : VhostUserController {
         while ((e = readdir(dd))) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
                 continue;
-            char path[PATH_MAX];
-            if (snprintf(path, sizeof(path), "%s/%s", sock_dir, e->d_name) >= (int)sizeof(path))
-                continue;
             struct stat st;
-            if (::stat(path, &st) != 0 || !S_ISSOCK(st.st_mode))
+            if (::fstatat(dirfd(dd), e->d_name, &st, 0) != 0 || !S_ISSOCK(st.st_mode))
+                continue;
+            // the identity is the socket's address -- what a start binds and what
+            // the connect probe below needs -- so it is spelled out in full
+            char path[PATH_MAX];
+            if (snprintf(path, sizeof(path), "%s/%s", sock_dir.path, e->d_name) >= (int)sizeof(path))
                 continue;
             size_t plen = strlen(path);
             if (plen >= SUN_PATH_MAX)
@@ -2154,9 +2153,13 @@ struct VhostUserControllerImpl : VhostUserController {
     // is ours, but it is not empty of everything else either.
     int destroy_orphan(const BlkDevInfo& orphan) override {
         const char* path = orphan.identity.c_str();
-        if (!inside(sock_dir, path))
+        if (!inside(sock_dir.path, path))
             LOG_ERROR_RETURN(EINVAL, -1, "refusing to destroy `: not inside this controller's directory `",
-                             path, sock_dir);
+                             path, sock_dir.path);
+        // inside() has seen to it that everything before this slash is our directory
+        const char* name = strrchr(path, '/') + 1;
+        if (!*name)
+            LOG_ERROR_RETURN(EINVAL, -1, "` names the directory itself, not a socket in it", path);
         // The identity lock do_listen() holds across its bind -> listen window,
         // taken before anything here is probed or removed. A socket bound but not
         // yet listening answers the probe below with ECONNREFUSED, exactly what a
@@ -2173,8 +2176,12 @@ struct VhostUserControllerImpl : VhostUserController {
         if (devlock_acquire(sock_dir, lname, &lock_fd) < 0)
             LOG_ERRNO_RETURN(0, -1, "cannot claim the identity lock of the vhost-user socket to destroy ", path);
         DEFER(devlock_release(lock_fd));
+        int dfd = sock_dir.open(false);
+        if (dfd < 0)
+            LOG_ERRNO_RETURN(0, -1, "cannot open this controller's directory ` to destroy a socket in it", sock_dir.path);
+        DEFER(::close(dfd));
         struct stat st;
-        if (::stat(path, &st) != 0)
+        if (::fstatat(dfd, name, &st, 0) != 0)
             LOG_ERRNO_RETURN(0, -1, "cannot stat the vhost-user socket to destroy ", path);
         if (!S_ISSOCK(st.st_mode))
             LOG_ERROR_RETURN(EINVAL, -1, "` is not a socket, so it is not a vhost-user registration", path);
@@ -2189,7 +2196,7 @@ struct VhostUserControllerImpl : VhostUserController {
             LOG_ERROR_RETURN(EBUSY, -1, "vhost-user socket ` still has a live listener; leaving it alone", path);
         // ENOENT is the goal state, reached by a race: someone removed it between
         // the stat above and here.
-        if (::unlink(path) != 0 && errno != ENOENT)
+        if (::unlinkat(dfd, name, 0) != 0 && errno != ENOENT)
             LOG_ERRNO_RETURN(0, -1, "failed to unlink the vhost-user socket ", path);
         return 0;
     }

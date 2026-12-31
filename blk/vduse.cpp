@@ -881,10 +881,9 @@ struct VduseDeviceImpl : IBlkDevice {
     // The scope directory this device claims its tombstone in, handed over by the
     // VduseController that built it. COPIED, not borrowed: a device may outlive
     // its controller.
-    char lock_dir[SCOPE_DIR_BUF] = {};
+    ScopeDir lock_dir;
 
-    VduseDeviceImpl(const BlkConfig& c, const char* ldir) : cfg(c) {
-        snprintf(lock_dir, sizeof(lock_dir), "%s", ldir);   // the controller's bounded copy
+    VduseDeviceImpl(const BlkConfig& c, const ScopeDir& ldir) : cfg(c), lock_dir(ldir) {
         sector_shift = cfg.info.sector_size_shift;
         read_only = cfg.read_only;
         capacity_sectors = cfg.info.size >> 9;
@@ -3119,12 +3118,11 @@ struct VduseDeviceImpl : IBlkDevice {
 };
 
 struct VduseControllerImpl : VduseController {
-    char lock_dir[SCOPE_DIR_BUF] = {};   // the controller's, copied at construction
+    // the controller's scope directory; the factory required and bounded the path,
+    // so the copy cannot truncate
+    ScopeDir lock_dir;
 
-    explicit VduseControllerImpl(const char* ld) {
-        // the factory required it and bounded it, so this cannot truncate
-        snprintf(lock_dir, sizeof(lock_dir), "%s", ld);
-    }
+    explicit VduseControllerImpl(const char* ld) : lock_dir(ld) {}
 
     IBlkDevice* new_device(const BlkConfig& cfg) override {
         if (VduseDeviceImpl::validate(cfg) < 0)
@@ -3167,9 +3165,7 @@ struct VduseControllerImpl : VduseController {
             if (devlock_free(lock_dir, ln) != 1)
                 continue;   // locked, or no tombstone this call could use: either
                             // way it is not ours to list
-            char path[VDUSE_NAME_MAX + 16];
-            snprintf(path, sizeof(path), "/dev/vduse/%s", e->d_name);
-            int fd = ::open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            int fd = ::openat(dirfd(dd), e->d_name, O_RDWR | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0)
                 continue;   // EBUSY: a live daemon; ENOENT/EPERM: raced away
             BlkDevInfo bi;

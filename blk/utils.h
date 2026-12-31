@@ -48,9 +48,14 @@ limitations under the License.
 
 #include <photon/common/callback.h>     // Delegate / TempDelegate
 #include <photon/fs/filesystem.h>       // fs::IFile
+#include <photon/thread/thread.h>       // spinlock
 #include <photon/thread/workerpool.h>   // WorkPool
 
 #include <sys/types.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cstddef>
@@ -98,9 +103,59 @@ int zero_fill(fs::IFile* backend, uint64_t off, uint64_t len);
 static constexpr uint32_t VIRTIO_BLK_MAX_DISCARD_SECTORS = 1u << 22;
 static constexpr uint32_t VIRTIO_BLK_MAX_WRITE_ZEROES_SECTORS = 1u << 22;
 
+// The bound a controller puts on its scope directory (the lock dir; the socket
+// dir for vhost-user): what it STORES is what it USES. A path longer than this
+// would be truncated into a DIFFERENT directory than the one the orphan scan and
+// the device's claim agree on, which is exactly the divergence a controller
+// exists to make impossible.
+constexpr size_t SCOPE_DIR_BUF = 256;
+
+// A controller's scope directory: its path, and a descriptor pinned to that
+// directory's inode. Everything inside is reached through the descriptor
+// (openat / fstatat / unlinkat), so the name is resolved once rather than on
+// every operation, and a directory renamed or removed underneath cannot
+// redirect an operation somewhere else. The path stays for the one question a
+// descriptor cannot answer -- whether the directory AT THE NAME is still the
+// inode it holds -- which open() asks every time, and for the logs.
+//
+// A value type, and COPIED by every device from its controller: a device may
+// outlive the controller that made it, so a copy takes the path only and pins
+// its own descriptor. Safe to use from several vcps at once.
+struct ScopeDir {
+    char path[SCOPE_DIR_BUF] = {};
+    int fd = -1;                   // the pinned descriptor, once first needed
+    photon::spinlock lock;
+
+    explicit ScopeDir(const char* dir) { snprintf(path, sizeof(path), "%s", dir); }
+    ScopeDir(const ScopeDir& o) : ScopeDir(o.path) {}
+    ~ScopeDir() { if (fd >= 0) ::close(fd); }
+    ScopeDir& operator=(const ScopeDir&) = delete;
+
+    // A close-on-exec descriptor on the directory for the CALLER to close, or -1
+    // with errno. Re-pins `fd` first if the directory at `path` is no longer the
+    // inode it holds -- removed or replaced since -- because a claim made through
+    // a stale pin would land in an inode no path reaches, where no later scan
+    // would find the tombstone. `create` makes a missing directory, which a
+    // claim does and a scan never does: a query creates nothing. A missing
+    // directory is not logged; every other failure is.
+    //
+    // The pin asks for no read permission (O_PATH where it exists): it only has
+    // to name the directory for the *at calls, so reaching a KNOWN name keeps
+    // working in a directory its owner made write+search only, as it did by path.
+    int open(bool create);
+
+    // The directory as a readdir stream of the caller's own (closedir() it), or
+    // nullptr with errno. Enumeration does need read permission, which is what
+    // the stream is opened for, and the stream is a separate open file
+    // description from the pin on purpose: a dup() of the pin would SHARE its
+    // directory offset, so a scan that reached the end would leave every later
+    // scan of the same directory reading nothing.
+    DIR* opendir(bool create);
+};
+
 // Take the exclusive lock for `name` inside the lock dir, creating the dir and the
 // file as needed. *fd_out receives the fd to keep for the lifetime of the serving
-// session. `dir` is never null or empty: no controller has a default directory, so
+// session. `dir` is never empty: no controller has a default directory, so
 // every factory requires one (see the note at the top of blk.h).
 // EBUSY is the ROUTINE "another live server holds this identity" answer and is
 // deliberately not logged here: every caller reports it with its own context
@@ -114,17 +169,17 @@ static constexpr uint32_t VIRTIO_BLK_MAX_WRITE_ZEROES_SECTORS = 1u << 22;
 // destroy_orphan can reach it unclaimed, but only when the path is a directory, and
 // unlink refuses a directory rather than removing it. EBUSY is also the answer when
 // the name keeps moving and the retries run out, logged here with the reason.
-int devlock_acquire(const char* dir, const char* name, int* fd_out);
+int devlock_acquire(ScopeDir& dir, const char* name, int* fd_out);
 
-// Is the inode `fd` holds the one `dir`/`name` currently resolves to? 1 = yes,
+// Is the inode `fd` holds the one `name` inside `dir` currently resolves to? 1 = yes,
 // 0 = no, -1 = one of the two could not be inspected (errno says which; ENOENT is the
-// routine shape of a name that is simply gone, and is not logged). flock attaches to
+// routine shape of a name, or a directory, that is simply gone, and is not logged). flock attaches to
 // the open file DESCRIPTION rather than to the name, so an fd opened before somebody
 // unlinked the tombstone still locks -- an inode no path reaches any more -- and this
 // is the only question that tells the two apart. devlock_acquire asks it itself; it is
 // separate because the split state it answers for is constructible by hand while the
 // interleaving inside devlock_acquire that produces it is not.
-int devlock_same_inode(int fd, const char* dir, const char* name);
+int devlock_same_inode(int fd, ScopeDir& dir, const char* name);
 
 // Release (and close) a lock fd. The FILE stays: it is the tombstone the orphan
 // scans look for, and a later daemon re-locks it by name.
@@ -146,7 +201,7 @@ void devlock_release(int fd);
 // Note that a DIRECTORY in place of the file reads as 1: open(O_RDONLY) and
 // flock both succeed on a directory fd. It is devlock_acquire that refuses one,
 // because O_CREAT|O_RDWR on a directory is EISDIR.
-int devlock_free(const char* dir, const char* name);
+int devlock_free(ScopeDir& dir, const char* name);
 
 // The inverse of devlock_release's "the FILE stays": remove the tombstone once
 // the registration it stands for is gone too. 0 once nothing is there -- an
@@ -156,7 +211,7 @@ int devlock_free(const char* dir, const char* name);
 // deleting it on the operator's behalf. A caller removing a registration
 // alongside the tombstone therefore has to decide what a refused tombstone
 // means for the registration it already took down.
-int devlock_unlink(const char* dir, const char* name);
+int devlock_unlink(ScopeDir& dir, const char* name);
 
 // A tombstone can carry a payload: a fact about the registration that the
 // registration's own kernel interface does not give back, so that a daemon
@@ -177,21 +232,13 @@ int devlock_unlink(const char* dir, const char* name);
 // registration holds nothing" would refuse every adoption of a device whose
 // record never got written.
 // The byte count read, or -1 with errno when the file cannot be opened at all.
-ssize_t devlock_read_payload(const char* dir, const char* name, void* buf, size_t n);
+ssize_t devlock_read_payload(ScopeDir& dir, const char* name, void* buf, size_t n);
 
 // 0, or -1 with errno after logging. `fd` must be one devlock_acquire returned.
 // What a failure costs is the caller's to weigh: it loses a LATER adopter the
 // comparison and changes nothing about the registration already in place, so it
 // is worth a warning rather than an undo of work that succeeded.
 int devlock_write_payload(int fd, const void* buf, size_t n);
-
-// The bound a controller puts on its scope directory (the lock dir; the socket
-// dir for vhost-user) so that what it STORES is what it USES: devlock_acquire and
-// devlock_free snprintf into a PATH_MAX path, so an over-long dir would be
-// silently truncated into a DIFFERENT directory -- the orphan scan and the
-// device's claim would then disagree, which is exactly the divergence a controller
-// exists to make impossible.
-constexpr size_t SCOPE_DIR_BUF = 256;
 
 // Upper bound on the queues one device will drive. Shared by ublk (which always
 // had it), vhost-user and vduse (which became multiqueue): all three publish a

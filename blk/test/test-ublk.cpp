@@ -905,13 +905,14 @@ TEST_F(UblkConfigTest, devlock_probe_and_claim_disagree_on_a_directory_and_on_no
     ::system(("rm -rf " + std::string(DIR)).c_str());
     DEFER(::system(("rm -rf " + std::string(DIR)).c_str()));
     ASSERT_EQ(0, ::mkdir(DIR, 0755));
+    ScopeDir lock_dir(DIR);
     const std::string gone = std::string(DIR) + "/ublk-0.lock";
     const std::string dir  = std::string(DIR) + "/ublk-1.lock";
 
     // an ABSENT path: -1 from the probe, and a file the claim would create
-    EXPECT_EQ(-1, devlock_free(DIR, "ublk-0.lock"));
+    EXPECT_EQ(-1, devlock_free(lock_dir, "ublk-0.lock"));
     int fd = -1;
-    ASSERT_EQ(0, devlock_acquire(DIR, "ublk-0.lock", &fd));
+    ASSERT_EQ(0, devlock_acquire(lock_dir, "ublk-0.lock", &fd));
     EXPECT_LE(0, fd);
     devlock_release(fd);
     fd = -1;
@@ -919,23 +920,92 @@ TEST_F(UblkConfigTest, devlock_probe_and_claim_disagree_on_a_directory_and_on_no
         << "the claim did not create the file the probe had just reported absent";
     // ... and now that it exists, the same probe reads it as free, which is the answer the
     // absent branch takes for "our own litter"
-    EXPECT_EQ(1, devlock_free(DIR, "ublk-0.lock"));
-    ASSERT_EQ(0, devlock_unlink(DIR, "ublk-0.lock"));
-    EXPECT_EQ(-1, devlock_free(DIR, "ublk-0.lock"));
+    EXPECT_EQ(1, devlock_free(lock_dir, "ublk-0.lock"));
+    ASSERT_EQ(0, devlock_unlink(lock_dir, "ublk-0.lock"));
+    EXPECT_EQ(-1, devlock_free(lock_dir, "ublk-0.lock"));
 
     // a DIRECTORY: free to the probe, EISDIR to the claim and to the unlink alike. So the
     // branch propagates the acquire's EISDIR rather than falling through to a removal that
     // was never going to happen -- the same errno it answered before the claim existed, one
     // step earlier and with no file created.
     ASSERT_EQ(0, ::mkdir(dir.c_str(), 0755));
-    EXPECT_EQ(1, devlock_free(DIR, "ublk-1.lock")) << "a directory reads as free to the probe";
+    EXPECT_EQ(1, devlock_free(lock_dir, "ublk-1.lock")) << "a directory reads as free to the probe";
     errno = 0;
-    EXPECT_EQ(-1, devlock_acquire(DIR, "ublk-1.lock", &fd));
+    EXPECT_EQ(-1, devlock_acquire(lock_dir, "ublk-1.lock", &fd));
     EXPECT_EQ(EISDIR, errno) << "the claim is what refuses a directory";
     EXPECT_EQ(-1, fd) << "a refused claim must not hand back a descriptor";
     errno = 0;
-    EXPECT_EQ(-1, devlock_unlink(DIR, "ublk-1.lock"));
+    EXPECT_EQ(-1, devlock_unlink(lock_dir, "ublk-1.lock"));
     EXPECT_EQ(EISDIR, errno);
+}
+
+// A ScopeDir pins the directory's INODE, not its name, and that is the point: a
+// directory renamed underneath cannot redirect an operation. The cost is that a pin
+// outlives the name -- a removed directory's inode lives on while a descriptor holds
+// it, and a tombstone created through that descriptor would be one no scan by name
+// ever finds. So open() compares the pin against the name on every call and re-pins
+// when they have parted. Rootless: a scratch directory under /tmp, removed (empty,
+// so it can be) and re-created between two opens; the second descriptor must be on
+// the directory at the name now, not on the one the first open pinned. Without the
+// comparison both descriptors are on the old inode and the first assertion reddens.
+TEST_F(UblkConfigTest, scope_dir_repins_after_the_directory_is_replaced) {
+    static const char DIR[] = "/tmp/photon-blk-ublk-scopedir";
+    ::system(("rm -rf " + std::string(DIR)).c_str());
+    DEFER(::system(("rm -rf " + std::string(DIR)).c_str()));
+    ASSERT_EQ(0, ::mkdir(DIR, 0755));
+    ScopeDir dir(DIR);
+    int a = dir.open(true);
+    ASSERT_GE(a, 0);
+    DEFER(::close(a));
+    struct stat before, after, by_name;
+    ASSERT_EQ(0, ::fstat(a, &before));
+
+    ASSERT_EQ(0, ::rmdir(DIR));        // an external wipe of the scope directory
+    ASSERT_EQ(0, ::mkdir(DIR, 0755));  // and a new one under the same name
+    int b = dir.open(false);
+    ASSERT_GE(b, 0);
+    DEFER(::close(b));
+    ASSERT_EQ(0, ::fstat(b, &after));
+    ASSERT_EQ(0, ::stat(DIR, &by_name));
+    EXPECT_TRUE(before.st_ino != after.st_ino) << "the second open went through the stale pin";
+    EXPECT_TRUE(after.st_dev == by_name.st_dev && after.st_ino == by_name.st_ino)
+        << "the second open is not on the directory at the name";
+
+    // the two `create` answers on a directory that is gone: a scan gets -1/ENOENT and
+    // creates nothing, a claim makes the directory
+    ASSERT_EQ(0, ::rmdir(DIR));
+    errno = 0;
+    EXPECT_EQ(-1, dir.open(false));
+    EXPECT_EQ(ENOENT, errno);
+    EXPECT_NE(0, ::access(DIR, F_OK)) << "a scan created the scope directory";
+    int c = dir.open(true);
+    ASSERT_GE(c, 0);
+    ::close(c);
+    EXPECT_EQ(0, ::access(DIR, F_OK)) << "a claim did not create the scope directory";
+}
+
+// Reaching a KNOWN name in the scope directory must not need read permission on
+// the directory. An owner may make it write+search only (0300), and the path-based
+// code reached <dir>/<name> there with exactly those bits; a pin opened O_RDONLY
+// refuses that directory outright (EACCES), turning every claim in it into a
+// failure. So the pin asks for no more than the name, and the probe below still
+// opens the tombstone FILE, which is ours and 0600. Meaningful only as a non-root
+// user -- root bypasses the mode bits -- which is how this suite runs; the
+// chmod would otherwise be a no-op and the case pass without proving anything.
+TEST_F(UblkConfigTest, scope_dir_reaches_a_known_name_without_read_permission) {
+    static const char DIR[] = "/tmp/photon-blk-ublk-scopedir-0300";
+    ::system(("rm -rf " + std::string(DIR)).c_str());
+    DEFER(::system(("rm -rf " + std::string(DIR)).c_str()));
+    ASSERT_EQ(0, ::mkdir(DIR, 0755));
+    ASSERT_EQ(0, ::chmod(DIR, 0300));
+    ScopeDir lock_dir(DIR);
+    int fd = -1;
+    ASSERT_EQ(0, devlock_acquire(lock_dir, "ublk-0.lock", &fd)) << "errno=" << errno;
+    EXPECT_GE(fd, 0);
+    DEFER(devlock_release(fd));
+    EXPECT_EQ(0, devlock_free(lock_dir, "ublk-0.lock")) << "a held tombstone did not read as held";
+    EXPECT_EQ(0, devlock_unlink(lock_dir, "ublk-0.lock"));
+    EXPECT_EQ(-1, devlock_free(lock_dir, "ublk-0.lock")) << "the unlinked tombstone is still visible";
 }
 
 TEST_F(UblkTest, a_second_start_on_the_same_object_is_ealready) {

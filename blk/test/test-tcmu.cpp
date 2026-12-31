@@ -1696,6 +1696,7 @@ TEST_F(TcmuTest, destroy_orphan_outlives_a_directory_tombstone) {
 TEST(tcmu_devlock, a_probe_and_a_claim_are_not_the_same_question) {
     char dir[] = "/tmp/photon-tcmu-devlock-XXXXXX";
     ASSERT_NE(nullptr, ::mkdtemp(dir)) << "mkdtemp failed, errno=" << errno;
+    ScopeDir lock_dir(dir);
     const char NAME[] = "tcmu-unit.lock";
     const std::string path = std::string(dir) + "/" + NAME;
     // unlink for the regular-file shapes, rmdir for the directory one; each pair member
@@ -1703,20 +1704,20 @@ TEST(tcmu_devlock, a_probe_and_a_claim_are_not_the_same_question) {
     DEFER({ ::unlink(path.c_str()); ::rmdir(path.c_str()); ::rmdir(dir); });
 
     // absent: the probe says so and creates nothing
-    EXPECT_EQ(-1, devlock_free(dir, NAME));
+    EXPECT_EQ(-1, devlock_free(lock_dir, NAME));
     EXPECT_NE(0, ::access(path.c_str(), F_OK)) << "the non-creating probe created a tombstone";
 
     // the claim says success for that same name -- and leaves a file where there was none
     int fd = -1;
-    ASSERT_EQ(0, devlock_acquire(dir, NAME, &fd));
+    ASSERT_EQ(0, devlock_acquire(lock_dir, NAME, &fd));
     ASSERT_GE(fd, 0);
     EXPECT_EQ(0, ::access(path.c_str(), F_OK)) << "the claim did not create the tombstone it locks";
     // held now, so the same probe reads 0: it classifies, it does not authorise
-    EXPECT_EQ(0, devlock_free(dir, NAME)) << "a held tombstone did not read as held";
+    EXPECT_EQ(0, devlock_free(lock_dir, NAME)) << "a held tombstone did not read as held";
 
     // the harm: unlink by path under a live claimant, then claim the name again
-    ASSERT_EQ(0, devlock_unlink(dir, NAME));
-    EXPECT_EQ(-1, devlock_free(dir, NAME)) << "the unlinked tombstone is still visible to a scan";
+    ASSERT_EQ(0, devlock_unlink(lock_dir, NAME));
+    EXPECT_EQ(-1, devlock_free(lock_dir, NAME)) << "the unlinked tombstone is still visible to a scan";
     // `fd` is now the stale half of a split inode, and this is the state the identity
     // check exists for: it holds an exclusive flock that nothing can observe by name,
     // because the name is gone. devlock_acquire must not hand such an fd back -- it
@@ -1727,11 +1728,11 @@ TEST(tcmu_devlock, a_probe_and_a_claim_are_not_the_same_question) {
     // with no yield in between, so what is pinned below is the question acquire asks
     // and not the loop that asks it.
     errno = 0;
-    EXPECT_EQ(-1, devlock_same_inode(fd, dir, NAME))
+    EXPECT_EQ(-1, devlock_same_inode(fd, lock_dir, NAME))
         << "a claim on an unlinked inode read as inspectable";
     EXPECT_EQ(ENOENT, errno) << "the name is gone, and that is the answer to report";
     int fd2 = -1;
-    ASSERT_EQ(0, devlock_acquire(dir, NAME, &fd2))
+    ASSERT_EQ(0, devlock_acquire(lock_dir, NAME, &fd2))
         << "a second claim of the same name was refused while the first still held an unlinked inode";
     EXPECT_GE(fd2, 0);
     struct stat s1, s2;
@@ -1742,19 +1743,19 @@ TEST(tcmu_devlock, a_probe_and_a_claim_are_not_the_same_question) {
     // and the two claimants are on opposite sides of the predicate: the fresh one IS
     // the name, the stale one is not it any more -- the mismatch devlock_acquire
     // retries on rather than returning
-    EXPECT_EQ(1, devlock_same_inode(fd2, dir, NAME));
-    EXPECT_EQ(0, devlock_same_inode(fd, dir, NAME))
+    EXPECT_EQ(1, devlock_same_inode(fd2, lock_dir, NAME));
+    EXPECT_EQ(0, devlock_same_inode(fd, lock_dir, NAME))
         << "an unlinked inode still counted as the one the name resolves to";
     devlock_release(fd2);
     devlock_release(fd);
 
     // a directory: free to the probe, EISDIR to the claim, and nothing created
-    ASSERT_EQ(0, devlock_unlink(dir, NAME));
+    ASSERT_EQ(0, devlock_unlink(lock_dir, NAME));
     ASSERT_EQ(0, ::mkdir(path.c_str(), 0755));
-    EXPECT_EQ(1, devlock_free(dir, NAME)) << "a directory did not read as free to the probe";
+    EXPECT_EQ(1, devlock_free(lock_dir, NAME)) << "a directory did not read as free to the probe";
     int fd3 = -1;
     errno = 0;
-    EXPECT_EQ(-1, devlock_acquire(dir, NAME, &fd3));
+    EXPECT_EQ(-1, devlock_acquire(lock_dir, NAME, &fd3));
     EXPECT_EQ(EISDIR, errno) << "a directory tombstone was claimable after all";
     struct stat st;
     ASSERT_EQ(0, ::stat(path.c_str(), &st));

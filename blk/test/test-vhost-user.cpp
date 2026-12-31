@@ -2842,15 +2842,23 @@ TEST_F(VhostUserTest, orphan_list) {
     ASSERT_EQ(0, ::listen(lfd, 1));   // live: connect succeeds
     DEFER(::close(lfd));
 
-    auto orphans = ctl->list_orphans();
-    bool found_dead = false, found_live = false;
-    for (auto& rec : orphans) {
-        if (rec.identity == dead) found_dead = true;
-        if (rec.identity == live) found_live = true;
-        EXPECT_EQ(0u, rec.size);   // tombstone: descriptors unspecified
+    // Scanned three times over the same controller without touching the directory:
+    // a readdir stream must be the scan's own. A descriptor dup'ed from one the
+    // controller keeps would share that one's directory offset, so the first scan
+    // would read to the end and every later one -- a recovery retry, a concurrent
+    // scan -- would find nothing, which is the same answer as "no orphans here".
+    for (int round = 0; round < 3; round++) {
+        SCOPED_TRACE(testing::Message() << "scan round " << round);
+        auto orphans = ctl->list_orphans();
+        bool found_dead = false, found_live = false;
+        for (auto& rec : orphans) {
+            if (rec.identity == dead) found_dead = true;
+            if (rec.identity == live) found_live = true;
+            EXPECT_EQ(0u, rec.size);   // tombstone: descriptors unspecified
+        }
+        EXPECT_TRUE(found_dead);
+        EXPECT_FALSE(found_live);
     }
-    EXPECT_TRUE(found_dead);
-    EXPECT_FALSE(found_live);
     ::unlink(dead);
     ::unlink(live);
 }
