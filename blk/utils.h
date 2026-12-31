@@ -52,6 +52,8 @@ limitations under the License.
 #include <photon/thread/workerpool.h>   // WorkPool
 
 #include <sys/types.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -129,14 +131,26 @@ struct ScopeDir {
     ~ScopeDir() { if (fd >= 0) ::close(fd); }
     ScopeDir& operator=(const ScopeDir&) = delete;
 
-    // A descriptor on the directory for the CALLER to close, or -1 with errno.
-    // Re-pins `fd` first if the directory at `path` is no longer the inode it
-    // holds -- removed or replaced since -- because a claim made through a
-    // stale pin would land in an inode no path reaches, where no later scan
+    // A close-on-exec descriptor on the directory for the CALLER to close, or -1
+    // with errno. Re-pins `fd` first if the directory at `path` is no longer the
+    // inode it holds -- removed or replaced since -- because a claim made through
+    // a stale pin would land in an inode no path reaches, where no later scan
     // would find the tombstone. `create` makes a missing directory, which a
     // claim does and a scan never does: a query creates nothing. A missing
     // directory is not logged; every other failure is.
+    //
+    // The pin asks for no read permission (O_PATH where it exists): it only has
+    // to name the directory for the *at calls, so reaching a KNOWN name keeps
+    // working in a directory its owner made write+search only, as it did by path.
     int open(bool create);
+
+    // The directory as a readdir stream of the caller's own (closedir() it), or
+    // nullptr with errno. Enumeration does need read permission, which is what
+    // the stream is opened for, and the stream is a separate open file
+    // description from the pin on purpose: a dup() of the pin would SHARE its
+    // directory offset, so a scan that reached the end would leave every later
+    // scan of the same directory reading nothing.
+    DIR* opendir(bool create);
 };
 
 // Take the exclusive lock for `name` inside the lock dir, creating the dir and the

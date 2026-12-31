@@ -118,6 +118,16 @@ int validate_scope_dir(const char* dir, const char* what) {
     return 0;
 }
 
+// The pin only has to name the directory for the *at calls and for fstat(), and
+// O_PATH is exactly that: it asks for no read permission, so reaching a known name
+// keeps working in a directory its owner made write+search only, as it did by path.
+// A platform without O_PATH pins a readable descriptor instead and gives that up.
+#ifdef O_PATH
+static constexpr int SCOPE_PIN_FLAGS = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+static constexpr int SCOPE_PIN_FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+
 int ScopeDir::open(bool create) {
     SCOPED_LOCK(lock);
     if (fd >= 0) {
@@ -134,16 +144,35 @@ int ScopeDir::open(bool create) {
     if (fd < 0) {
         if (create && ::mkdir(path, 0755) != 0 && errno != EEXIST)
             LOG_ERRNO_RETURN(0, -1, "failed to create the scope directory ", path);
-        fd = ::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        fd = ::open(path, SCOPE_PIN_FLAGS);
         if (fd < 0) {
             if (create)
                 LOG_ERRNO_RETURN(0, -1, "failed to open the scope directory ", path);
             return -1;   // a scan of a missing directory finds nothing; errno says so
         }
     }
-    int d = ::dup(fd);
+    // dup() would drop the close-on-exec flag, and a copy a scan holds across a
+    // fork+exec would then outlive this process in the child
+    int d = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (d < 0 && create)
         LOG_ERRNO_RETURN(0, -1, "failed to dup the scope directory ` descriptor", path);
+    return d;
+}
+
+DIR* ScopeDir::opendir(bool create) {
+    int pin = open(create);
+    if (pin < 0)
+        return nullptr;
+    DEFER(::close(pin));
+    // "." against the pin: the same directory, in an open file description of this
+    // stream's own. Enumeration is the one thing that reads the directory, so this
+    // is also the one open that asks for read permission.
+    int fd = ::openat(pin, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return nullptr;
+    DIR* d = ::fdopendir(fd);
+    if (!d)
+        ::close(fd);   // fdopendir takes the descriptor over only when it succeeds
     return d;
 }
 
@@ -157,9 +186,9 @@ int ScopeDir::open(bool create) {
 // name that is simply gone, and is not logged as an error).
 int devlock_same_inode(int fd, ScopeDir& dir, const char* name) {
     struct stat by_fd, by_name;
-    int dfd = dir.open(false);
     if (::fstat(fd, &by_fd) != 0)
         LOG_ERRNO_RETURN(0, -1, "fstat on a claimed tombstone failed");
+    int dfd = dir.open(false);
     if (dfd < 0)
         return -1;   // no directory, so no name in it either; errno says so
     DEFER(::close(dfd));

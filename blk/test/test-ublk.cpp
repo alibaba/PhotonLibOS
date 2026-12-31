@@ -984,6 +984,30 @@ TEST_F(UblkConfigTest, scope_dir_repins_after_the_directory_is_replaced) {
     EXPECT_EQ(0, ::access(DIR, F_OK)) << "a claim did not create the scope directory";
 }
 
+// Reaching a KNOWN name in the scope directory must not need read permission on
+// the directory. An owner may make it write+search only (0300), and the path-based
+// code reached <dir>/<name> there with exactly those bits; a pin opened O_RDONLY
+// refuses that directory outright (EACCES), turning every claim in it into a
+// failure. So the pin asks for no more than the name, and the probe below still
+// opens the tombstone FILE, which is ours and 0600. Meaningful only as a non-root
+// user -- root bypasses the mode bits -- which is how this suite runs; the
+// chmod would otherwise be a no-op and the case pass without proving anything.
+TEST_F(UblkConfigTest, scope_dir_reaches_a_known_name_without_read_permission) {
+    static const char DIR[] = "/tmp/photon-blk-ublk-scopedir-0300";
+    ::system(("rm -rf " + std::string(DIR)).c_str());
+    DEFER(::system(("rm -rf " + std::string(DIR)).c_str()));
+    ASSERT_EQ(0, ::mkdir(DIR, 0755));
+    ASSERT_EQ(0, ::chmod(DIR, 0300));
+    ScopeDir lock_dir(DIR);
+    int fd = -1;
+    ASSERT_EQ(0, devlock_acquire(lock_dir, "ublk-0.lock", &fd)) << "errno=" << errno;
+    EXPECT_GE(fd, 0);
+    DEFER(devlock_release(fd));
+    EXPECT_EQ(0, devlock_free(lock_dir, "ublk-0.lock")) << "a held tombstone did not read as held";
+    EXPECT_EQ(0, devlock_unlink(lock_dir, "ublk-0.lock"));
+    EXPECT_EQ(-1, devlock_free(lock_dir, "ublk-0.lock")) << "the unlinked tombstone is still visible";
+}
+
 TEST_F(UblkTest, a_second_start_on_the_same_object_is_ealready) {
     if (skip_reason) return;
     UblkController::Config good(make_info());

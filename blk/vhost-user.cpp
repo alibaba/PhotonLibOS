@@ -2114,12 +2114,7 @@ struct VhostUserControllerImpl : VhostUserController {
     // this path followed by start(), which reads nothing from the node but its name.
     std::vector<BlkDevInfo> list_orphans() override {
         std::vector<BlkDevInfo> ret;
-        int dfd = sock_dir.open(false);
-        if (dfd < 0)
-            return ret;
-        DEFER(::close(dfd));
-        // fdopendir takes over the descriptor it is given, so it gets a copy of ours
-        DIR* dd = ::fdopendir(::dup(dfd));
+        DIR* dd = sock_dir.opendir(false);
         if (!dd)
             return ret;
         DEFER(::closedir(dd));
@@ -2128,7 +2123,7 @@ struct VhostUserControllerImpl : VhostUserController {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
                 continue;
             struct stat st;
-            if (::fstatat(dfd, e->d_name, &st, 0) != 0 || !S_ISSOCK(st.st_mode))
+            if (::fstatat(dirfd(dd), e->d_name, &st, 0) != 0 || !S_ISSOCK(st.st_mode))
                 continue;
             // the identity is the socket's address -- what a start binds and what
             // the connect probe below needs -- so it is spelled out in full
