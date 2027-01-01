@@ -548,6 +548,10 @@ namespace photon
         thread_list standbyq;
         // set by usleep(0) on this vCPU's own thread, consumed by its idler
         bool poll_requested = false;
+        // a defer func handed to the idler by thread_usleep_defer(); the idler
+        // runs it on the thread it yields to next, before that thread resumes
+        defer_func pending_defer = nullptr;
+        void* pending_arg = nullptr;
     };
     // the should locate in a same cache line, to
     // ensure consistent access from another vcpu
@@ -705,7 +709,10 @@ namespace photon
             assert(th != current);
             th->remove_from_list();
         }
-        bool defer_to_new_thread() const {
+        // returns true if the defer func has to run in a new thread; sets `carried`
+        // if it was handed to the idle worker instead (see idler())
+        bool defer_to_new_thread(defer_func& defer, void*& defer_arg,
+                                 bool& carried) const {
             auto idle_worker = vcpu->idle_worker;
             if (current->next() == idle_worker) {
                 if (idle_worker->next() == current) {
@@ -713,6 +720,17 @@ namespace photon
                     // photon will be broken. so we should return true and
                     // create a new thread to execute the defer func.
                     return true;
+                }
+
+                // A pending event poll (usleep(0)) must run before the waiter
+                // that requested it, and only the idle worker runs it: don't
+                // postpone the idle worker, let it hand the defer func to the
+                // thread it yields to next.
+                if (vcpu->poll_requested && !vcpu->pending_defer) {
+                    vcpu->pending_defer = defer;
+                    vcpu->pending_arg = defer_arg;
+                    carried = true;
+                    return false;
                 }
 
                 // postpone idle worker
@@ -1482,22 +1500,6 @@ insert_list:
             errno = EPERM;
         return -1;
     }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wstrict-aliasing"
-    int thread_usleep_defer(Timeout timeout, defer_func defer, void* defer_arg) {
-        RunQ rq;
-        if (unlikely(!rq.current))
-            LOG_ERROR_RETURN(ENOSYS, -1, "Photon not initialized in this thread");
-        if (unlikely(AtomicRunQ(rq).defer_to_new_thread())) {
-            thread_create((thread_entry&)defer, defer_arg);
-            return thread_usleep(timeout);
-        }
-        if (unlikely(rq.current->is_shutting_down()))
-            return do_shutdown_usleep_defer(timeout, defer, defer_arg, rq);
-        return do_thread_usleep_defer(timeout, defer, defer_arg, rq);
-    }
-#pragma GCC diagnostic pop
-
     __attribute__((noinline))
     static int do_thread_usleep(Timeout timeout, RunQ rq) {
         auto r = prepare_usleep(timeout, nullptr, rq);
@@ -1512,6 +1514,26 @@ insert_list:
             errno = EPERM;
         return -1;
     }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-aliasing"
+    int thread_usleep_defer(Timeout timeout, defer_func defer, void* defer_arg) {
+        RunQ rq;
+        if (unlikely(!rq.current))
+            LOG_ERROR_RETURN(ENOSYS, -1, "Photon not initialized in this thread");
+        bool carried = false;
+        if (unlikely(AtomicRunQ(rq).defer_to_new_thread(defer, defer_arg, carried))) {
+            thread_create((thread_entry&)defer, defer_arg);
+            return thread_usleep(timeout);
+        }
+        if (unlikely(carried))  // the idler runs the defer func, see defer_to_new_thread()
+            return rq.current->is_shutting_down() ? do_shutdown_usleep(timeout, rq)
+                                                  : do_thread_usleep(timeout, rq);
+        if (unlikely(rq.current->is_shutting_down()))
+            return do_shutdown_usleep_defer(timeout, defer, defer_arg, rq);
+        return do_thread_usleep_defer(timeout, defer, defer_arg, rq);
+    }
+#pragma GCC diagnostic pop
+
     int thread_usleep(Timeout timeout) {
         RunQ rq;
         if (unlikely(!rq.current))
@@ -2162,6 +2184,22 @@ insert_list:
         }
         return false;
     }
+    // The idler's yield to the next thread. A defer func handed over by
+    // thread_usleep_defer() runs on that thread's stack before it resumes.
+    static void idle_yield(vcpu_t* vcpu) {
+        if_update_now();
+        RunQ rq;
+        rq.current->error_number = 0;
+        auto sw = AtomicRunQ(rq).goto_next();
+        if (vcpu->pending_defer) {
+            auto defer = vcpu->pending_defer;
+            auto arg = vcpu->pending_arg;
+            vcpu->pending_defer = nullptr;
+            switch_context_defer(sw.from, sw.to, defer, arg);
+        } else {
+            switch_context(sw.from, sw.to);
+        }
+    }
     static void* idler(void*) {
         RunQ rq;
         auto last_idle = now;
@@ -2191,12 +2229,22 @@ insert_list:
                     last_poll_switch = vcpu->switch_count;
                     last_idle = now;
                 }
-                thread_yield();
+                idle_yield(vcpu);
                 if (vcpu->state == states::DONE)
                     break;
             }
             if (vcpu->state == states::DONE)
                 break;
+            if (unlikely(vcpu->pending_defer)) {
+                // nobody left to hand the defer func to: run it in a new thread
+                auto defer = vcpu->pending_defer;
+                vcpu->pending_defer = nullptr;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-aliasing"
+                thread_create((thread_entry&)defer, vcpu->pending_arg);
+#pragma GCC diagnostic pop
+                continue;
+            }
             // only idle stub aliving
             // other threads must be sleeping
             // fall in actual sleep

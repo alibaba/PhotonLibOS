@@ -1,9 +1,10 @@
 // Tests for the epoll event engines (io/epoll.cpp, io/epoll-ng.cpp): what a
 // single event poll owes to a zero-timeout wait_for_fd() caller. Such a caller
 // gets exactly one poll, so anything a poll leaves behind is a missed event for
-// it. Covers the two misses a poll used to have: the idler yielding before its
-// first poll on a fresh vCPU, and a batch of ready fds larger than the engine's
-// epoll_wait buffer.
+// it. Covers the misses a poll used to have: the idler yielding before its
+// first poll on a fresh vCPU, a batch of ready fds larger than the engine's
+// epoll_wait buffer, and a sleeper's defer func pushing the idler behind the
+// waiter.
 #include <photon/photon.h>
 #include <photon/io/fd-events.h>
 #include <photon/thread/thread.h>
@@ -50,6 +51,30 @@ TEST(ManyReadyFds, one_poll_reports_all_zero_timeout_waiters) {
         EXPECT_EQ(w[i].ret, 0) << "waiter " << i;
         close(w[i].fd);
     }
+}
+
+// A sleeper using thread_usleep_defer() used to push the idler behind the
+// waiter; the waiter then resumed and gave up before the idler's poll.
+TEST(DeferredSleeper, waiter_is_polled_before_it_resumes) {
+    photon::thread_yield();  // warm up: the idler is parked inside its loop
+    struct Worker {
+        int fd;
+        int ret;
+        photon::disposable_semaphore done;
+    } w{eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC), -2};
+    ASSERT_GE(w.fd, 0);
+    auto th = photon::thread_enable_join(photon::thread_create(+[](void* p) -> void* {
+        auto w = (Worker*)p;
+        w->ret = photon::wait_for_fd_readable(w->fd, 0);
+        w->done.signal();
+        return nullptr;
+    }, &w));
+    ASSERT_NE(th, nullptr);
+    photon::thread_yield();  // the worker registers its interest and yields
+    EXPECT_EQ(w.done.wait(1000000), 0);
+    photon::thread_join(th);
+    EXPECT_EQ(w.ret, 0);
+    close(w.fd);
 }
 
 int main(int argc, char** argv) {
