@@ -6,6 +6,10 @@
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
 #include <photon/common/alog.h>
 #include "../../../test/ci-tools.h"
 #include "../../../test/gtest.h"
@@ -122,6 +126,10 @@ TEST(TestChecksum, crc32c_auto) {
 #if defined(__x86_64__)
     const bool has_hw = __builtin_cpu_supports("sse4.2") &&
                         __builtin_cpu_supports("pclmul");
+    ASSERT_EQ(has_hw, is_crc32c_hw_available());
+#elif defined(__linux__) && defined(__aarch64__)
+    const auto hwcaps = getauxval(AT_HWCAP);
+    const bool has_hw = (hwcaps & HWCAP_CRC32) && (hwcaps & HWCAP_PMULL);
     ASSERT_EQ(has_hw, is_crc32c_hw_available());
 #endif
     // The smallest three-way CRC32C block uses three 64-byte chunks.
