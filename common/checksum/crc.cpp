@@ -157,8 +157,10 @@ static void crc_init() {
     tie32 = hw32;
     crc64ecma_auto = crc64ecma_hw_sse128;
 #elif defined(__linux__)  // linux on arm: runtime detection
-    long hwcaps= getauxval(AT_HWCAP);
-    tie32 = (hwcaps & HWCAP_CRC32) ? hw32 : sw32;
+    const auto hwcaps = getauxval(AT_HWCAP);
+    // The three-way CRC32C loop uses PMULL to combine partial CRCs.
+    constexpr auto crc32c_caps = HWCAP_CRC32 | HWCAP_PMULL;
+    tie32 = (hwcaps & crc32c_caps) == crc32c_caps ? hw32 : sw32;
     crc64ecma_auto = (hwcaps & HWCAP_PMULL) ? crc64ecma_hw_sse128 : crc64ecma_sw;
 #else
     tie32 = sw32;
