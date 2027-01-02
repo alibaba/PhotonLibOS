@@ -11,15 +11,13 @@ endif ()
 # (no libaio, no io_uring) and Windows (neither).
 if (LINUX)
     photon_add_test(test-syncio test-syncio.cpp)
-    # PHOTON_URING reaches photon_obj alone, so a test that calls an iouring_*
-    # entry point needs it too -- same as test-fork above.
-    photon_add_test(test-iouring test-iouring.cpp
-        DEFS $<$<BOOL:${PHOTON_ENABLE_URING}>:PHOTON_URING=on>)
-    photon_add_test(test-iouring-uaf test-iouring-uaf.cpp)
+    # test-iouring needs the uring event engine; skip it when PHOTON_ENABLE_URING is off.
     if (PHOTON_ENABLE_URING)
+        photon_add_test(test-iouring test-iouring.cpp)
         target_link_libraries(test-iouring PRIVATE Photon::uring)
         target_compile_definitions(test-iouring PRIVATE PHOTON_URING=on)
     endif ()
+    photon_add_test(test-iouring-uaf test-iouring-uaf.cpp)
 endif ()
 
 if (PHOTON_ENABLE_SPDK)

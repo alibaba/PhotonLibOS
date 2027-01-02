@@ -131,26 +131,6 @@ photon_cc_flags(IF ((CMAKE_SYSTEM_PROCESSOR STREQUAL aarch64) OR (CMAKE_SYSTEM_P
 #   lib:        XXX_LIBRARIES
 #   source:     PHOTON_XXX_SOURCE
 #
-# musl: only the bundled recipes are supported. System packages of the same name
-# are not the combination photon is tested against and fail late, at link or run
-# time; fuse, e2fsprogs and gsasl have no recipe and still come from the system.
-if (LINUX)
-    # Alpine's gcc spells the libc out in the target triple (x86_64-alpine-linux-musl).
-    execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
-            OUTPUT_VARIABLE _photon_compiler_target
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET)
-    if (_photon_compiler_target MATCHES "musl")
-        if (NOT PHOTON_BUILD_DEPENDENCIES)
-            message(FATAL_ERROR
-                    "musl detected (${_photon_compiler_target}): reconfigure with "
-                    "-D PHOTON_BUILD_DEPENDENCIES=ON so that dependencies are "
-                    "built from source against the same toolchain.")
-        endif ()
-        message(STATUS "musl detected (${_photon_compiler_target}): dependencies from source")
-    endif ()
-endif ()
-
 # Resolve the PHOTON_ENABLE_FUSE tri-state into _fuse_enabled / _fuse_pkg /
 # _fuse_version, which the fuse module below consumes.
 photon_resolve_fuse()
